@@ -221,6 +221,10 @@ def save_entries(frame, success, remember=True):
     if remember:
         remember_tags(frame)
     st.session_state["tt_flash"] = success
+    # A save is exactly the kind of action the calendar's frozen `now` snapshot (see the
+    # chart-id comment above the calendar tab) should move for -- it's never the rerun a
+    # chart click itself causes.
+    st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
     st.rerun()
 
 
@@ -627,7 +631,7 @@ m3.metric("Days with time on them", int(segments["day"].nunique()) if len(segmen
 m4.metric("Rows the time log is missing", n_to_push,
           help="Combinations of project / category / major task whose "
                "tracked hours this week aren't in track_time.csv yet, or no longer match it. "
-               "Send them down in the panel at the bottom of this page.")
+               "Send them down in the panel on the Breakdown tab.")
 
 # --- the work calendar ----------------------------------------------------------------------
 # Read-only, over the calendar's own iCal address. This is the ONLY thing on the page that
@@ -681,13 +685,30 @@ with tab_cal:
                 f"refreshed just now ({cal_payload['error']}). Everything else on this page is "
                 f"local files and is unaffected.", icon="📶")
 
+    # Streamlit gives st.plotly_chart an auto id even when key= is set, hashed from the
+    # WHOLE figure as well as the key (key_as_main_identity=False in Streamlit's own
+    # compute_and_register_element_id for this element) -- so a figure that differs at all
+    # between "when the browser sent a click" and "when this run reads it back" lands the
+    # click under a different id than this run looks up, and it reads back as no selection.
+    # `now` ticks on every single rerun -- it both slides the now-line and grows a running
+    # block's drawn height -- so building the chart from it made that "on every rerun that
+    # happens between a click and the one after it", which a stopwatch's page is never short
+    # of. Snapshotting the chart's own `now` instead, and only moving it on something that
+    # already means "show me something current", keeps the figure a click lands on identical
+    # to the one this run reads back.
+    if st.session_state.get("tt_chart_week") != week_start:
+        st.session_state["tt_chart_now"] = NOW
+        st.session_state["tt_chart_week"] = week_start
+    chart_now = st.session_state["tt_chart_now"]
+    chart_segments = kd.entry_segments(entries, week_start, now=chart_now)
+
     # The chart reports clicks back (on_select="rerun"); kc.calendar_selection turns a
     # clicked point into ("tracked", entry id) or ("planned", event index) via the customdata
     # each bar carries. The pick is then kept in session_state rather than read fresh from
     # the chart every time, so the panel below survives its own buttons' reruns.
     chart_event = st.plotly_chart(
-        kc.fig_week_calendar(segments, week_start, color_by=color_by,
-                             colors=colors_for(color_by), now=NOW,
+        kc.fig_week_calendar(chart_segments, week_start, color_by=color_by,
+                             colors=colors_for(color_by), now=chart_now,
                              title=f"Week of {week_label}",
                              planned=planned_blocks if show_planned else None,
                              selected=st.session_state.get("tt_selected")),
@@ -920,6 +941,108 @@ with tab_break:
                    + " Ordered by total, so the week reads top-down as where the time went. "
                      "A still-running timer counts the time it has run so far.")
 
+    # Lives in this tab rather than at the page root: this is the view that already sums the
+    # week into "where did the time go", so sending it to the time log is the natural next
+    # step from here. The push itself still groups by its own fixed project / category /
+    # major task shape -- track_time.csv's shape -- regardless of whatever two levels the
+    # grid above is grouped by right now.
+    if not READONLY:
+        st.divider()
+        with st.expander(f"⬆ Send week of {week_label} to the time log"
+                         + (f"  —  {n_to_push} row(s) to write" if n_to_push else "  —  up to date"),
+                         expanded=False):
+            st.caption(
+                "The week's stretches folded into the shape track_time.csv already has: one row "
+                "per project / category / major task. Everything here is "
+                "a proposal — untick a row to leave it alone, and change the hours, the Timesheet flag "
+                "or the note before writing. Rows the time log has and the tracker doesn't are "
+                "never touched, and a timer still running isn't counted. Afterwards the Overview "
+                "page's Week editor still has the last word on every row.")
+
+            if not proposals:
+                st.info("Nothing finished to send for this week yet.")
+            else:
+                STATUS_LABEL = {"new": "➕ new", "changed": "✏️ changed", "same": "✓ already matches",
+                                "duplicate": "⚠️ duplicate rows"}
+                preview = pd.DataFrame([{
+                    "Send": p["status"] in ("new", "changed") and not p["unfiled"],
+                    "Status": "⚠️ not filed" if p["unfiled"] else STATUS_LABEL[p["status"]],
+                    "Project": p["project"] or "—", "Category": p["category"] or "—",
+                    "Major task": p["major_task"] or "—",
+                    "Tracked": kd.format_hm(p["hours"]),
+                    # The same split the Breakdown tab shows, from kd.day_row — a weekly row is
+                    # only checkable against the week you remember if it says which days it came
+                    # off. Written as one narrow column rather than seven, so the row still fits.
+                    "Which days": " · ".join(f"{DAY_NAMES[d]} {kd.format_hm(h)}"
+                                             for d, h in enumerate(p["days"]) if h) or "—",
+                    "In the log now": "—" if p["current_hours"] is None else kd.format_hm(p["current_hours"]),
+                    "Hrs": p["hrs"], "Min": p["min"],
+                    "Timesheet": p["current_timesheet"] or "No",
+                    "Notes": (p["current_notes"] if p["row_index"] is not None
+                              else "; ".join(p["descriptions"])),
+                } for p in proposals])
+
+                edited_preview = st.data_editor(
+                    preview, num_rows="fixed", width="stretch", hide_index=True, key=f"tt_push_{week_start.date()}",
+                    disabled=["Status", "Project", "Category", "Major task", "Tracked",
+                              "Which days", "In the log now"],
+                    column_config={
+                        "Send": st.column_config.CheckboxColumn("Send", default=False, width="small"),
+                        "Hrs": st.column_config.NumberColumn("Hrs", min_value=0, step=1, width="small"),
+                        "Min": st.column_config.NumberColumn("Min", min_value=0, max_value=59, step=1,
+                                                             width="small"),
+                        "Which days": st.column_config.TextColumn(
+                            "Which days", width="medium",
+                            help="Where these hours came off — the same split the Breakdown tab "
+                                 "shows. The time log stores one number for the week, so this is "
+                                 "the only place the days behind it are visible."),
+                        "Timesheet": st.column_config.SelectboxColumn("Timesheet", options=["Yes", "No", "N/A"],
+                                                                   width="small"),
+                    },
+                )
+
+                unfiled = [p for p in proposals if p["unfiled"]]
+                if unfiled:
+                    st.warning(
+                        f"{len(unfiled)} row(s) are missing a project, category or major task, so "
+                        "they start unticked — every chart that colours by category assumes a row "
+                        "has all three, and the Week editor refuses a half-filled row for the same "
+                        "reason. Fill them in on the Entries table below (the push will pick the "
+                        "change up), or tick one anyway if a blank really is right.", icon="⚠️")
+
+                dupes = [p for p in proposals if p["status"] == "duplicate"]
+                if dupes:
+                    st.warning(
+                        "This week already holds more than one time-log row for "
+                        + ", ".join(f"**{p['project'] or '—'} / {p['category'] or '—'} / "
+                                    f"{p['major_task'] or '—'}**" for p in dupes)
+                        + ". There's no single row to update, so these are skipped — merge them in "
+                          "the Overview page's Week editor and come back.", icon="⚠️")
+
+                if st.button("⬆ Write the ticked rows to track_time.csv",
+                             key=f"tt_push_go_{week_start.date()}", type="primary"):
+                    accepted = [
+                        {**p, "hrs": int(row["Hrs"] or 0), "min": int(row["Min"] or 0),
+                         "timesheet": str(row["Timesheet"] or "No"), "notes": str(row["Notes"] or "")}
+                        for p, (_, row) in zip(proposals, edited_preview.iterrows())
+                        if bool(row["Send"])
+                    ]
+                    if not accepted:
+                        st.info("Nothing ticked — nothing written.")
+                    else:
+                        updated_raw, n_up, n_new = kd.apply_timelog_push(timelog_raw, accepted, week_start)
+                        try:
+                            updated_raw.to_csv(kd.TIMELOG_PATH, sep=";", index=False, encoding="utf-8-sig")
+                        except PermissionError:
+                            st.error("Couldn't save — track_time.csv is open in Excel or another "
+                                     "program. Close it and click the button again.")
+                        else:
+                            st.session_state.pop(f"tt_push_{week_start.date()}", None)
+                            st.session_state["tt_flash"] = (
+                                f"Time log updated — {n_new} row(s) added, {n_up} updated. "
+                                "They're on the Overview page's Week tab now.")
+                            st.rerun()
+
 # ============================================================================================
 # THE ENTRIES — the table the two views are drawn from
 # ============================================================================================
@@ -1080,105 +1203,6 @@ else:
                                  notes=f_notes),
                     "Entry added.")
 
-# ============================================================================================
-# THE PUSH — tracker week -> track_time.csv
-# ============================================================================================
-if not READONLY:
-    st.divider()
-    with st.expander(f"⬆ Send week of {week_label} to the time log"
-                     + (f"  —  {n_to_push} row(s) to write" if n_to_push else "  —  up to date"),
-                     expanded=False):
-        st.caption(
-            "The week's stretches folded into the shape track_time.csv already has: one row "
-            "per project / category / major task. Everything here is "
-            "a proposal — untick a row to leave it alone, and change the hours, the Timesheet flag "
-            "or the note before writing. Rows the time log has and the tracker doesn't are "
-            "never touched, and a timer still running isn't counted. Afterwards the Overview "
-            "page's Week editor still has the last word on every row.")
-
-        if not proposals:
-            st.info("Nothing finished to send for this week yet.")
-        else:
-            STATUS_LABEL = {"new": "➕ new", "changed": "✏️ changed", "same": "✓ already matches",
-                            "duplicate": "⚠️ duplicate rows"}
-            preview = pd.DataFrame([{
-                "Send": p["status"] in ("new", "changed") and not p["unfiled"],
-                "Status": "⚠️ not filed" if p["unfiled"] else STATUS_LABEL[p["status"]],
-                "Project": p["project"] or "—", "Category": p["category"] or "—",
-                "Major task": p["major_task"] or "—",
-                "Tracked": kd.format_hm(p["hours"]),
-                # The same split the Breakdown tab shows, from kd.day_row — a weekly row is
-                # only checkable against the week you remember if it says which days it came
-                # off. Written as one narrow column rather than seven, so the row still fits.
-                "Which days": " · ".join(f"{DAY_NAMES[d]} {kd.format_hm(h)}"
-                                         for d, h in enumerate(p["days"]) if h) or "—",
-                "In the log now": "—" if p["current_hours"] is None else kd.format_hm(p["current_hours"]),
-                "Hrs": p["hrs"], "Min": p["min"],
-                "Timesheet": p["current_timesheet"] or "No",
-                "Notes": (p["current_notes"] if p["row_index"] is not None
-                          else "; ".join(p["descriptions"])),
-            } for p in proposals])
-
-            edited_preview = st.data_editor(
-                preview, num_rows="fixed", width="stretch", hide_index=True, key=f"tt_push_{week_start.date()}",
-                disabled=["Status", "Project", "Category", "Major task", "Tracked",
-                          "Which days", "In the log now"],
-                column_config={
-                    "Send": st.column_config.CheckboxColumn("Send", default=False, width="small"),
-                    "Hrs": st.column_config.NumberColumn("Hrs", min_value=0, step=1, width="small"),
-                    "Min": st.column_config.NumberColumn("Min", min_value=0, max_value=59, step=1,
-                                                         width="small"),
-                    "Which days": st.column_config.TextColumn(
-                        "Which days", width="medium",
-                        help="Where these hours came off — the same split the Breakdown tab "
-                             "shows. The time log stores one number for the week, so this is "
-                             "the only place the days behind it are visible."),
-                    "Timesheet": st.column_config.SelectboxColumn("Timesheet", options=["Yes", "No", "N/A"],
-                                                               width="small"),
-                },
-            )
-
-            unfiled = [p for p in proposals if p["unfiled"]]
-            if unfiled:
-                st.warning(
-                    f"{len(unfiled)} row(s) are missing a project, category or major task, so "
-                    "they start unticked — every chart that colours by category assumes a row "
-                    "has all three, and the Week editor refuses a half-filled row for the same "
-                    "reason. Fill them in on the Entries table above (the push will pick the "
-                    "change up), or tick one anyway if a blank really is right.", icon="⚠️")
-
-            dupes = [p for p in proposals if p["status"] == "duplicate"]
-            if dupes:
-                st.warning(
-                    "This week already holds more than one time-log row for "
-                    + ", ".join(f"**{p['project'] or '—'} / {p['category'] or '—'} / "
-                                f"{p['major_task'] or '—'}**" for p in dupes)
-                    + ". There's no single row to update, so these are skipped — merge them in "
-                      "the Overview page's Week editor and come back.", icon="⚠️")
-
-            if st.button("⬆ Write the ticked rows to track_time.csv",
-                         key=f"tt_push_go_{week_start.date()}", type="primary"):
-                accepted = [
-                    {**p, "hrs": int(row["Hrs"] or 0), "min": int(row["Min"] or 0),
-                     "timesheet": str(row["Timesheet"] or "No"), "notes": str(row["Notes"] or "")}
-                    for p, (_, row) in zip(proposals, edited_preview.iterrows())
-                    if bool(row["Send"])
-                ]
-                if not accepted:
-                    st.info("Nothing ticked — nothing written.")
-                else:
-                    updated_raw, n_up, n_new = kd.apply_timelog_push(timelog_raw, accepted, week_start)
-                    try:
-                        updated_raw.to_csv(kd.TIMELOG_PATH, sep=";", index=False, encoding="utf-8-sig")
-                    except PermissionError:
-                        st.error("Couldn't save — track_time.csv is open in Excel or another "
-                                 "program. Close it and click the button again.")
-                    else:
-                        st.session_state.pop(f"tt_push_{week_start.date()}", None)
-                        st.session_state["tt_flash"] = (
-                            f"Time log updated — {n_new} row(s) added, {n_up} updated. "
-                            "They're on the Overview page's Week tab now.")
-                        st.rerun()
-
 st.caption("Tracked time lives in `Data/time_entries.csv`; the weekly time log every other "
-           "page reads stays `Data/track_time.csv`. The two only meet in the panel above.")
+           "page reads stays `Data/track_time.csv`. The two only meet in the Breakdown tab's "
+           "panel.")
