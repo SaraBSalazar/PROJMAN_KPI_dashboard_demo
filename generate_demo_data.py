@@ -604,7 +604,10 @@ CV_OUTPUTS = [
 def build_cv_outputs():
     period_label = f"{YEAR}"
     entries = [
-        {"kind": kind, "title": title, "where": where, "date": f"{YEAR}{month}",
+        # Publications & Courses' date column is a calendar picker (a real date, not
+        # free-typed text), so this needs a full day too -- padded to the 1st, since these
+        # tuples only ever carry a year and month.
+        {"kind": kind, "title": title, "where": where, "date": f"{YEAR}{month}-01",
          "detail": detail, "scale": scale, "projects": projects, "url": url}
         for kind, title, where, month, detail, scale, projects, url in CV_OUTPUTS
     ]

@@ -727,6 +727,53 @@ def tag_cell_overfilled(value):
     return len([v for v in value if str(v).strip()]) > 1
 
 
+# Publications & Courses' "Related projects" column is genuinely multi-valued (one output can
+# come out of several tracker projects), so unlike tag_to_cell/tag_from_cell above, every tag
+# in the cell is kept rather than just the first.
+def tags_to_cell(value):
+    """Stored comma-separated tag text -> the list a multiselect cell expects ([] when blank)."""
+    text = "" if value is None else str(value).strip()
+    if not text or text.lower() == "nan":
+        return []
+    return [t.strip() for t in text.split(",") if t.strip()]
+
+
+def tags_from_cell(value):
+    """A multiselect cell holding one or more tags -> the comma-separated text to store."""
+    if value is None or isinstance(value, float):  # float covers NaN on untouched new rows
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return ", ".join(str(v).strip() for v in value if str(v).strip())
+
+
+# Same page's date columns used to be free-typed text ("YYYY-MM-DD", "YYYY-MM", or just
+# "YYYY"), which could land in any format. A DateColumn cell wants an actual date, so these
+# convert both ways -- padding a bare year or year-month out to the first of the period so
+# older entries still load into the picker instead of erroring.
+def date_to_cell(value):
+    """Stored date text -> a python date for a DateColumn cell (None when blank/unparsable)."""
+    text = "" if value is None else str(value).strip()
+    if not text or text.lower() in ("nan", "none", "nat"):
+        return None
+    parts = text.split("-")
+    if len(parts) == 1:
+        text = f"{text}-01-01"
+    elif len(parts) == 2:
+        text = f"{text}-01"
+    parsed = pd.to_datetime(text, errors="coerce")
+    return None if pd.isna(parsed) else parsed.date()
+
+
+def date_from_cell(value):
+    """A DateColumn cell -> the ISO date text to store ("" when left blank)."""
+    if pd.isna(value):
+        return ""
+    if hasattr(value, "isoformat"):
+        return value.isoformat()[:10]
+    return str(value).strip()
+
+
 # --- Persistent custom tags for the week editor dropdowns ---------------------------------
 CUSTOM_TAGS_PATH = DATA_DIR / "custom_tags.json"
 _TAG_KINDS = ("projects", "categories", "major_tasks")

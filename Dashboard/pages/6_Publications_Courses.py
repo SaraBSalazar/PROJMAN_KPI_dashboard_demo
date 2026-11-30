@@ -11,6 +11,7 @@ annual report, instead of being written out twice and drifting.
 Publications keep their own older store (publications.json); everything else is in
 cv_outputs.json. Both mirror to Excel on every save."""
 
+import pandas as pd
 import streamlit as st
 
 import kpi_cache as kcache
@@ -70,7 +71,51 @@ entries = all_outputs.setdefault(period_label, [])
 # The tags an entry can be linked to, taken from the tracker itself so the hint can't drift
 # from what the project sheets actually hold.
 PROJECT_TAGS = sorted(kcache.build_project_lookup())
-TAG_HINT = ("Project tags from the tracker: " + ", ".join(PROJECT_TAGS)) if PROJECT_TAGS else ""
+
+# Every editor below has a "date" and/or "projects" column rendered as a DateColumn /
+# MultiselectColumn -- a date picker instead of free-typed text, and a pick-from-the-tracker
+# multiselect instead of a comma-separated string. num_rows has to stay "fixed" once a
+# list-valued column (MultiselectColumn) is involved: Streamlit's dynamic row-adding assigns a
+# new row with df.loc[i, :] = [...], which pandas can't do when one of those values is itself
+# a list. So a fixed pool of blank rows is appended up front instead, and row deletion
+# piggybacks on a plain 🗑 checkbox column rather than num_rows="dynamic"'s built-in
+# row-selection checkboxes (same trick the Overview page's Week editor uses).
+N_BLANK_ROWS = 6
+
+
+def tagged_editor_frame(rows, columns):
+    frame = kd.table_frame(rows, columns)
+    if "date" in columns:
+        frame["date"] = pd.Series([kd.date_to_cell(v) for v in frame["date"]],
+                                  index=frame.index, dtype=object)
+    if "projects" in columns:
+        frame["projects"] = pd.Series([kd.tags_to_cell(v) for v in frame["projects"]],
+                                      index=frame.index, dtype=object)
+    blank_idx = range(len(frame), len(frame) + N_BLANK_ROWS)
+    blanks = {
+        col: pd.Series(
+            [[] for _ in range(N_BLANK_ROWS)] if col == "projects"
+            else [None] * N_BLANK_ROWS if col == "date"
+            else [""] * N_BLANK_ROWS,
+            index=blank_idx, dtype=object)
+        for col in columns
+    }
+    frame = pd.concat([frame, pd.DataFrame(blanks, index=blank_idx)])
+    frame.insert(0, "🗑", False)
+    return frame
+
+
+def tagged_editor_rows(edited, columns, required):
+    """tagged_editor_frame's inverse: drop ticked rows, convert 'date'/'projects' cells back
+    to the text that gets stored, then hand off to kd.table_rows."""
+    edited = edited.copy()
+    ticked = edited["🗑"].fillna(False).astype(bool)
+    edited = edited.loc[~ticked].drop(columns="🗑")
+    if "date" in columns:
+        edited["date"] = [kd.date_from_cell(v) for v in edited["date"]]
+    if "projects" in columns:
+        edited["projects"] = [kd.tags_from_cell(v) for v in edited["projects"]]
+    return kd.table_rows(edited, columns, required=required)
 
 
 def _count(kinds):
@@ -134,22 +179,25 @@ for pub in pub_entries:
 PUB_COLUMNS = ["title", "venue", "date", "url", "projects"]
 if not READONLY:
     with st.expander("✏️ Add or edit publications"):
-        if TAG_HINT:
-            st.caption(TAG_HINT)
+        st.caption("Tick 🗑 then save to remove a row — blank/unfilled rows are harmless to "
+                   "tick too.")
         edited = st.data_editor(
-            kd.table_frame(pub_entries, PUB_COLUMNS), num_rows="dynamic", width="stretch",
+            tagged_editor_frame(pub_entries, PUB_COLUMNS), num_rows="fixed", width="stretch",
             key=f"pub_editor_{period_label}",
             column_config={
+                "🗑": st.column_config.CheckboxColumn(
+                    "🗑", default=False, width="small", help="Tick to delete this row when you save."),
                 "title": st.column_config.TextColumn("Title", width="large", required=True),
                 "venue": st.column_config.TextColumn("Venue", help="Journal, or 'bioRxiv preprint'"),
-                "date": st.column_config.TextColumn("Date", help="YYYY-MM-DD or YYYY-MM"),
+                "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
                 "url": st.column_config.LinkColumn("Link (DOI or URL)"),
-                "projects": st.column_config.TextColumn(
-                    "Related projects", help="Tracker tags, comma-separated, e.g. GEN_014, PROT_005"),
+                "projects": st.column_config.MultiselectColumn(
+                    "Related projects", options=PROJECT_TAGS,
+                    help="Every tracker project this output came out of."),
             },
         )
         if st.button("💾 Save publications", key=f"pub_save_{period_label}"):
-            all_pubs[period_label] = kd.table_rows(edited, PUB_COLUMNS, required="title")
+            all_pubs[period_label] = tagged_editor_rows(edited, PUB_COLUMNS, required="title")
             warning = kd.save_publications(all_pubs)
             if warning:
                 st.session_state["pub_save_warning"] = warning
@@ -194,29 +242,32 @@ def output_section(heading, anchor_id, kinds, caption, title_label, where_label,
     if READONLY:
         return
     with st.expander(f"✏️ Add or edit {heading.lower()}"):
-        if TAG_HINT:
-            st.caption(TAG_HINT)
+        st.caption("Tick 🗑 then save to remove a row — blank/unfilled rows are harmless to "
+                   "tick too.")
         columns = kd.CV_OUTPUT_FIELDS
         edited = st.data_editor(
-            kd.table_frame(rows, columns), num_rows="dynamic", width="stretch",
+            tagged_editor_frame(rows, columns), num_rows="fixed", width="stretch",
             key=f"outputs_{anchor_id}_{period_label}",
             column_config={
+                "🗑": st.column_config.CheckboxColumn(
+                    "🗑", default=False, width="small", help="Tick to delete this row when you save."),
                 "kind": st.column_config.SelectboxColumn("Kind", options=kinds, required=True,
                                                          default=kinds[0]),
                 "title": st.column_config.TextColumn(title_label, width="large", required=True),
                 "where": st.column_config.TextColumn(where_label),
-                "date": st.column_config.TextColumn("Date", help="YYYY-MM, or YYYY"),
+                "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
                 "detail": st.column_config.TextColumn(detail_label, width="large"),
                 "scale": st.column_config.TextColumn(scale_label or "Scale",
                                                      help="Students, attendees, hours — whatever "
                                                           "size means for this kind of output"),
-                "projects": st.column_config.TextColumn(
-                    "Related projects", help="Tracker tags, comma-separated"),
+                "projects": st.column_config.MultiselectColumn(
+                    "Related projects", options=PROJECT_TAGS,
+                    help="Every tracker project this output came out of."),
                 "url": st.column_config.LinkColumn("Link"),
             },
         )
         if st.button(f"💾 Save {heading.lower()}", key=f"save_{anchor_id}_{period_label}"):
-            saved = kd.table_rows(edited, columns, required="title")
+            saved = tagged_editor_rows(edited, columns, required="title")
             for row in saved:
                 if row.get("kind") not in kinds:
                     row["kind"] = kinds[0]
