@@ -125,7 +125,7 @@ projects_now = kcache.load_projects(period["file"], period["sheet"])
 st.caption(f"{len(projects_now)} of {kd.PROJECT_SHEET_ROW_CAP} project rows used in this sheet.")
 
 NEW_PROJECT_KEYS = [
-    "new_project_tag", "new_project_desc", "new_first", "new_register", "new_begin",
+    "new_project_tag", "new_project_desc", "new_first_date", "new_register_date", "new_begin_date",
     "new_trigger_sel", "new_type_sel", "new_output_sel", "new_usertype_sel",
     "new_location_sel", "new_grupo_sel", "new_user_sel",
 ]
@@ -149,9 +149,9 @@ with st.form("new_project_form"):
     user = field_with_options(c8, "User", USER_OPTIONS, "new_user")
 
     c9, c10, c11 = st.columns(3)
-    first_meeting = c9.date_input("First User Meeting/Shared Data", value=datetime.date.today(), key="new_first")
-    register_date = c10.date_input("Register Project", value=datetime.date.today(), key="new_register")
-    begin_date = c11.date_input("Begining", value=datetime.date.today(), key="new_begin")
+    first_meeting = date_or_none(c9, "First User Meeting/Shared Data", None, "new_first")
+    register_date = date_or_none(c10, "Register Project", None, "new_register")
+    begin_date = date_or_none(c11, "Begining", None, "new_begin")
 
     st.caption(
         "Project Outputs is here because the expected output is usually known upfront -- "
@@ -181,6 +181,7 @@ with st.form("new_project_form"):
                     "Register Project": register_date,
                     "Begining": begin_date,
                 })
+                kd.add_custom_tags(projects=[project_tag.strip()])
                 st.success(f"Added \"{project_tag}\" to {period['sheet']}.")
                 clear_fields(NEW_PROJECT_KEYS)
                 st.rerun()
@@ -247,20 +248,14 @@ else:
         e_user = field_with_options(c8, "User", USER_OPTIONS, f"edit_user_{edit_tag}", current=_clean_cell(row.get("User")))
 
         c9, c10, c11 = st.columns(3)
-        e_first = c9.date_input(
-            "First User Meeting/Shared Data",
-            value=row["First User Meeting/Shared Data"].date() if pd.notna(row.get("First User Meeting/Shared Data")) else datetime.date.today(),
-            key=f"edit_first_{edit_tag}",
+        e_first = date_or_none(
+            c9, "First User Meeting/Shared Data", row.get("First User Meeting/Shared Data"), f"edit_first_{edit_tag}",
         )
-        e_register = c10.date_input(
-            "Register Project",
-            value=row["Register Project"].date() if pd.notna(row.get("Register Project")) else datetime.date.today(),
-            key=f"edit_register_{edit_tag}",
+        e_register = date_or_none(
+            c10, "Register Project", row.get("Register Project"), f"edit_register_{edit_tag}",
         )
-        e_begin = c11.date_input(
-            "Begining",
-            value=row["Begining"].date() if pd.notna(row.get("Begining")) else datetime.date.today(),
-            key=f"edit_begin_{edit_tag}",
+        e_begin = date_or_none(
+            c11, "Begining", row.get("Begining"), f"edit_begin_{edit_tag}",
         )
 
         c12, c13 = st.columns(2)
