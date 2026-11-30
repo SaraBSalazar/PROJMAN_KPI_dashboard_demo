@@ -861,7 +861,7 @@ computer only, and never in the project folder.
 with tab_break:
     g1, g2, _ = st.columns([1.3, 1.3, 3])
     level1_label = g1.selectbox("Group by", list(LEVELS), index=0, key="tt_level1")
-    level2_label = g2.selectbox("Then by", [NONE_LEVEL] + list(LEVELS), index=3, key="tt_level2")
+    level2_label = g2.selectbox("Then by", [NONE_LEVEL] + list(LEVELS), index=2, key="tt_level2")
     level1 = LEVELS[level1_label]
     level2 = LEVELS.get(level2_label) if level2_label != NONE_LEVEL else None
     if level2 == level1:
