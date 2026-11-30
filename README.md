@@ -180,7 +180,7 @@ together instead of being scattered through one flat list.
   typed here is a tag the whole dashboard knows), and the week shows up two ways: a
   **calendar** — one block per stretch of work at the hour it happened, coloured by category
   or project, overlapping stretches side by side, anything past midnight drawn in both days
-  — and a **breakdown** — hours per day for every project, split by major task (or any other
+  — and a **breakdown** — hours per day for every project, split by category (or any other
   pair of fields), ordered by total. The breakdown alone can be narrowed to **a
   slice of the week** — pick days and a time-of-day window and it answers "what did Friday
   afternoon actually go on". It *clips* rather than filters: a stretch running 13:00–16:00
@@ -205,7 +205,8 @@ together instead of being scattered through one flat list.
   `Data/time_entries.csv` is *not* the time log: it is the other half of it. `track_time.csv`
   is one row per project/category/major task **per week**, which is the right shape to report
   and a hopeless shape to record in; the tracker holds the stretches, and **⬆ Send this week
-  to the time log** folds them into exactly those weekly rows. Every row it would write is
+  to the time log** — a panel on the breakdown tab, next to the sums it's built from — folds
+  them into exactly those weekly rows. Every row it would write is
   shown first, with what the log holds now beside it and the hours editable, so nothing is
   written you didn't look at. Pushing the same week twice changes nothing, and rows the log
   has but the tracker doesn't are never touched.
