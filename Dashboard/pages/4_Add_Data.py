@@ -55,13 +55,24 @@ def field_with_options(container, label, options, key, current=""):
 
 
 def date_or_none(container, label, current, key):
-    """An optional date: an empty, clearable date field (st.date_input(value=None)) that
-    returns None when left blank -- works inside st.form, unlike the old checkbox+disabled
-    pattern, which couldn't enable the field until the form was submitted."""
+    """An optional date -- no extra checkbox needed. Tested directly: st.date_input only grows
+    a real clear ("×") button next to the calendar icon when the *Python-side* `value` it's
+    called with is None -- passing the actual current date instead (so an edit field shows
+    pre-filled) suppresses that button for good. Backspacing the date out by hand isn't a
+    substitute: it edits one segment (year/month/day) at a time, and the moment focus leaves
+    the field with only some segments cleared, the whole thing silently snaps back to the
+    last complete date. So `value=None` is passed unconditionally here, and an existing date
+    is seeded straight into the widget's own session state instead, once, the first time
+    this key appears -- that still shows pre-filled on load, but keeps the × live and
+    reliable for clearing it."""
+    state_key = f"{key}_date"
+    if pd.notna(current) and state_key not in st.session_state:
+        st.session_state[state_key] = current.date()
     return container.date_input(
-        f"{label} (leave empty if none)",
-        value=(current.date() if pd.notna(current) else None),
-        key=f"{key}_date",
+        f"{label} (leave empty if none)", value=None, key=state_key,
+        help="To clear this date, click the × next to the calendar icon -- backspacing "
+             "digit by digit can leave it half-cleared and it'll snap back when you click "
+             "away.",
     )
 
 
@@ -82,7 +93,7 @@ if st.session_state.get("readonly", False):
     st.info("📖 This page is unavailable in the read-only shared view.", icon="📖")
     st.stop()
 
-page_nav([("New project", "new-project"), ("Edit a project", "edit-project"), ("Consultation meeting", "new-meeting")])
+page_nav([("Edit a project", "edit-project"), ("New project", "new-project"), ("Consultation meeting", "new-meeting")])
 st.caption(
     "Every save here touches only the one row being added or edited, via openpyxl -- nothing "
     "else on the sheet (including formulas) is rewritten. For anything beyond that, use Excel directly."
@@ -117,82 +128,6 @@ USER_OPTIONS = kcache.project_field_options(periods, "User")
 # keep their vocabulary available), not the project sheets.
 MEETING_OUTPUT_OPTIONS = kcache.meeting_field_options(periods, "Meeting Outputs")
 
-# --- New project -----------------------------------------------------------------------
-anchor("new-project")
-st.subheader(f"New project — {period_label}")
-
-projects_now = kcache.load_projects(period["file"], period["sheet"])
-st.caption(f"{len(projects_now)} of {kd.PROJECT_SHEET_ROW_CAP} project rows used in this sheet.")
-
-NEW_PROJECT_KEYS = [
-    "new_project_tag", "new_project_desc", "new_first_date", "new_register_date", "new_begin_date",
-    "new_trigger_sel", "new_type_sel", "new_output_sel", "new_usertype_sel",
-    "new_location_sel", "new_grupo_sel", "new_user_sel",
-]
-
-with st.form("new_project_form"):
-    c1, c2 = st.columns(2)
-    project_tag = c1.text_input("Project tag *", help="e.g. GEN_014", key="new_project_tag")
-    short_description = c2.text_input("Short description", key="new_project_desc")
-
-    c3, c4, c4b = st.columns(3)
-    project_trigger = field_with_options(c3, "Project Trigger", TRIGGER_OPTIONS, "new_trigger")
-    type_of_data = field_with_options(c4, "Type of Data", TYPE_OPTIONS, "new_type")
-    project_outputs = field_with_options(
-        c4b, "Project Outputs", OUTPUT_OPTIONS, "new_output",
-    )
-
-    c5, c6, c7, c8 = st.columns(4)
-    user_type = field_with_options(c5, "User Type", USER_TYPE_OPTIONS, "new_usertype")
-    user_location = field_with_options(c6, "User Location", LOCATION_OPTIONS, "new_location")
-    grupo = field_with_options(c7, "Grupo", GRUPO_OPTIONS, "new_grupo")
-    user = field_with_options(c8, "User", USER_OPTIONS, "new_user")
-
-    c9, c10, c11 = st.columns(3)
-    first_meeting = date_or_none(c9, "First User Meeting/Shared Data", None, "new_first")
-    register_date = date_or_none(c10, "Register Project", None, "new_register")
-    begin_date = date_or_none(c11, "Begining", None, "new_begin")
-
-    st.caption(
-        "Project Outputs is here because the expected output is usually known upfront -- "
-        "leave it empty if it isn't yet. Hours in Timesheet, Number of Reports/Meetings, Final "
-        "Report Sent, Closing Day, and the rest are left blank -- fill those in as the "
-        "project actually progresses (via **Edit a project** below; the hours column is a "
-        "live formula and populates on its own)."
-    )
-
-    submitted = st.form_submit_button("➕ Add project")
-    if submitted:
-        if not project_tag.strip():
-            st.error("Project tag is required.")
-        else:
-            try:
-                kd.append_project_row(period["file"], period["sheet"], {
-                    "Project tag": project_tag.strip(),
-                    "Short Description": short_description.strip(),
-                    "Project Trigger": project_trigger,
-                    "Type of Data": type_of_data,
-                    "Project Outputs": project_outputs,
-                    "User Type": user_type,
-                    "User Location": user_location,
-                    "Grupo": grupo,
-                    "User": user,
-                    "First User Meeting/Shared Data": first_meeting,
-                    "Register Project": register_date,
-                    "Begining": begin_date,
-                })
-                kd.add_custom_tags(projects=[project_tag.strip()])
-                st.success(f"Added \"{project_tag}\" to {period['sheet']}.")
-                clear_fields(NEW_PROJECT_KEYS)
-                st.rerun()
-            except ValueError as e:
-                st.error(str(e))
-            except PermissionError:
-                st.error(f"Couldn't save — {period['file'].name} is open in Excel (or locked "
-                         "by OneDrive). Close it and submit again.")
-
-st.divider()
-
 # --- Edit an existing project ------------------------------------------------------------
 anchor("edit-project")
 st.subheader(f"Edit a project — {period_label}")
@@ -203,12 +138,65 @@ st.caption(
     "on that chart."
 )
 
+projects_now = kcache.load_projects(period["file"], period["sheet"])
 project_tags = projects_now["Project tag"].dropna().astype(str).tolist()
 if not project_tags:
     st.caption("No projects in this sheet yet.")
 else:
     edit_tag = st.selectbox("Project to edit", project_tags, key="edit_project_select")
     row = projects_now.loc[projects_now["Project tag"] == edit_tag].iloc[0]
+
+    st.markdown("**📨 Updates sent to the user**")
+    st.caption(
+        "New as of 30 Nov 2026, so there's no history before that date. Log it every time "
+        "you message or meet the user about this project -- each entry draws as a gold dot "
+        "on the **Turnaround** chart (Projects Review page), so a long gap before today "
+        "reads as overdue for a follow-up."
+    )
+    contact_log = kd.load_contact_log()
+    contact_entries = contact_log.get(edit_tag, [])
+    if contact_entries:
+        last_entry = contact_entries[-1]
+        last_date = pd.Timestamp(last_entry["date"])
+        days_since = (pd.Timestamp.now().normalize() - last_date).days
+        st.caption(
+            f"Last update: **{kd.format_days(days_since)} ago** ({last_date.strftime('%d %b %Y')})"
+            + (f" — _{last_entry['note']}_" if last_entry["note"] else "")
+            + f". {len(contact_entries)} logged in total."
+        )
+        with st.expander(f"History ({len(contact_entries)})"):
+            for idx in range(len(contact_entries) - 1, -1, -1):
+                e = contact_entries[idx]
+                d = pd.Timestamp(e["date"])
+                h1, h2 = st.columns([6, 1])
+                h1.markdown(f"**{d.strftime('%d %b %Y')}**" + (f" — {e['note']}" if e["note"] else ""))
+                if h2.button("🗑️", key=f"del_contact_{edit_tag}_{idx}", help="Delete this entry"):
+                    try:
+                        kd.save_contact_log(kd.remove_contact_entry(contact_log, edit_tag, idx))
+                    except PermissionError:
+                        st.error("Couldn't save — project_contact_log.json is locked "
+                                 "(OneDrive sync?). Try again in a moment.")
+                    else:
+                        st.rerun()
+    else:
+        st.caption("No updates logged yet for this project.")
+
+    with st.form(f"contact_log_form_{edit_tag}"):
+        cl1, cl2 = st.columns([1, 3])
+        c_date = cl1.date_input("Date", value=datetime.date.today(), key=f"contact_date_{edit_tag}")
+        c_note = cl2.text_input(
+            "Note (optional)", key=f"contact_note_{edit_tag}",
+            placeholder="e.g. sent progress update, asked for missing samples",
+        )
+        if st.form_submit_button("✉️ Log update sent to the user"):
+            try:
+                kd.save_contact_log(kd.add_contact_entry(contact_log, edit_tag, c_date, c_note))
+            except PermissionError:
+                st.error("Couldn't save — project_contact_log.json is locked (OneDrive sync?). "
+                         "Try again in a moment.")
+            else:
+                st.success("Logged.")
+                st.rerun()
 
     with st.form(f"edit_project_form_{period_label}_{edit_tag}"):
         c1, c2, c2b = st.columns([2, 1, 1])
@@ -304,6 +292,80 @@ else:
                 st.error(f"Couldn't save — {period['file'].name} is open in Excel (or locked "
                          "by OneDrive). Close it and submit again; your entries are still in "
                          "the form above.")
+
+st.divider()
+
+# --- New project -----------------------------------------------------------------------
+anchor("new-project")
+st.subheader(f"New project — {period_label}")
+st.caption(f"{len(projects_now)} of {kd.PROJECT_SHEET_ROW_CAP} project rows used in this sheet.")
+
+NEW_PROJECT_KEYS = [
+    "new_project_tag", "new_project_desc", "new_first_date", "new_register_date", "new_begin_date",
+    "new_trigger_sel", "new_type_sel", "new_output_sel", "new_usertype_sel",
+    "new_location_sel", "new_grupo_sel", "new_user_sel",
+]
+
+with st.form("new_project_form"):
+    c1, c2 = st.columns(2)
+    project_tag = c1.text_input("Project tag *", help="e.g. GEN_014", key="new_project_tag")
+    short_description = c2.text_input("Short description", key="new_project_desc")
+
+    c3, c4, c4b = st.columns(3)
+    project_trigger = field_with_options(c3, "Project Trigger", TRIGGER_OPTIONS, "new_trigger")
+    type_of_data = field_with_options(c4, "Type of Data", TYPE_OPTIONS, "new_type")
+    project_outputs = field_with_options(
+        c4b, "Project Outputs", OUTPUT_OPTIONS, "new_output",
+    )
+
+    c5, c6, c7, c8 = st.columns(4)
+    user_type = field_with_options(c5, "User Type", USER_TYPE_OPTIONS, "new_usertype")
+    user_location = field_with_options(c6, "User Location", LOCATION_OPTIONS, "new_location")
+    grupo = field_with_options(c7, "Grupo", GRUPO_OPTIONS, "new_grupo")
+    user = field_with_options(c8, "User", USER_OPTIONS, "new_user")
+
+    c9, c10, c11 = st.columns(3)
+    first_meeting = date_or_none(c9, "First User Meeting/Shared Data", None, "new_first")
+    register_date = date_or_none(c10, "Register Project", None, "new_register")
+    begin_date = date_or_none(c11, "Begining", None, "new_begin")
+
+    st.caption(
+        "Project Outputs is here because the expected output is usually known upfront -- "
+        "leave it empty if it isn't yet. Hours in Timesheet, Number of Reports/Meetings, Final "
+        "Report Sent, Closing Day, and the rest are left blank -- fill those in as the "
+        "project actually progresses (via **Edit a project** above; the hours column is a "
+        "live formula and populates on its own)."
+    )
+
+    submitted = st.form_submit_button("➕ Add project")
+    if submitted:
+        if not project_tag.strip():
+            st.error("Project tag is required.")
+        else:
+            try:
+                kd.append_project_row(period["file"], period["sheet"], {
+                    "Project tag": project_tag.strip(),
+                    "Short Description": short_description.strip(),
+                    "Project Trigger": project_trigger,
+                    "Type of Data": type_of_data,
+                    "Project Outputs": project_outputs,
+                    "User Type": user_type,
+                    "User Location": user_location,
+                    "Grupo": grupo,
+                    "User": user,
+                    "First User Meeting/Shared Data": first_meeting,
+                    "Register Project": register_date,
+                    "Begining": begin_date,
+                })
+                kd.add_custom_tags(projects=[project_tag.strip()])
+                st.success(f"Added \"{project_tag}\" to {period['sheet']}.")
+                clear_fields(NEW_PROJECT_KEYS)
+                st.rerun()
+            except ValueError as e:
+                st.error(str(e))
+            except PermissionError:
+                st.error(f"Couldn't save — {period['file'].name} is open in Excel (or locked "
+                         "by OneDrive). Close it and submit again.")
 
 st.divider()
 

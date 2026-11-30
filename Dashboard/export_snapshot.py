@@ -510,7 +510,9 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     # ---- Turnaround ------------------------------------------------------------------------
     # The per-project journey and the median turnaround figures -- worth sharing. The
     # dashboard's "Needs attention" list is deliberately NOT exported: stalling-project
-    # tracking is internal working state, not something to hand to a reader.
+    # tracking is internal working state, not something to hand to a reader. Same reasoning
+    # keeps the contact log's gold dots (kd.load_contact_log) out of this chart -- when the
+    # user was last messaged is working state too, not for the shared snapshot.
     # pause_notes has to go INTO lead_time_table, not just to the chart afterwards: that's
     # where each paused week picks up its note and its two forgive flags, and where the
     # forgiven days come out of working_days_counted / total_days_counted. Building the

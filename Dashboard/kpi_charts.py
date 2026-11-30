@@ -14,7 +14,7 @@ from kpi_data import (
     pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
-    _name_variants, effective_received_date, effective_workload_start, format_hm,
+    _name_variants, effective_received_date, effective_workload_start, format_days, format_hm,
     format_week_label, project_hours_with_source, project_lookup_label,
 )
 
@@ -1177,7 +1177,8 @@ def fig_goals_at_a_glance(goals_df):
 MIN_BAR_SPAN = 0.012  # shortest drawn bar, as a fraction of the date range on screen
 
 
-def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, period_start=None):
+def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, period_start=None,
+                         contact_log=None):
     """One row per project on a date axis, split into two stages: waiting (first contact ->
     work started) and working, the latter drawn as the *formal/Timesheet* record -- Begining ->
     Closing Day, or -> today while not yet administratively closed (`bar_end`/`admin_done`
@@ -1211,6 +1212,11 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     Internal projects draw faded + hatched across both stages -- the same visual language
     as an inherited wait, in blue rather than orange -- because lead_time_summary leaves
     them out of the medians.
+    `contact_log` (from kd.load_contact_log: {project: [{"date", "note"}, ...]}) draws one
+    gold dot per logged "update sent to the user" -- independent of hours logged, since a
+    status email leaves no trace in the time log. A long gap between the last dot and the
+    "today" line reads as overdue for a follow-up; the hovertext gives the note and how many
+    days since that update and since the one before it.
     Every hovertext also carries the project's `description` (Short Description), when set.
     A span too short to see at this zoom is widened to MIN_BAR_SPAN (tooltips keep the real
     figure), so a project delivered in a day still shows up instead of vanishing.
@@ -1238,6 +1244,11 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     right_edge = clean["bar_end"].max() if "bar_end" in clean.columns else clean["work_end"].max()
     if "report" in clean.columns and clean["report"].notna().any():
         right_edge = max(right_edge, clean["report"].max())
+    if contact_log:
+        contact_dates = [pd.Timestamp(e["date"]) for t in clean["Project tag"]
+                         for e in (contact_log.get(t) or [])]
+        if contact_dates:
+            right_edge = max(right_edge, max(contact_dates))
 
     # Shortest bar the eye can still catch, in days -- taken as a fraction of the range the
     # chart actually covers rather than a fixed number of days, so it stays about the same
@@ -1468,6 +1479,32 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
                               f"{'before' if d < 0 else 'after'} Closing Day")
                            for t, r, d in zip(sub["Project tag"], sub["report"], deltas)],
                 hoverinfo="text",
+            ))
+
+    if contact_log:
+        gold = TL_PALETTE_DARK[3] if _DARK else TL_PALETTE[3]
+        cx, cy, ctext = [], [], []
+        for t in clean["Project tag"]:
+            prev = None
+            for e in (contact_log.get(t) or []):
+                d = pd.Timestamp(e["date"])
+                days_ago = (today - d).days
+                note = (e.get("note") or "").strip()
+                gap_line = (f"<br>{format_days((d - prev).days)} since the previous update"
+                           if prev is not None else "")
+                cx.append(d)
+                cy.append(_wrap_label(t, 20))
+                ctext.append(f"<b>{t}</b><br>Update sent to user: {d.strftime('%d %b %Y')} "
+                             f"({format_days(days_ago)} ago)"
+                             + (f"<br><i>{note}</i>" if note else "")
+                             + gap_line)
+                prev = d
+        if cx:
+            fig.add_trace(go.Scatter(
+                x=cx, y=cy, mode="markers", name="Update sent to user",
+                marker=dict(symbol="circle", size=10, color=gold,
+                           line=dict(color=TL_SURFACE, width=1.5)),
+                hovertext=ctext, hoverinfo="text",
             ))
 
     # The reporting year's own start (15 Oct) -- only when it actually falls inside the

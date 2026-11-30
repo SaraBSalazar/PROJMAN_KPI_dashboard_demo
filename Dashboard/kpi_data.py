@@ -3311,6 +3311,60 @@ def save_pause_notes(notes):
                                 encoding="utf-8")
 
 
+# --- Contact log: every time an update/message was sent to the user -- independent of hours
+# logged, since "I emailed them a progress update" leaves no trace in the time log. Stored the
+# same way as pause notes (project_contact_log.json, read/written directly by the Add Data
+# page, no caching), and drawn as a marker per entry on the turnaround chart
+# (fig_lead_time_stages) so a gap between the last dot and "today" reads as "overdue for a
+# follow-up" at a glance. Introduced 30 Nov 2026, so there's no history before that date.
+CONTACT_LOG_PATH = DATA_DIR / "project_contact_log.json"
+
+
+def load_contact_log():
+    """{project: [{"date": iso string, "note": str}, ...]}, oldest entry first. Tolerant of a
+    missing/corrupt file, same as load_pause_notes."""
+    if not CONTACT_LOG_PATH.exists():
+        return {}
+    try:
+        data = json.loads(CONTACT_LOG_PATH.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    out = {}
+    for proj, entries in (data or {}).items():
+        cleaned = [{"date": str(e.get("date", "")), "note": str(e.get("note", "")).strip()}
+                   for e in (entries or []) if e.get("date")]
+        if cleaned:
+            out[str(proj)] = sorted(cleaned, key=lambda e: e["date"])
+    return out
+
+
+def add_contact_entry(log, project_tag, date, note=""):
+    """Append one "update sent to the user" entry to `log` in place and return it -- the Add
+    Data page's one-click way to log a contact without hand-editing JSON."""
+    entry = {"date": pd.Timestamp(date).date().isoformat(), "note": (note or "").strip()}
+    log.setdefault(project_tag, []).append(entry)
+    log[project_tag].sort(key=lambda e: e["date"])
+    return log
+
+
+def remove_contact_entry(log, project_tag, index):
+    """Delete one contact-log entry by its position in log[project_tag] (oldest-first, as
+    load_contact_log returns it) and return `log` -- the Add Data page's undo for a
+    mis-logged or duplicate update."""
+    entries = log.get(project_tag) or []
+    if 0 <= index < len(entries):
+        entries.pop(index)
+    return log
+
+
+def save_contact_log(log):
+    """Persist the contact log, dropping a project once it has no entries left. Callers
+    should guard with PermissionError like every other save."""
+    cleaned = {proj: entries for proj, entries in log.items() if entries}
+    CONTACT_LOG_PATH.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False),
+                                encoding="utf-8")
+
+
 def lead_time_summary(lead_df):
     """Median turnaround figures from `lead_time_table`, ignoring flagged (bad-date) rows
     and internal projects (no external user waits on those, so they aren't turnaround --
