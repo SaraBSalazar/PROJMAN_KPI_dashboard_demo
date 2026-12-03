@@ -22,11 +22,11 @@ showSidebarBorder = true
 [theme.light]
 primaryColor = "#1f5c99"
 backgroundColor = "#fcfcfb"
-secondaryBackgroundColor = "#f3f2ec"
+secondaryBackgroundColor = "#eef1f4"
 textColor = "#0b0b0b"
 linkColor = "#1f5c99"
-borderColor = "#e1e0d9"
-dataframeBorderColor = "#e1e0d9"
+borderColor = "#b9c2cb"
+dataframeBorderColor = "#b9c2cb"
 
 [theme.dark]
 primaryColor = "#4a84c9"

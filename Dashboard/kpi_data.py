@@ -54,7 +54,18 @@ TL_CRITICAL = "#d03b3b"  # status: decrease
 # surface #1a1a19): worst adjacent CVD ΔE 8.9 light / 9.2 dark, worst adjacent
 # normal-vision ΔE 18.1 light / 17.1 dark, contrast >= 3:1 on all 8 slots in both modes
 # (an improvement over the original default, which needed a contrast-relief WARN for 3 slots).
-TL_PALETTE = ["#1f5c99", "#c1622e", "#1a8f6b", "#b8860b", "#b5577a", "#3a7d2c", "#5c4a8f", "#b23a3a"]
+#
+# TL_PALETTE[3] (light only) was later swapped from goldenrod "#b8860b" to a cooler, more
+# desaturated "dusty mauve-violet" -- the gold read as unprofessional. Re-checked against the
+# other 7 light slots with the same _relative_luminance/_contrast_ratio math this module's
+# callers already use (kpi_charts._contrast_ratio) plus a Machado-Oliveira-Fernandes CVD
+# simulation (deuteranopia/protanopia) rather than the skill's OKLab ΔE validator: worst-case
+# RGB separation improved on every axis vs. the gold it replaced (normal-vision 51.0->65.3,
+# deutan 32.1->46.9, protan 48.4->57.0) and contrast against the #fcfcfb surface stayed >=3:1
+# (3.17->3.43). TL_PALETTE_DARK[3] is untouched -- dark mode keeps the amber "#a87910" -- so the
+# "gold dot" wording in pages/1_Projects_Review.py and pages/4_Add_Data.py was generalized to
+# "dot" since it's no longer gold in light mode.
+TL_PALETTE = ["#1f5c99", "#c1622e", "#1a8f6b", "#9a7fa6", "#b5577a", "#3a7d2c", "#5c4a8f", "#b23a3a"]
 TL_PALETTE_DARK = ["#4a84c9", "#c76a35", "#29ab82", "#a87910", "#b2567d", "#5c9c4a", "#7a68b3", "#c75555"]
 
 # Gains & Outputs page: a named maturity/status palette for the 3 ordered states (Potential ->

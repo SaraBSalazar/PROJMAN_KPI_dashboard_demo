@@ -42,8 +42,8 @@ SHARE_DIR = Path(__file__).resolve().parent.parent / "Share"
 # guarded so an explicit data-theme choice wins over the OS.
 CSS = """
 :root {
-  --surface: #fcfcfb; --card: #ffffff; --ink: #0b0b0b; --ink-2: #52514e;
-  --ink-3: #898781; --line: #e1e0d9; --accent: #1f5c99; --accent-soft: #eef3f8;
+  --surface: #fcfcfb; --card: #eef1f4; --ink: #0b0b0b; --ink-2: #52514e;
+  --ink-3: #898781; --line: #b9c2cb; --accent: #1f5c99; --accent-soft: #eef3f8;
   --good: #0ca30c; --critical: #d03b3b;
   --pill-yes-bg: #e7f6e7; --pill-yes-ink: #07650a;
   --pill-no-bg: #fbeaea; --pill-no-ink: #9c2424;

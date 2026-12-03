@@ -14,8 +14,8 @@ import re
 
 # Dashboard tokens, same values as kpi_style/.streamlit/config.toml. Kept as one dict per
 # theme so the whole sheet below is written once against token names.
-LIGHT = dict(surface="#ffffff", ink="#1a1a1a", ink2="#52514e", muted="#898781",
-             line="#e1e0d9", accent="#1f5c99", accent_soft="#eef3f8")
+LIGHT = dict(surface="#eef1f4", ink="#1a1a1a", ink2="#52514e", muted="#898781",
+             line="#b9c2cb", accent="#1f5c99", accent_soft="#eef3f8")
 DARK = dict(surface="#232321", ink="#e8e8e6", ink2="#d0cec7", muted="#938f87",
             line="#3c3b38", accent="#4a84c9", accent_soft="#223042")
 

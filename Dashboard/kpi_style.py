@@ -24,13 +24,13 @@ def static_url(name):
     return f"app/static/{name}" if (STATIC / name).exists() else None
 
 # Same token values as export_snapshot.py's CSS and kpi_charts' light/dark themes.
-LIGHT = dict(card="#ffffff", ink2="#52514e", ink3="#898781", line="#e1e0d9",
+LIGHT = dict(card="#eef1f4", ink2="#52514e", ink3="#898781", line="#b9c2cb",
              accent="#1f5c99", accent_soft="#eef3f8")
 DARK = dict(card="#232321", ink2="#d0cec7", ink3="#938f87", line="#3c3b38",
             accent="#4a84c9", accent_soft="#223042")
 
 # Same token values as export_snapshot.py's CSS and kpi_charts' light/dark themes.
-LIGHT = dict(card="#ffffff", ink2="#52514e", ink3="#898781", line="#e1e0d9",
+LIGHT = dict(card="#eef1f4", ink2="#52514e", ink3="#898781", line="#b9c2cb",
              accent="#1f5c99", accent_soft="#eef3f8")
 DARK = dict(card="#232321", ink2="#d0cec7", ink3="#938f87", line="#3c3b38",
             accent="#4a84c9", accent_soft="#223042")

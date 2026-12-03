@@ -112,7 +112,7 @@ st.caption(
     "**working** = from there until the final report. The **◆ diamond** marks when work "
     "*really* began per the time log (first week with hours), which can sit before or after "
     f"the tracker's Timesheet-fed date; pauses ({kd.PAUSE_MIN_WEEKS}+ week"
-    f"{'' if kd.PAUSE_MIN_WEEKS == 1 else 's'} with no hours) show in gray. The **● gold dot** "
+    f"{'' if kd.PAUSE_MIN_WEEKS == 1 else 's'} with no hours) show in gray. The **● dot** "
     "marks an update sent to the user (logged on **Add Data**) — a long gap before today "
     "reads as overdue for a follow-up."
 )
@@ -146,7 +146,7 @@ with st.expander("ℹ️ How these numbers are calculated"):
   project the way Internal does. They're independent on purpose — a week that shouldn't
   count as real work might still be time the user genuinely spent waiting (forgive working
   time only), or the reverse.
-- **Update sent to user (● gold dot)** — logged on the **Add Data** page's Edit a project
+- **Update sent to user (● dot)** — logged on the **Add Data** page's Edit a project
   section each time you message or meet the user, independent of hours logged (a status
   email leaves no trace in the time log). New as of 30 Nov 2026, so there's no history
   before that date. Hover a dot for its note and days since the previous one.

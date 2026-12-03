@@ -164,7 +164,7 @@ else:
     st.markdown("**📨 Updates sent to the user**")
     st.caption(
         "New as of 30 Nov 2026, so there's no history before that date. Log it every time "
-        "you message or meet the user about this project -- each entry draws as a gold dot "
+        "you message or meet the user about this project -- each entry draws as a dot "
         "on the **Turnaround** chart (Projects Review page), so a long gap before today "
         "reads as overdue for a follow-up."
     )

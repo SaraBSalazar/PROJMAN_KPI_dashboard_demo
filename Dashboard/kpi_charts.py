@@ -1489,7 +1489,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
             ))
 
     if contact_log:
-        gold = TL_PALETTE_DARK[3] if _DARK else TL_PALETTE[3]
+        contact_color = TL_PALETTE_DARK[3] if _DARK else TL_PALETTE[3]
         cx, cy, ctext = [], [], []
         for t in clean["Project tag"]:
             prev = None
@@ -1509,7 +1509,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         if cx:
             fig.add_trace(go.Scatter(
                 x=cx, y=cy, mode="markers", name="Update sent to user",
-                marker=dict(symbol="circle", size=10, color=gold,
+                marker=dict(symbol="circle", size=10, color=contact_color,
                            line=dict(color=TL_SURFACE, width=1.5)),
                 hovertext=ctext, hoverinfo="text",
             ))
