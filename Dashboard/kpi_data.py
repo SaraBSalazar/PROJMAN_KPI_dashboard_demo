@@ -2345,6 +2345,31 @@ def set_cv_bullets(cv, experience_id, bullets):
     return cv
 
 
+def add_cv_skill_era(cv, era, before=None, default="not used"):
+    """Add a new era column to every row of cv['skill_matrix'], defaulting the new cell to
+    `default` so a skill that predates the era still gets an explicit value rather than being
+    silently absent (fig_cv_skill_matrix and cv_section_columns both read whatever key order
+    each row actually has, so this is the one place that order needs to be right).
+
+    `before` names an existing era to insert ahead of -- for adding an era that comes earlier
+    than what's already there. Left as None, the new era is appended after every existing one,
+    which is where a new (more recent) era belongs. A row missing the `before` key (an older
+    hand-edit that never got that era) just gets the new one appended instead, since there is
+    no sensible position to insert it at in that row."""
+    for row in cv.get("skill_matrix", []):
+        if before and before in row:
+            rebuilt = {}
+            for key, value in row.items():
+                if key == before:
+                    rebuilt[era] = default
+                rebuilt[key] = value
+            row.clear()
+            row.update(rebuilt)
+        else:
+            row[era] = default
+    return cv
+
+
 # --- ADA outputs: publications' siblings, logged per reporting period ----------------------
 # Courses, conference contributions, juries and outreach done in the ADA role. They used to
 # go into the free-form "beyond projects" cards, which can hold the text but not count it;

@@ -3165,7 +3165,13 @@ def fig_cv_skill_matrix(skill_matrix, title="What each era was built on"):
         fig.update_layout(**base_layout(title, width=700, height=260))
         return fig
 
-    eras = [c for c in rows[0] if c != "skill"]
+    # Union across every row, not just row 0 -- a skill added after a new era column, or an
+    # era column added to some rows but not others, must not silently vanish from the chart.
+    eras = []
+    for row in rows:
+        for key in row:
+            if key != "skill" and key not in eras:
+                eras.append(key)
     normal = (TL_PALETTE_DARK if _DARK else TL_PALETTE)[0]
     colors = {"used": normal, "basic": normal, "not used": TL_BASELINE}
 

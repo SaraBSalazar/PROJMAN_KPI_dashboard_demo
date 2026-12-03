@@ -201,7 +201,11 @@ if EDIT:
 show(cvv.outputs_stats(counts, cv["cv_stats"]))
 
 # --- Details ---------------------------------------------------------------------------------
-st.markdown('<div class="cv"><h2 id="details">Details</h2></div>', unsafe_allow_html=True)
+# A plain anchor div ahead of the heading, not an id on the <h2> itself -- Streamlit's markdown
+# renderer auto-slugifies heading ids from their text (here that happens to still read
+# "details", which is why this one looked fine; see "skills" below for where it doesn't).
+ks.anchor("details")
+st.markdown('<div class="cv"><h2>Details</h2></div>', unsafe_allow_html=True)
 
 show(cvv.experience(cv["experience"], lambda i: kd.cv_bullets_for(cv, i), date_label))
 if EDIT:
@@ -264,12 +268,39 @@ show(cvv.simple_section("Volunteering and languages", volunteering, "item", ["da
 section_editor("volunteering_languages", "Volunteering and languages", required="item")
 
 # --- Where each skill was used ---------------------------------------------------------------
-st.markdown('<div class="cv"><h2 id="skills">Where each skill was used</h2></div>',
+# id="skills" on the <h2> itself used to be the target here, but Streamlit's markdown renderer
+# rewrites a heading's id to a slug of its own text ("where-each-skill-was-used") regardless of
+# what's in the markup -- so the "Skills by era" nav link's href="#skills" matched nothing. A
+# plain anchor div ahead of the heading isn't a heading itself, so it keeps the id we give it.
+ks.anchor("skills")
+st.markdown('<div class="cv"><h2>Where each skill was used</h2></div>',
             unsafe_allow_html=True)
 st.plotly_chart(kc.fig_cv_skill_matrix(cv["skill_matrix"]), width="content")
 section_editor("skill_matrix", "Where each skill was used", required="skill",
                caption="One row per skill, one column per era. Values: used, basic, not used. "
-                       "Add a column to add an era.")
+                       "Use the control below to add a new era column.")
+if EDIT:
+    existing_eras = [c for c in kd.cv_section_columns("skill_matrix", cv["skill_matrix"])
+                     if c != "skill"]
+    position_before = {"At the end (after every era)": None}
+    position_before.update({f'Before "{era}"': era for era in existing_eras})
+    with st.form("cv_skill_matrix_add_era", clear_on_submit=True):
+        c1, c2 = st.columns([3, 2])
+        new_era = c1.text_input(
+            "New era column", placeholder="e.g. Service 2025–now", label_visibility="collapsed",
+            key="cv_new_era_column")
+        position = c2.selectbox(
+            "Position", position_before.keys(), label_visibility="collapsed",
+            key="cv_new_era_position")
+        if st.form_submit_button("+ Add an era column"):
+            era = new_era.strip()
+            if not era:
+                st.warning("Enter a name for the new era column first.")
+            elif era in existing_eras:
+                st.warning(f"'{era}' is already a column.")
+            else:
+                kd.add_cv_skill_era(cv, era, before=position_before[position])
+                save(f"Added '{era}' as a new era column.")
 
 # --- Profiles & export ------------------------------------------------------------------------
 st.divider()
