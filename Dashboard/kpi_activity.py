@@ -307,9 +307,17 @@ def away_periods(start, end, state=None, min_minutes=None, watcher_started=None)
     watch = _merge([(f, t) for f, t in (
         (_parse(s["from"]), _parse(s["to"])) for s in state.get("watch", [])) if f and t])
     # The live span is only persisted once a minute, so the file always lags the truth by up
-    # to that. Without this the last minute of every session reads as a gap.
+    # to that. Without this the last few seconds of every session reads as a gap. Stretching
+    # only the most recent span covers that lag; merging in a fresh (watcher_started, end)
+    # span instead would bridge over every real gap since this process started -- including
+    # the one that matters most, the machine asleep overnight while the dashboard was left
+    # running, which is exactly the "unwatched" stretch this is supposed to catch.
     if watcher_started is not None:
-        watch = _merge(watch + [(watcher_started, max(end, watcher_started))])
+        if watch:
+            last_from, last_to = watch[-1]
+            watch[-1] = (last_from, max(last_to, end))
+        else:
+            watch = [(watcher_started, max(end, watcher_started))]
 
     periods = []
     for lo, hi in idle:
