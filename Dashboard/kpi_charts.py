@@ -10,7 +10,8 @@ from plotly.subplots import make_subplots
 
 from kpi_data import (
     BASELINE, FINISHED_COLOR, GAIN_ADA_OUTPUT_LEVELS, GAIN_AUDIENCE_FLAGS, GAIN_GROUPS,
-    GAIN_STATE_LABELS, GRID, INK, MIN_DRAWN_MINUTES, MUTED,
+    GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK,
+    MIN_DRAWN_MINUTES, MUTED,
     pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
@@ -2879,6 +2880,176 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
 
 
 # --- CV page ------------------------------------------------------------------------------
+
+def fig_cv_projects_trend(trend):
+    """Projects per reporting year: total in the period vs delivered with a final report,
+    so growth in raw workload and in what actually shipped are both visible at a glance --
+    the year-by-year table's own first two rows, redrawn as a trend instead of read off a
+    column at a time."""
+    labels = trend.get("labels", [])
+    colors = TL_PALETTE_DARK if _DARK else TL_PALETTE
+    fig = go.Figure()
+    if labels:
+        subtitle = f"{sum(trend['delivered'])} delivered of {sum(trend['projects_total'])} across {len(labels)} years"
+        for key, name, color in (("projects_total", "Projects in the period", colors[0]),
+                                  ("delivered", "Delivered with a final report", colors[2])):
+            fig.add_trace(go.Bar(
+                x=labels, y=trend[key], name=name,
+                marker=dict(color=color, cornerradius=4),
+                text=trend[key], textposition="outside", textfont=dict(color=TL_INK_SECONDARY, size=11),
+            ))
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(title_text="Projects", showgrid=True, gridcolor=TL_GRID)
+    else:
+        subtitle = None
+        _empty(fig, "No reporting periods yet")
+        fig.update_xaxes(visible=False)
+        fig.update_yaxes(visible=False)
+    fig.update_layout(
+        **base_layout("Projects by year", width=540, height=380, bgcolor=TL_SURFACE,
+                      font_color=TL_INK_PRIMARY, subtitle=subtitle),
+        barmode="group",
+        # Bottom, not top -- a top legend competes with the title/subtitle for the same
+        # narrow band above the bars; the bottom has nothing else in it.
+        legend=dict(orientation="h", yanchor="top", y=-0.15, xanchor="center", x=0.5),
+    )
+    return fig
+
+
+_PORTFOLIO_STATE_KEYS = {"Delivered": "delivered", "In use": "in_use", "Potential": "potential"}
+
+
+def fig_cv_portfolio_trend(trend):
+    """Tools and Special Projects started per reporting year (built-in-year for a tool,
+    first-logged-year for a Special Project -- see specials_started_by_period), stacked by
+    their CURRENT state: Delivered / In use / Potential, the same three-way split and colours
+    as the Gains page (kd.GAIN_STATE_COLORS / kd.GAIN_STATE_LABELS) -- so it reads as the
+    same question asked there ("what's actually delivered or in use"), just sliced by the
+    year a thing started instead of by gain type.
+
+    Needs `trend["portfolio"]` (cv_role_trend's gains-joined column); without it -- the gains
+    workbook was locked or missing when the page loaded -- draws an empty-state message
+    instead of guessing at numbers."""
+    labels = trend.get("labels", [])
+    portfolio = trend.get("portfolio")
+    fig = go.Figure()
+    if labels and portfolio:
+        colors = GAIN_STATE_COLORS_DARK if _DARK else GAIN_STATE_COLORS
+        for state in STATE_ORDER:
+            key = _PORTFOLIO_STATE_KEYS[state]
+            values = [p[key] for p in portfolio]
+            fig.add_trace(go.Bar(
+                x=labels, y=values, name=GAIN_STATE_LABELS[state],
+                marker=dict(color=colors[state], line=dict(color=TL_SURFACE, width=1)),
+                text=[v if v else "" for v in values],
+                textposition="inside", insidetextanchor="middle", textfont=dict(color="white", size=11),
+                hovertext=[f"<b>{GAIN_STATE_LABELS[state]}</b> — {l}<br>{v} of "
+                          f"{sum(p[k] for k in _PORTFOLIO_STATE_KEYS.values())} started that year"
+                          for l, v, p in zip(labels, values, portfolio)],
+                hoverinfo="text",
+            ))
+        latest = portfolio[-1]
+        subtitle = f"{latest['delivered']} delivered · {latest['in_use']} in use ({labels[-1]})"
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(title_text="Tools & Special Projects", showgrid=True, gridcolor=TL_GRID)
+    else:
+        subtitle = None
+        _empty(fig, "Gains data unavailable — close gains.xlsx and reload" if labels else
+              "No reporting periods yet")
+        fig.update_xaxes(visible=False)
+        fig.update_yaxes(visible=False)
+    fig.update_layout(
+        **base_layout("Tools & Special Projects by year", width=540, height=380, bgcolor=TL_SURFACE,
+                      font_color=TL_INK_PRIMARY, subtitle=subtitle),
+        barmode="stack",
+        legend=dict(orientation="h", yanchor="top", y=-0.15, xanchor="center", x=0.5),
+    )
+    return fig
+
+
+def fig_cv_turnaround_trend(trend):
+    """Median turnaround by project-size band, one line per band across years -- the
+    year-by-year table's per-band rows redrawn as a trend, so a band getting faster or
+    slower over time is visible without comparing three separate numbers per column.
+    A band with no delivered projects in a given year leaves a gap in its line rather than
+    drawing a zero, which would read as "instant" instead of "no data"."""
+    labels = trend.get("labels", [])
+    bands = trend.get("bands", [])
+    colors = TL_PALETTE_DARK if _DARK else TL_PALETTE
+    fig = go.Figure()
+    if labels and bands:
+        latest = [(b["label"], b["median_days"][-1]) for b in bands if b["median_days"][-1] is not None]
+        subtitle = (" · ".join(f"{lbl} {format_days(d)}" for lbl, d in latest) + f" ({labels[-1]})") \
+            if latest else "No delivered projects with usable dates yet"
+        for i, band in enumerate(bands):
+            fig.add_trace(go.Scatter(
+                x=labels, y=band["median_days"], mode="lines+markers",
+                name=f"{band['label']} ({band['range_label']})",
+                line=dict(color=colors[i % len(colors)], width=2),
+                marker=dict(size=9, color=colors[i % len(colors)], line=dict(color=TL_SURFACE, width=1)),
+                hovertext=[f"<b>{band['label']}</b> — {l}<br>{format_days(d)}"
+                          + (f" ({n} project{'s' if n != 1 else ''})" if n else "")
+                          for l, d, n in zip(labels, band["median_days"], band["n"])],
+                hoverinfo="text",
+            ))
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(title_text="Median turnaround (days)", showgrid=True, gridcolor=TL_GRID)
+    else:
+        subtitle = None
+        _empty(fig, "No turnaround data yet")
+        fig.update_xaxes(visible=False)
+        fig.update_yaxes(visible=False)
+    fig.update_layout(
+        **base_layout("Turnaround by project size, by year", width=1100, height=400, bgcolor=TL_SURFACE,
+                      font_color=TL_INK_PRIMARY, subtitle=subtitle),
+        legend=dict(orientation="h", yanchor="top", y=-0.15, xanchor="center", x=0.5),
+    )
+    return fig
+
+
+def fig_category_share_trend(trend, category_colors):
+    """fig_category_share_stacked's question -- what share of logged hours went to each
+    Category -- redrawn across every reporting period instead of just the one selected, so a
+    shift in the workload/capacity mix (more tool-building, say, at the expense of project
+    work) shows up as a trend. Stacked to 100% per year (percent, not raw hours) so every
+    bar is the same height and the MIX is what's being compared, not how much was logged
+    overall -- the same reading fig_category_share_stacked gives for one period, just one
+    bar per year instead of one bar for the whole period. Legend sits to the right, vertical,
+    the same as fig_category_weekly_distribution's own many-category legend -- a horizontal
+    one above the plot has nowhere to go with this many categories but to wrap into rows that
+    crowd the title/subtitle above the bars."""
+    labels = trend.get("labels", [])
+    categories = trend.get("categories", [])
+    fig = go.Figure()
+    if labels and categories:
+        latest = sorted(((c["name"], c["pct"][-1]) for c in categories), key=lambda nc: -nc[1])
+        top_name, top_pct = latest[0]
+        subtitle = f"{labels[-1]}: {top_name} leads at {top_pct:.0f}%"
+        for cat in categories:
+            name, hours, pct = cat["name"], cat["hours"], cat["pct"]
+            fig.add_trace(go.Bar(
+                x=labels, y=pct, name=name, width=0.6,
+                marker=dict(color=category_colors.get(name, TL_INK_MUTED), line=dict(color=TL_SURFACE, width=1)),
+                text=[f"{p:.0f}%" if p >= 8 else "" for p in pct],
+                textposition="inside", insidetextanchor="middle", textfont=dict(color="white", size=9),
+                customdata=list(zip([format_hm(v) for v in hours], pct)),
+                hovertemplate=f"<b>{name}</b><br>" + "%{x}: %{customdata[0]} (%{customdata[1]:.0f}%)<extra></extra>",
+            ))
+        fig.update_xaxes(showgrid=False)
+        fig.update_yaxes(title_text="% of hours logged", range=[0, 100], showgrid=True, gridcolor=TL_GRID)
+    else:
+        subtitle = None
+        _empty(fig, "No hours logged yet")
+        fig.update_xaxes(visible=False)
+        fig.update_yaxes(visible=False)
+    fig.update_layout(
+        **base_layout("Category share of hours, by year", width=1100, height=420, bgcolor=TL_SURFACE,
+                      font_color=TL_INK_PRIMARY, subtitle=subtitle),
+        barmode="stack", legend=dict(x=1.02, y=1, xanchor="left"),
+    )
+    return fig
+
+
 # The three states a skill can be in across eras, ordered weakest to strongest. One hue plus a
 # neutral, not three hues: this is a magnitude question ("how much was it used"), and each
 # state also carries its own marker shape, so it never depends on colour alone.

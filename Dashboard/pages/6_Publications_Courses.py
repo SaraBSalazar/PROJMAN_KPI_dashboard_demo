@@ -84,6 +84,11 @@ N_BLANK_ROWS = 6
 
 
 def tagged_editor_frame(rows, columns):
+    if "preprint" in columns:
+        # table_frame only keeps a column boolean when EVERY non-blank value already is one --
+        # a store where nobody has ticked it yet would otherwise read as all-blank text, and
+        # CheckboxColumn needs real booleans to render as ticks rather than a text column.
+        rows = [{**row, "preprint": bool(row.get("preprint"))} for row in rows]
     frame = kd.table_frame(rows, columns)
     if "date" in columns:
         frame["date"] = pd.Series([kd.date_to_cell(v) for v in frame["date"]],
@@ -96,6 +101,7 @@ def tagged_editor_frame(rows, columns):
         col: pd.Series(
             [[] for _ in range(N_BLANK_ROWS)] if col == "projects"
             else [None] * N_BLANK_ROWS if col == "date"
+            else [False] * N_BLANK_ROWS if col == "preprint"
             else [""] * N_BLANK_ROWS,
             index=blank_idx, dtype=object)
         for col in columns
@@ -174,9 +180,10 @@ if not pub_entries:
     st.caption("No publications logged for this period yet.")
 for pub in pub_entries:
     render_card(_clean(pub.get("title")), _clean(pub.get("url")),
-                [_clean(pub.get("venue")), _clean(pub.get("date"))], "", pub.get("projects"))
+                [_clean(pub.get("venue")), _clean(pub.get("date"))], "", pub.get("projects"),
+                badge="Preprint" if kd.is_preprint(pub) else None)
 
-PUB_COLUMNS = ["title", "venue", "date", "url", "projects"]
+PUB_COLUMNS = ["title", "venue", "date", "preprint", "url", "projects"]
 if not READONLY:
     with st.expander("✏️ Add or edit publications"):
         st.caption("Tick 🗑 then save to remove a row — blank/unfilled rows are harmless to "
@@ -188,8 +195,12 @@ if not READONLY:
                 "🗑": st.column_config.CheckboxColumn(
                     "🗑", default=False, width="small", help="Tick to delete this row when you save."),
                 "title": st.column_config.TextColumn("Title", width="large", required=True),
-                "venue": st.column_config.TextColumn("Venue", help="Journal, or 'bioRxiv preprint'"),
+                "venue": st.column_config.TextColumn("Venue", help="Journal, or server, e.g. 'bioRxiv'."),
                 "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
+                "preprint": st.column_config.CheckboxColumn(
+                    "Preprint", default=False,
+                    help="Tick if this hasn't been peer-reviewed/published yet. Carries through "
+                         "to the CV's publication list and its preprint count."),
                 "url": st.column_config.LinkColumn("Link (DOI or URL)"),
                 "projects": st.column_config.MultiselectColumn(
                     "Related projects", options=PROJECT_TAGS,

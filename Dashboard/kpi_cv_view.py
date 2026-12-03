@@ -393,13 +393,19 @@ def publications(rows):
     items = []
     preprints = sum(1 for r in rows if str(r.get("type", "")).lower() == "preprint")
     for row in rows:
+        is_preprint = str(row.get("type", "")).lower() == "preprint"
         doi = esc(row.get("doi"))
         url = esc(row.get("url")) or (f"https://doi.org/{doi}" if doi else "")
         venue = esc(row.get("venue"))
         year = esc(row.get("year"))
         doi_link = (f'<a href="https://doi.org/{doi}" target="_blank" rel="noopener">doi {doi}</a>'
                     if doi else "")
-        small = _join([venue, year, doi_link]) + ada_tag(row)
+        # "Preprint" is spelled out here from the row's own `type` -- set by the Preprint
+        # checkbox on Publications & Courses, not by whatever happens to be typed into Venue
+        # -- except when Venue already says so by itself (an older row, or a deliberately
+        # terse lifetime-list entry), where repeating it would just be noise.
+        preprint_label = "Preprint" if is_preprint and "preprint" not in str(venue).lower() else None
+        small = _join([preprint_label, venue, year, doi_link]) + ada_tag(row)
         items.append(li(esc(row.get("title")), small=small,
                         tag="First author" if row.get("first_author") else None,
                         link=url or None))

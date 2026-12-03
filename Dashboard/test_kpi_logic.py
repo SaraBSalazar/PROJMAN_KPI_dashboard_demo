@@ -96,6 +96,188 @@ def test_decide_state():
     return results
 
 
+# --- cv_role_trend: cv_role_metrics' per-period rows, reshaped for charting --------------
+
+def test_cv_role_trend():
+    results = []
+
+    # cv_role_metrics' own order is newest-first (discover_periods' order) -- Y2 before Y1.
+    # Y2 also carries an unmatched tool name (no row in gains_developments at all), to check
+    # the "not yet catalogued -> Potential" default.
+    metrics = {"periods": [
+        {"label": "Y2", "projects_total": 5, "delivered": 3,
+         "tools": ["ToolA", "ToolUnknown"], "specials": ["SpecialX"],
+         "bands": [{"label": "Small", "range_label": "under 10 h", "n": 2, "median_days": 5.0},
+                   {"label": "Medium", "range_label": "10-30 h", "n": 1, "median_days": 12.0},
+                   {"label": "Large", "range_label": "over 30 h", "n": 0, "median_days": None}]},
+        {"label": "Y1", "projects_total": 4, "delivered": 2,
+         "tools": [], "specials": ["SpecialY"],
+         "bands": [{"label": "Small", "range_label": "under 10 h", "n": 1, "median_days": 7.0},
+                   {"label": "Medium", "range_label": "10-30 h", "n": 0, "median_days": None},
+                   {"label": "Large", "range_label": "over 30 h", "n": 1, "median_days": 40.0}]},
+    ]}
+    trend = kd.cv_role_trend(metrics)
+
+    results.append(check("cv_role_trend: flips to oldest-first for a left-to-right trend",
+                          trend["labels"], ["Y1", "Y2"]))
+    results.append(check("cv_role_trend: every per-period column flips the same way",
+                          trend["delivered"], [2, 3]))
+    results.append(check("cv_role_trend: band medians line up oldest-first, None kept as a gap",
+                          trend["bands"][1]["median_days"], [None, 12.0]))
+    results.append(check("cv_role_trend: band label/range carried through from the first period",
+                          (trend["bands"][2]["label"], trend["bands"][2]["range_label"]),
+                          ("Large", "over 30 h")))
+    results.append(check("cv_role_trend: no gains_developments passed -> no portfolio column",
+                          "portfolio" in trend, False))
+    results.append(check("cv_role_trend: no periods -> nothing to chart",
+                          kd.cv_role_trend({"periods": []}), {}))
+
+    gains_developments = pd.DataFrame({
+        "Project": ["ToolA", "SpecialX", "SpecialY"],
+        "Category": ["Tools", "Special Project", "Special Project"],
+        "state": ["Delivered", "In use", "Potential"],
+    })
+    joined = kd.cv_role_trend(metrics, gains_developments)
+    results.append(check(
+        "cv_role_trend: portfolio joins tools+specials to gains state, oldest-first, "
+        "unmatched name -> Potential",
+        [(p["delivered"], p["in_use"], p["potential"]) for p in joined["portfolio"]],
+        [(0, 0, 1), (1, 1, 1)]))
+
+    return results
+
+
+# --- is_preprint / cv_publications: the Preprint flag carried into the CV's pub list ------
+
+def test_is_preprint():
+    results = []
+
+    results.append(check("is_preprint: explicit tick wins even with a plain journal venue",
+                          kd.is_preprint({"preprint": True, "venue": "Nature Methods"}), True))
+    results.append(check("is_preprint: unticked, no 'preprint' in venue -> not a preprint",
+                          kd.is_preprint({"preprint": False, "venue": "bioRxiv"}), False))
+    results.append(check(
+        "is_preprint: no checkbox at all (older row) falls back to the word in Venue",
+        kd.is_preprint({"venue": "bioRxiv preprint"}), True))
+    results.append(check("is_preprint: neither the flag nor the word -> not a preprint",
+                          kd.is_preprint({"venue": "bioRxiv"}), False))
+
+    return results
+
+
+def test_cv_publications():
+    results = []
+
+    # "Example Paper..." ticked Preprint on the Publications & Courses page but its Venue is
+    # just "bioRxiv" (no literal word "preprint") -- the explicit flag has to be what makes
+    # it show up as a preprint on the CV, not the venue text.
+    all_pubs = {"2026": [
+        {"title": "Example preprint paper", "venue": "bioRxiv",
+         "date": "2026-12-01", "preprint": True, "projects": "GEN_007"},
+        {"title": "Age-dependent disease tolerance", "venue": "bioRxiv preprint",
+         "date": "2026-06-30", "projects": "PROT_036"},
+        {"title": "A published paper", "venue": "Nature Methods", "date": "2026-01-15"},
+    ]}
+    merged = kd.cv_publications({"publications": []}, all_pubs)
+    types = {r["title"]: r["type"] for r in merged}
+
+    results.append(check(
+        "cv_publications: the explicit Preprint checkbox tags it as a preprint on the CV",
+        types["Example preprint paper"], "preprint"))
+    results.append(check(
+        "cv_publications: an older row with no checkbox still reads 'preprint' from Venue",
+        types["Age-dependent disease tolerance"], "preprint"))
+    results.append(check("cv_publications: a plain journal paper stays an article",
+                          types["A published paper"], "article"))
+    results.append(check("cv_publications: every ADA row is tagged for the CV's own badge",
+                          all(r.get("ada") for r in merged), True))
+
+    return results
+
+
+# --- category_share_trend: category-hours share, reshaped across every period -----------
+
+def test_category_share_trend():
+    results = []
+
+    # Y0 predates anything in the time log -- the time log not yet covering that far back,
+    # not "nothing happened that year" -- so it should be dropped from the trend rather than
+    # charted as an empty bar.
+    periods = [
+        {"label": "Y2", "start": pd.Timestamp("2025-10-15"), "end": pd.Timestamp("2026-10-15")},
+        {"label": "Y1", "start": pd.Timestamp("2024-10-15"), "end": pd.Timestamp("2025-10-15")},
+        {"label": "Y0", "start": pd.Timestamp("2023-10-15"), "end": pd.Timestamp("2024-10-15")},
+    ]
+    df = pd.DataFrame({
+        "Category": ["Projects", "Tools", "Projects", "Tools", "Projects"],
+        "Hours (exact)": [8.0, 2.0, 1.0, 9.0, 5.0],
+        "_week_sort": [pd.Timestamp("2024-11-01"), pd.Timestamp("2024-11-01"),
+                       pd.Timestamp("2025-11-01"), pd.Timestamp("2025-11-01"),
+                       pd.Timestamp("2027-01-01")],  # after Y2 ends -- outside every period
+    })
+    trend = kd.category_share_trend(df, periods, ["Projects", "Tools", "Admin"])
+
+    results.append(check("category_share_trend: flips to oldest-first for a left-to-right trend",
+                          trend["labels"], ["Y1", "Y2"]))
+    results.append(check("category_share_trend: an all-zero period is dropped, not charted empty",
+                          trend["dropped"], ["Y0"]))
+    results.append(check("category_share_trend: per-category hours line up oldest-first",
+                          [c["hours"] for c in trend["categories"] if c["name"] == "Projects"][0],
+                          [8.0, 1.0]))
+    results.append(check("category_share_trend: a category never logged gets 0, not dropped",
+                          [c["hours"] for c in trend["categories"] if c["name"] == "Admin"][0],
+                          [0.0, 0.0]))
+    results.append(check("category_share_trend: shares are a percent of that period's own total",
+                          [round(c["pct"][1], 1) for c in trend["categories"] if c["name"] == "Tools"][0],
+                          90.0))
+    results.append(check("category_share_trend: a row outside every period is left out",
+                          sum(c["hours"][0] + c["hours"][1] for c in trend["categories"]),
+                          20.0))
+    results.append(check("category_share_trend: no all-zero periods -> nothing dropped",
+                          kd.category_share_trend(df, periods[:2], ["Projects", "Tools"])["dropped"],
+                          []))
+    results.append(check("category_share_trend: no periods -> nothing to chart",
+                          kd.category_share_trend(df, [], ["Projects"]), {}))
+    results.append(check("category_share_trend: every period all-zero -> nothing to chart",
+                          kd.category_share_trend(pd.DataFrame({
+                              "Category": pd.Series([], dtype=str),
+                              "Hours (exact)": pd.Series([], dtype=float),
+                              "_week_sort": pd.Series([], dtype="datetime64[ns]"),
+                          }), periods, ["Projects"]), {}))
+
+    return results
+
+
+# --- specials_started_by_period: the time log's stand-in for tools.xlsx's "Built in" -----
+
+def test_specials_started_by_period():
+    results = []
+
+    periods = [
+        {"label": "Y1", "start": pd.Timestamp("2024-10-15"), "end": pd.Timestamp("2025-10-15")},
+        {"label": "Y2", "start": pd.Timestamp("2025-10-15"), "end": pd.Timestamp("2026-10-15")},
+    ]
+    timelog = pd.DataFrame({
+        "Special project name": ["SpecialY", "SpecialY", "SpecialX", "", "SpecialZero"],
+        "Hours (exact)": [2.0, 3.0, 1.5, 4.0, 0.0],
+        "_week_sort": [pd.Timestamp("2024-11-01"), pd.Timestamp("2025-11-01"),
+                       pd.Timestamp("2025-12-01"), pd.Timestamp("2025-11-01"),
+                       pd.Timestamp("2025-11-01")],
+    })
+    started = kd.specials_started_by_period(timelog, periods)
+
+    results.append(check("specials_started_by_period: counted once, at its EARLIEST period",
+                          started.get("Y1"), ["SpecialY"]))
+    results.append(check("specials_started_by_period: a later-starting one lands in its own period",
+                          started.get("Y2"), ["SpecialX"]))
+    results.append(check("specials_started_by_period: a zero-hour row doesn't count as started",
+                          "SpecialZero" in (started.get("Y2") or []), False))
+    results.append(check("specials_started_by_period: no time log -> nothing started",
+                          kd.specials_started_by_period(None, periods), {}))
+
+    return results
+
+
 # --- lead_time_coverage: measured + flagged + consulting + undated == total --------------
 
 def test_lead_time_coverage():
@@ -502,6 +684,11 @@ def test_active_stretches():
 def main():
     all_results = []
     all_results += test_decide_state()
+    all_results += test_cv_role_trend()
+    all_results += test_is_preprint()
+    all_results += test_cv_publications()
+    all_results += test_category_share_trend()
+    all_results += test_specials_started_by_period()
     all_results += test_lead_time_coverage()
     all_results += test_apply_week_edits()
     all_results += test_timelog_push_preview()

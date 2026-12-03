@@ -42,6 +42,8 @@ all_pubs = kcache.load_publications()
 all_outputs = kcache.load_cv_outputs()
 metrics = kcache.cv_role_metrics()
 totals = metrics["totals"]
+timelog, CATEGORY_ORDER, CATEGORY_COLORS, _, _ = kcache.load_timelog(dark=DARK)
+periods = kcache.discover_periods()
 profile = kd.cv_profile(cv)
 
 publications = kd.cv_publications(cv, all_pubs)
@@ -51,6 +53,12 @@ courses = kd.cv_section_with_outputs(cv, "courses_certifications", all_outputs)
 volunteering = kd.cv_section_with_outputs(cv, "volunteering_languages", all_outputs)
 counts = kd.cv_output_counts(publications, conferences)
 ada_outputs = kd.cv_outputs_flat(all_outputs)
+try:
+    gains = kcache.load_expected_gains()
+except (FileNotFoundError, PermissionError):
+    # Same optional-degrade as the rest of this page's live numbers -- gains.xlsx open in
+    # Excel, or missing outright, shouldn't take the whole CV down with it.
+    gains = None
 
 if st.session_state.pop("cv_save_warning", None):
     st.warning(f"Saved, but couldn't update {kd.CV_XLSX_PATH.name} — close it in Excel to "
@@ -120,7 +128,8 @@ def date_label(entry):
 
 
 page_nav([
-    ("Current role", "current-role"), ("Expertise", "expertise"), ("Details", "details"),
+    ("Current role", "current-role"), ("Year over year", "year-trend"),
+    ("Expertise", "expertise"), ("Details", "details"),
     ("Skills by era", "skills"), ("Profiles & export", "links"),
 ])
 
@@ -148,6 +157,24 @@ ks.anchor("current-role")
 show(cvv.current_role(metrics, ada_outputs, kd.format_days,
                       heading="Current role: Advanced Data Analysis group"),
      cvv.year_table(metrics, all_outputs, kd.format_days))
+
+ks.anchor("year-trend")
+trend = kd.cv_role_trend(metrics, gains["developments"] if gains else None)
+category_trend = kd.category_share_trend(timelog, periods, CATEGORY_ORDER)
+if trend or category_trend:
+    st.markdown('<div class="cv"><h2>Year over year</h2></div>', unsafe_allow_html=True)
+    if trend:
+        tc1, tc2 = st.columns(2)
+        tc1.plotly_chart(kc.fig_cv_projects_trend(trend), width="stretch")
+        tc2.plotly_chart(kc.fig_cv_portfolio_trend(trend), width="stretch")
+        st.plotly_chart(kc.fig_cv_turnaround_trend(trend), width="stretch")
+    if category_trend:
+        st.plotly_chart(kc.fig_category_share_trend(category_trend, CATEGORY_COLORS), width="stretch")
+        if category_trend.get("dropped"):
+            years = " and ".join(category_trend["dropped"])
+            is_plural = len(category_trend["dropped"]) != 1
+            st.caption(f"{years} {'are' if is_plural else 'is'} not shown — no hours logged in "
+                       f"the time log for {'those years' if is_plural else 'that year'} yet.")
 
 if EDIT:
     st.caption("These numbers aren't editable anywhere — they are read from the tracker, the "

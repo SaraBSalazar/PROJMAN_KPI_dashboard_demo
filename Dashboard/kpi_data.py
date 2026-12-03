@@ -2400,6 +2400,14 @@ def _merge_cv_rows(cv_rows, ada_rows, key_fields):
     return merged
 
 
+def is_preprint(pub):
+    """Whether a Publications & Courses row is a preprint: the explicit Preprint checkbox,
+    or -- for rows logged before that checkbox existed -- the word "preprint" typed into
+    Venue by hand (e.g. "bioRxiv preprint"), so an older row doesn't silently flip back to
+    "article" once this starts reading the explicit flag."""
+    return bool(pub.get("preprint")) or "preprint" in str(pub.get("venue") or "").lower()
+
+
 def cv_publications(cv, all_pubs):
     """The CV's lifetime publication list with the per-period ADA publications folded in --
     each tagged with its reporting period and the project tags it came out of, so the CV and
@@ -2411,7 +2419,7 @@ def cv_publications(cv, all_pubs):
         ada.append({
             "title": pub.get("title", ""), "venue": venue,
             "year": int(date[:4]) if date[:4].isdigit() else "",
-            "type": "preprint" if "preprint" in venue.lower() else "article",
+            "type": "preprint" if is_preprint(pub) else "article",
             "first_author": "", "doi": "", "url": pub.get("url", ""),
             "period": pub.get("period", ""), "projects": pub.get("projects", ""),
         })
@@ -2563,6 +2571,33 @@ def tools_built_by_period(tools_df):
     return built
 
 
+def specials_started_by_period(timelog, periods):
+    """period label -> Special Project names whose EARLIEST logged hours fall inside it --
+    the time log's own stand-in for tools.xlsx's "Built in" column, which Special Projects
+    (goals_df) have no equivalent of: nothing records when one began, only whether/when it
+    finished (Completed). A project logged across many periods is counted once, in whichever
+    period its very first hour was logged -- the same "counted once, at the start" shape as
+    tools_built_by_period, so the two line up when combined into one per-year count.
+
+    This demo's time log rolls up on three keys (project, category, major task), with no
+    Special-project-name column at all -- so there's nothing here to start, by construction,
+    not a bug to work around."""
+    started = {}
+    if timelog is None or not len(timelog) or "Special project name" not in timelog.columns:
+        return started
+    names = timelog["Special project name"].astype(str).str.strip()
+    hours = pd.to_numeric(timelog.get("Hours (exact)"), errors="coerce").fillna(0)
+    sub = timelog.loc[(names != "") & (hours > 0), ["_week_sort"]].assign(name=names)
+    if not len(sub):
+        return started
+    first_date = sub.groupby("name")["_week_sort"].min()
+    for name, date in first_date.items():
+        period = next((p for p in periods if p["start"] <= date < p["end"]), None)
+        if period is not None:
+            started.setdefault(period["label"], []).append(name)
+    return {label: sorted(v) for label, v in started.items()}
+
+
 def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=load_meetings,
                     tools_df=None, timelog=None, pause_notes=None, all_pubs=None,
                     all_outputs=None):
@@ -2578,6 +2613,7 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
     tolerance build_project_lookup takes, so one bad file can't blank the page."""
     per_period, groups_all, last_activity = [], set(), None
     tools_by_period = tools_built_by_period(tools_df)
+    specials_by_period = specials_started_by_period(timelog, periods)
 
     for period in periods:
         try:
@@ -2628,6 +2664,7 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
             "delivered_measured": stats["n_delivered"],
             "bands": turnaround_by_size(lead_df),
             "tools": sorted(tools_by_period.get(period["label"], [])),
+            "specials": specials_by_period.get(period["label"], []),
             "publications": len((all_pubs or {}).get(period["label"], [])),
             "outputs": cv_outputs_flat(all_outputs, period_label=period["label"]),
         })
@@ -2646,6 +2683,104 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
         "as_of": last_activity,
     }
     return {"periods": per_period, "totals": totals}
+
+
+def cv_role_trend(metrics, gains_developments=None):
+    """cv_role_metrics' per-period rows, reshaped into year-ordered columns for charting
+    growth across years instead of reading it off the year-by-year table.
+
+    cv_role_metrics returns periods newest-first (discover_periods' own order, built for a
+    "latest year" headline); a trend reads left-to-right as time moving forward, so this
+    flips to oldest-first. Returns {} when there's nothing to chart (no periods at all).
+
+    `gains_developments` is load_expected_gains(...)["developments"] (Project/Category/state,
+    one row per catalogued tool or Special Project) -- optional, since it comes from a
+    separate workbook that can be locked or missing. When given, adds a "portfolio" column:
+    per period, how many of that period's tools-built + Special-Projects-started are, as of
+    TODAY, Delivered / In use / not yet either ("Potential") -- not what their state was back
+    then (this workbook keeps no history), but what a thing started in year Y has become
+    since. A name with no row in the gains workbook at all (not yet catalogued there) counts
+    as "Potential", the same default _decide_state falls back to for anything untracked."""
+    periods = metrics["periods"]
+    if not periods:
+        return {}
+    oldest_first = list(reversed(periods))
+    trend = {
+        "labels": [p["label"] for p in oldest_first],
+        "projects_total": [p["projects_total"] for p in oldest_first],
+        "delivered": [p["delivered"] for p in oldest_first],
+        "bands": [
+            {"label": band["label"], "range_label": band["range_label"],
+             "median_days": [p["bands"][i]["median_days"] for p in oldest_first],
+             "n": [p["bands"][i]["n"] for p in oldest_first]}
+            for i, band in enumerate(oldest_first[0]["bands"])
+        ],
+    }
+    if gains_developments is not None:
+        state_by_variant = {}
+        for project, state in zip(gains_developments["Project"], gains_developments["state"]):
+            for variant in _name_variants(project):
+                state_by_variant[variant] = state
+
+        def state_of(name):
+            for variant in _name_variants(name):
+                if variant in state_by_variant:
+                    return state_by_variant[variant]
+            return "Potential"
+
+        portfolio = []
+        for p in oldest_first:
+            names = list(p["tools"]) + list(p["specials"])
+            states = [state_of(n) for n in names]
+            portfolio.append({
+                "label": p["label"], "names": names,
+                "delivered": states.count("Delivered"), "in_use": states.count("In use"),
+                "potential": states.count("Potential"),
+            })
+        trend["portfolio"] = portfolio
+    return trend
+
+
+def category_share_trend(df, periods, category_order):
+    """The same "mix of time" question fig_category_share_stacked answers for one period --
+    what share of logged hours went to Projects vs Tools vs Special Projects vs admin/other
+    -- reshaped across every reporting period instead of just the one currently selected, so
+    a shift in the mix shows up as a trend rather than a snapshot. Reuses filter_to_period and
+    the same groupby/reindex fig_category_share_stacked itself runs per period, just once per
+    period instead of once.
+
+    Periods come in newest-first (discover_periods' own order); flips to oldest-first for a
+    left-to-right trend, same as cv_role_trend. A period with no hours logged in the time log
+    AT ALL (the time log not yet covering that far back, rather than a category genuinely
+    going untouched) is dropped from the trend entirely -- an empty bar next to real ones
+    reads as "nothing happened that year" rather than "not tracked yet" -- and its label is
+    kept in "dropped" instead, so the page can say so. A category with SOME hours logged that
+    period but none in a particular category still gets 0 for it (not dropped), so every
+    period's stack has the same set of segments to compare across years. Returns {} when
+    there's nothing left to chart at all."""
+    if not periods:
+        return {}
+    oldest_first = list(reversed(periods))
+    per_period = [
+        filter_to_period(df, period).groupby("Category")["Hours (exact)"].sum()
+            .reindex(category_order, fill_value=0)
+        for period in oldest_first
+    ]
+    table = pd.DataFrame(per_period, index=[p["label"] for p in oldest_first])
+    has_hours = table.sum(axis=1) > 0
+    dropped = table.index[~has_hours].tolist()
+    table = table.loc[has_hours]
+    if table.empty:
+        return {}
+    pct = table.div(table.sum(axis=1), axis=0) * 100
+    return {
+        "labels": table.index.tolist(),
+        "dropped": dropped,
+        "categories": [
+            {"name": cat, "hours": table[cat].tolist(), "pct": pct[cat].tolist()}
+            for cat in category_order if cat in table.columns
+        ],
+    }
 
 
 def cv_html_with_live_metrics(metrics, src=None):
