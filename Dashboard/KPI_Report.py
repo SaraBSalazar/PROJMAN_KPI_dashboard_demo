@@ -48,6 +48,7 @@ pg = st.navigation({
         *([] if st.session_state.get("readonly", False) else
           [st.Page("pages/8_Time_Tracker.py", title="Time Tracker", icon=":material/timer:")]),
         st.Page("pages/4_Add_Data.py", title="Add Data", icon=":material/edit_note:"),
+        st.Page("pages/9_Data_Health.py", title="Data Health", icon=":material/health_and_safety:"),
     ],
 })
 pg.run()
