@@ -39,6 +39,7 @@ Projects, Tools, and Add Data. A
 
 ```powershell
 pip install -r Dashboard/requirements.txt
+playwright install chromium   # one-time, for the CV page's "CV as PDF" download
 cd Dashboard
 streamlit run KPI_Report.py
 ```

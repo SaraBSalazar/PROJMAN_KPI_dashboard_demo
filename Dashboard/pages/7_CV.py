@@ -17,6 +17,8 @@ The page reads as a CV by default. **✏️ Edit mode** (top right) opens an edi
 section -- the same content, as forms and tables -- and nothing else changes, so you edit
 what you were just reading."""
 
+import traceback
+
 import pandas as pd
 import streamlit as st
 
@@ -318,18 +320,43 @@ section_editor("profiles_ids", "Profiles and IDs", required="name")
 if kd.CV_HTML_PATH.exists():
     st.markdown("##### Export")
     st.caption(f"The standalone CV page in Data/{kd.CV_HTML_PATH.name} carries the dashboard's "
-               "numbers as placeholders. This fills them in with what the tracker says right "
-               "now and hands you a copy to send or print — the file in Data/ is left untouched.")
+               "numbers as placeholders. Both buttons below fill them in with what the tracker "
+               "says right now and hand you a copy to send — the file in Data/ is left "
+               "untouched.")
     try:
         html = kd.cv_html_with_live_metrics(metrics)
     except OSError:
         st.warning(f"Couldn't read Data/{kd.CV_HTML_PATH.name} — close it and reload.")
     else:
-        st.download_button(
+        today = pd.Timestamp.now().strftime("%Y%m%d")
+        exp1, exp2 = st.columns(2)
+        exp1.download_button(
             "⬇️ CV page with today's numbers", data=html,
-            file_name=f"{kd.CV_HTML_PATH.stem}_{pd.Timestamp.now():%Y%m%d}.html",
-            mime="text/html",
+            file_name=f"{kd.CV_HTML_PATH.stem}_{today}.html", mime="text/html",
         )
+        try:
+            pdf_bytes = kcache.cv_pdf_bytes(html)
+        except Exception as exc:
+            # Rendering the PDF means launching a headless Chromium instance (Playwright) --
+            # an optional, somewhat heavy dependency, same spirit as every other
+            # optional-degrade on this page: a missing/broken install shouldn't take the CV
+            # page down, just this one button. Caught broadly since Playwright's own failure
+            # modes range from "not installed" (ImportError) to "browser not installed" or a
+            # renderer crash (its own Error/TimeoutError) -- some of which (e.g. a bare
+            # NotImplementedError from a Windows asyncio event-loop mismatch) carry no message
+            # at all, hence the class name always showing even when str(exc) is empty. The
+            # full traceback goes to the terminal running `streamlit run`, not just this
+            # one-line warning, since that's the only place it's actually diagnosable from.
+            traceback.print_exc()
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            exp2.warning(f"Couldn't render the PDF ({detail}) — the HTML download above still "
+                         "works, or see Dashboard/HOW_TO_RUN.md for the one-time setup.",
+                         icon="⚠️")
+        else:
+            exp2.download_button(
+                "⬇️ CV as PDF", data=pdf_bytes,
+                file_name=f"{kd.CV_HTML_PATH.stem}_{today}.pdf", mime="application/pdf",
+            )
 
 st.divider()
 st.caption(f"CV content: Data/{kd.CV_PATH.name} (source of truth), mirrored to "

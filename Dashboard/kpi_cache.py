@@ -225,3 +225,15 @@ def cv_role_metrics():
     mtime_key = (_mtime(kd.TOOLS_PATH), _mtime(kd.TIMELOG_PATH), _mtime(kd.PAUSE_NOTES_PATH),
                  _mtime(kd.PUBLICATIONS_PATH), _mtime(kd.CV_OUTPUTS_PATH))
     return _cv_role_metrics(_period_files_key(), mtime_key)
+
+
+@st.cache_data(show_spinner=False)
+def cv_pdf_bytes(html):
+    """Headless-Chromium PDF render of the CV export HTML (kd.cv_html_to_pdf) -- unlike every
+    other wrapper in this module, keyed on the HTML content itself rather than a file's mtime,
+    since the content already captures everything upstream (the tracker, the CV store, cv_data
+    changes) that could make yesterday's render stale. Worth caching here specifically because
+    a headless browser launch costs a second or more, and the CV page would otherwise pay that
+    on every rerun -- toggling Edit mode, saving an unrelated field -- not just an actual
+    download click."""
+    return kd.cv_html_to_pdf(html)

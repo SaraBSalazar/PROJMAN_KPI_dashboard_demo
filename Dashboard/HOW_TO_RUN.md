@@ -153,10 +153,17 @@ on the CV annotates that line instead of adding a second one. Nothing is copied 
 stores; each stays the single source of truth for what it holds.
 
 If you keep a standalone, hand-built CV page of your own at `Data/CV_dashboard.html` — one
-that marks the dashboard's figures with `data-metric` spans fed by a single JSON block — an
-**⬇️ export** button appears at the foot of the page: it fills those in with what the tracker
-says right now and hands back a copy to send or print, leaving the file in `Data/` untouched.
-Without that file there is simply no export section.
+that marks the dashboard's figures with `data-metric` spans fed by a single JSON block — two
+**⬇️ export** buttons appear at the foot of the page: one fills those in with what the tracker
+says right now and hands back an HTML copy to send or print, and the other renders that same
+filled-in HTML straight to an actual PDF file (a headless Chromium instance via
+[Playwright](https://playwright.dev/python/) — a real Chromium print pass, so it runs the
+HTML's own print script that force-opens every collapsed section first, same as printing the
+page by hand would). Both leave the file in `Data/` untouched; without that file there is
+simply no export section. Playwright needs its own browser downloaded once, beyond the usual
+`pip install -r requirements.txt` — `playwright install chromium` — and the PDF button
+degrades to a plain warning (the HTML button still works) if that hasn't been done, or if the
+render fails for any other reason.
 
 The CV is **not** in the exported snapshot in `Share/`. A CV is personal, so it stays in the
 live app only.

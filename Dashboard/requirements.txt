@@ -10,3 +10,9 @@ openpyxl>=3.1,<4
 # change that drops either transitively would break that page with no warning here.
 requests>=2.31,<3
 python-dateutil>=2.8,<3
+# CV page's "⬇️ CV as PDF" button: a headless Chromium render of the CV export HTML.
+# WeasyPrint was tried first (lighter, no browser to install) but doesn't actually import on
+# Windows without a separate GTK3 runtime -- confirmed by installing it. Playwright bundles
+# its own browser, so it needs one more one-time step this file can't cover on its own:
+# `playwright install chromium` -- see Dashboard/HOW_TO_RUN.md.
+playwright>=1.65,<2

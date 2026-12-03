@@ -2896,6 +2896,49 @@ def cv_html_with_live_metrics(metrics, src=None):
     return updated if n else html
 
 
+def cv_html_to_pdf(html):
+    """`cv_html_with_live_metrics`'s output, rendered to PDF bytes.
+
+    A headless Chromium instance (Playwright) opens the HTML and runs its own print-to-PDF --
+    a real Chromium print pass, so it sees the same CSS a browser would (custom properties,
+    grid/flex -- nothing to special-case) and fires the page's own beforeprint/afterprint
+    script, which is what forces every collapsed <details> open before printing (see the CSS
+    block's own comment in the HTML for why that can't be done with CSS alone). Tried
+    WeasyPrint first since it is the lighter dependency, but it doesn't actually import on
+    Windows without a separate GTK3 runtime install -- confirmed by installing it and running
+    it -- so this uses Playwright instead, which bundles its own browser.
+
+    Playwright isn't installed by default; the caller is expected to catch whatever it raises
+    (a plain import failure, or its own Error/TimeoutError) and degrade gracefully, the same
+    as every other optional export on the CV page."""
+    import asyncio
+    import sys
+
+    from playwright.sync_api import sync_playwright
+
+    # Windows only: Playwright's background driver launches Chromium as a subprocess, which
+    # asyncio can only do under a ProactorEventLoop -- a SelectorEventLoop raises a bare
+    # `NotImplementedError()` with no message at all. Streamlit's own Tornado server doesn't
+    # force Selector in the version this was written against, but something else earlier in
+    # the process importing Tornado's Windows compat shims can still leave the *process-wide*
+    # event loop policy on Selector by the time this runs. Resetting the policy here is cheap
+    # and safe -- it only affects event loops created after this point, not ones already
+    # running (Streamlit's server loop included).
+    if sys.platform == "win32" and hasattr(asyncio, "WindowsProactorEventLoopPolicy"):
+        asyncio.set_event_loop_policy(asyncio.WindowsProactorEventLoopPolicy())
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.emulate_media(color_scheme="light")
+            page.set_content(html, wait_until="load")
+            return page.pdf(format="A4", print_background=True, margin={
+                "top": "15mm", "bottom": "15mm", "left": "12mm", "right": "12mm"})
+        finally:
+            browser.close()
+
+
 # --- Quick-add for the project tracker -----------------------------------------------------
 # "Hours in Timesheet" holds live Excel formulas in the project sheet (confirmed by inspecting
 # the sheet with openpyxl, data_only=False) -- a pandas-based rewrite of the whole sheet
