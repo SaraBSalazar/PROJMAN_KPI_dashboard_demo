@@ -53,7 +53,7 @@ page_nav([
     ("Turnaround", "lead-time"), ("Hours by project", "hours-by-project"),
     ("Complexity", "project-complexity"), ("Definition", "project-definition"),
     ("Who we work with", "who-we-work-with"), ("Impact", "non-quantifiable-outputs"),
-    ("Consulting", "consulting"), ("Beyond projects", "beyond-projects"),
+    ("Consulting", "consulting"),
 ])
 
 st.subheader(f"Year at a glance — {period_label}", anchor="year-at-a-glance")
@@ -430,59 +430,3 @@ else:
 
 anchor("consulting")
 st.plotly_chart(kc.fig_consulting_overview(meetings), width="stretch")
-
-st.divider()
-st.subheader(f"Beyond projects — {period_label}", anchor="beyond-projects")
-st.caption("Free-form cards for work the project tracker has no column for. Saved to "
-           f"beyond_projects.json and mirrored to {kd.BEYOND_XLSX_PATH.name}. A course, poster, "
-           "jury or paper is better logged on the Publications & Courses page, where it counts "
-           "and can be carried into a CV; these cards are for the shape of thing that fits "
-           "nowhere else.")
-
-if st.session_state.pop("beyond_save_warning", None):
-    st.warning(f"Saved, but couldn't update {kd.BEYOND_XLSX_PATH.name} — close it in Excel to "
-               "refresh the mirror on the next edit.", icon="⚠️")
-
-all_beyond = kd.load_beyond_projects()
-beyond_cards = all_beyond.setdefault(period_label, [])
-
-
-def _save_beyond(all_cards):
-    warning = kd.save_beyond_projects(all_cards)
-    if warning:
-        st.session_state["beyond_save_warning"] = warning
-
-card_cols = st.columns(2)
-for i, card in enumerate(beyond_cards):
-    with card_cols[i % 2]:
-        with st.container(border=True):
-            st.markdown(
-                f"<div style='border-left:6px solid {card['color']}; padding-left:10px;'>"
-                f"<span style='color:{card['color']}; font-size:1.5em; font-weight:bold;'>{card['value'] or '—'}</span><br>"
-                f"<b>{card['title'] or '(untitled card)'}</b><br>"
-                f"<span style='opacity:0.85'>{card['description']}</span></div>",
-                unsafe_allow_html=True,
-            )
-            if not READONLY:
-                with st.expander("✏️ Edit"):
-                    with st.form(f"beyond_form_{period_label}_{i}"):
-                        title = st.text_input("Title", value=card["title"], key=f"beyond_title_{period_label}_{i}")
-                        value = st.text_input("Headline value", value=card["value"], key=f"beyond_value_{period_label}_{i}")
-                        desc = st.text_area("Description", value=card["description"], key=f"beyond_desc_{period_label}_{i}")
-                        color = st.color_picker("Accent color", value=card["color"], key=f"beyond_color_{period_label}_{i}")
-                        b_save, b_del = st.columns(2)
-                        saved = b_save.form_submit_button("💾 Save card")
-                        removed = b_del.form_submit_button("🗑️ Remove card")
-                    if saved:
-                        card.update(title=title, value=value, description=desc, color=color)
-                        _save_beyond(all_beyond)
-                        st.rerun()
-                    if removed:
-                        beyond_cards.pop(i)
-                        _save_beyond(all_beyond)
-                        st.rerun()
-
-if not READONLY and st.button("➕ Add card", key=f"beyond_add_{period_label}"):
-    beyond_cards.append(kd.new_beyond_card())
-    _save_beyond(all_beyond)
-    st.rerun()

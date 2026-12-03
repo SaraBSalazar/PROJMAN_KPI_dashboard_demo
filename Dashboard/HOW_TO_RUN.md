@@ -20,7 +20,9 @@ pages under section headings instead of listing them flat:
   Projects Review (`pages/1_Projects_Review.py`) and Publications & Courses
   (`pages/6_Publications_Courses.py` — papers, courses taken and taught, conference
   contributions, juries and outreach, logged per reporting period and tagged with the
-  projects behind them)
+  projects behind them; its final **Other Outputs** section holds the free-form
+  "Beyond projects" cards instead — display-only, and the one section on this page that
+  does NOT reach the CV)
 - **Development** — 🎯 Special Projects (`pages/2_Special_Projects.py`),
   🛠️ Tools & AI Skills (`pages/3_Tools.py`), and 💡 Gains & Outputs
   (`pages/5_Gains.py` — what the special projects and tools are expected to
@@ -348,7 +350,7 @@ want (weekly, daily, ...). A few things worth knowing:
 | Add Data → new project / edit project / new meeting                 | the period's`Data/KPI_*.xlsx`                                                                                   |
 | Special Projects → "✏️ Edit this project" (incl. renaming, ✅ finished)        | `Data/Special_Projects_Ratings.xlsx` (a rename also moves that project's task checklist, so its tasks follow it)     |
 | Special Projects → per-project task checklist (incl. planned dates) | `Data/special_project_tasks.json` (source of truth, mirrored to `Data/Special_Projects_Tasks.xlsx` on every edit)  |
-| Projects Review → "Beyond projects" cards                           | `Data/beyond_projects.json` (source of truth, mirrored to `Data/Beyond_Projects.xlsx` on every save)               |
+| Publications & Courses → "Other Outputs" cards                      | `Data/beyond_projects.json` (source of truth, mirrored to `Data/Beyond_Projects.xlsx` on every save). This section used to sit on Projects Review as "Beyond projects"; it's display-only and never reaches the CV. |
 | Publications & Courses → "Publications"                              | `Data/publications.json` (source of truth, mirrored to `Data/Publications.xlsx` on every save). This section used to sit on Projects Review, which no longer carries it. |
 | Publications & Courses → courses, teaching & juries, conferences, outreach | `Data/cv_outputs.json` (source of truth, mirrored to `Data/CV_Outputs.xlsx` on every save) — one record per output, with a *kind* that groups it |
 | CV → "✏️ Edit this role" (summary line and bullets), and every section's "✏️ Edit" table | `Data/cv_data.json` (source of truth, mirrored to `Data/cv_data.xlsx` on every save). **The workbook is never read back** — edit the CV on the page, not in Excel, or the next save will overwrite what you typed there. |

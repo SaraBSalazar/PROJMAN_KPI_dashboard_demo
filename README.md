@@ -128,15 +128,16 @@ together instead of being scattered through one flat list.
   change, category distribution, active projects, projects received vs finished, and the
   editable time-log table.
 - **Projects Review** — year at a glance, needs attention, project turnaround, hours by
-  project, complexity, project definition, who-we-work-with, consulting, non-quantifiable
-  outputs, and "beyond projects" cards. Driven purely by the project tracker, so it works
-  for a period that predates the time log.
+  project, complexity, project definition, who-we-work-with, and consulting. Driven purely
+  by the project tracker, so it works for a period that predates the time log.
 - **Publications & Courses** — the outputs a project tracker has no column for: papers and
   preprints, courses taken and taught, conference posters and talks, thesis juries,
   outreach. Each is a record with a *kind* and a date, logged against a reporting period and
   optionally against the project tags it came out of, so one entry counts for the reporting
   year and is ready to carry into a CV or an annual report — rather than living as
-  free-form text in a card that can't be counted.
+  free-form text in a card that can't be counted. Its final **Other Outputs** section holds
+  the free-form "beyond projects" cards instead — display-only, for whatever fits nowhere
+  else, and the one section on this page that does NOT reach the CV.
 
 **Development**
 

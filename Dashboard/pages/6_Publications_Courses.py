@@ -9,7 +9,13 @@ out of -- so one entry counts for the reporting year and is ready to carry into 
 annual report, instead of being written out twice and drifting.
 
 Publications keep their own older store (publications.json); everything else is in
-cv_outputs.json. Both mirror to Excel on every save."""
+cv_outputs.json. Both mirror to Excel on every save.
+
+The free-form "beyond projects" cards themselves still exist, unconverted, for whatever
+doesn't fit any of the kinds above -- they just moved here too, as the final "Other Outputs"
+section, since that's a display-only page relocation, not a reason to invent a structured kind
+for text that was never meant to be one. Unlike everything above, that section does NOT reach
+the CV."""
 
 import pandas as pd
 import streamlit as st
@@ -56,7 +62,7 @@ st.caption("Each entry carries a kind, which is what groups it here and what dec
 page_nav([
     ("Publications", "publications"), ("Courses & training", "courses"),
     ("Teaching & juries", "teaching"), ("Conferences", "conferences"),
-    ("Outreach & other", "other"),
+    ("Outreach & other", "other"), ("Other Outputs", "other-outputs"),
 ])
 
 ACCENT = kd.TL_PALETTE_DARK[2] if st.context.theme.type == "dark" else kd.TL_PALETTE[2]
@@ -315,3 +321,67 @@ output_section(
 st.divider()
 st.caption(f"Stored in publications.json and cv_outputs.json, mirrored to "
            f"{kd.PUBLICATIONS_XLSX_PATH.name} and {kd.CV_OUTPUTS_XLSX_PATH.name} on every save.")
+
+# --- Other Outputs: free-form cards, display-only, no CV link --------------------------------
+# Everything above is a structured record (a kind, a date, optional project tags) stored in
+# publications.json/cv_outputs.json that explicitly feeds the CV page. These cards (moved here
+# from the Projects Review page, where they lived as "Beyond projects") are a different shape
+# of thing entirely: free-form title/headline value/description/accent color, stored in
+# beyond_projects.json, for work that doesn't fit any of the structured kinds above. They are
+# NOT carried into the CV -- say so plainly here so this section doesn't read as just another
+# CV-linked one by virtue of sitting on the same page.
+st.divider()
+st.subheader(f"Other Outputs — {period_label}", anchor="other-outputs")
+st.caption("Free-form cards for work that doesn't fit any of the structured kinds above, and "
+           f"isn't carried into the CV. Saved to beyond_projects.json and mirrored to "
+           f"{kd.BEYOND_XLSX_PATH.name}. A course, poster, jury or paper belongs in one of the "
+           "sections above instead, where it counts and reaches the CV; these cards are purely "
+           "for display, for the shape of thing that fits nowhere else.")
+
+if st.session_state.pop("beyond_save_warning", None):
+    st.warning(f"Saved, but couldn't update {kd.BEYOND_XLSX_PATH.name} — close it in Excel to "
+               "refresh the mirror on the next edit.", icon="⚠️")
+
+all_beyond = kd.load_beyond_projects()
+beyond_cards = all_beyond.setdefault(period_label, [])
+
+
+def _save_beyond(all_cards):
+    warning = kd.save_beyond_projects(all_cards)
+    if warning:
+        st.session_state["beyond_save_warning"] = warning
+
+beyond_cols = st.columns(2)
+for i, card in enumerate(beyond_cards):
+    with beyond_cols[i % 2]:
+        with st.container(border=True):
+            st.markdown(
+                f"<div style='border-left:6px solid {card['color']}; padding-left:10px;'>"
+                f"<span style='color:{card['color']}; font-size:1.5em; font-weight:bold;'>{card['value'] or '—'}</span><br>"
+                f"<b>{card['title'] or '(untitled card)'}</b><br>"
+                f"<span style='opacity:0.85'>{card['description']}</span></div>",
+                unsafe_allow_html=True,
+            )
+            if not READONLY:
+                with st.expander("✏️ Edit"):
+                    with st.form(f"beyond_form_{period_label}_{i}"):
+                        title = st.text_input("Title", value=card["title"], key=f"beyond_title_{period_label}_{i}")
+                        value = st.text_input("Headline value", value=card["value"], key=f"beyond_value_{period_label}_{i}")
+                        desc = st.text_area("Description", value=card["description"], key=f"beyond_desc_{period_label}_{i}")
+                        color = st.color_picker("Accent color", value=card["color"], key=f"beyond_color_{period_label}_{i}")
+                        b_save, b_del = st.columns(2)
+                        saved = b_save.form_submit_button("💾 Save card")
+                        removed = b_del.form_submit_button("🗑️ Remove card")
+                    if saved:
+                        card.update(title=title, value=value, description=desc, color=color)
+                        _save_beyond(all_beyond)
+                        st.rerun()
+                    if removed:
+                        beyond_cards.pop(i)
+                        _save_beyond(all_beyond)
+                        st.rerun()
+
+if not READONLY and st.button("➕ Add card", key=f"beyond_add_{period_label}"):
+    beyond_cards.append(kd.new_beyond_card())
+    _save_beyond(all_beyond)
+    st.rerun()
