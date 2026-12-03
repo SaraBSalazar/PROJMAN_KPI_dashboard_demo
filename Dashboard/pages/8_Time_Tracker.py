@@ -1197,31 +1197,6 @@ else:
         save_entries(updated, f"Saved {len(rows)} entr{'y' if len(rows) == 1 else 'ies'}"
                               + (f", removed {n_deleted}." if n_deleted else "."))
 
-    with st.expander("➕ Add an entry by hand"):
-        with st.form("tt_manual", clear_on_submit=True):
-            f1, f2, f3, f4 = st.columns([1.4, 1, 1, 2.6])
-            f_date = f1.date_input("Date", value=min(NOW.date(), (week_end - pd.Timedelta(1, "D")).date())
-                                   if week_start.date() <= NOW.date() else week_start.date())
-            f_start = f2.time_input("Start", value=dt.time(9, 0), step=300)
-            f_end = f3.time_input("End", value=dt.time(10, 0), step=300)
-            f_desc = f4.text_input("Description", placeholder="what the stretch was")
-            g1_, g2_, g3_ = st.columns(3)
-            f_project = g1_.selectbox("Project", project_options(), index=None,
-                                      accept_new_options=True, format_func=pin_label,
-                                      placeholder="pick or type")
-            f_category = g2_.selectbox("Category", options["categories"], index=None,
-                                       accept_new_options=True, placeholder="pick or type")
-            f_task = g3_.selectbox("Major task", options["major_tasks"], index=None,
-                                   accept_new_options=True, placeholder="pick or type")
-            f_notes = st.text_input("Notes", placeholder="optional")
-            if st.form_submit_button("➕ Add entry", type="primary"):
-                save_entries(
-                    kd.add_entry(entries, pd.Timestamp.combine(f_date, f_start),
-                                 pd.Timestamp.combine(f_date, f_end), description=f_desc,
-                                 project=f_project, category=f_category, major_task=f_task,
-                                 notes=f_notes),
-                    "Entry added.")
-
 st.caption("Tracked time lives in `Data/time_entries.csv`; the weekly time log every other "
            "page reads stays `Data/track_time.csv`. The two only meet in the Breakdown tab's "
            "panel.")

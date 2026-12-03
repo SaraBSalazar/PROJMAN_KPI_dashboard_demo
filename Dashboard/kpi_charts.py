@@ -3393,13 +3393,23 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                                    xanchor="left", yanchor="top",
                                    font=dict(size=10, color=TL_INK_SECONDARY))
 
+    layout = base_layout(title, width=None,
+                         height=height or int(min(max((hi - lo) / 60 * 46, 420), 1150)),
+                         subtitle=f"{format_hm(week_total)} tracked · "
+                                  f"{len(segments['id'].unique()) if len(segments) else 0} entries"
+                                  + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
+                                     if planned else ""))
+    # The title+subtitle block and the per-day header (pinned to the x-axis's top side, just
+    # above the plot) both draw into the same reserved top margin. Left to Plotly's default,
+    # the title block can land low enough in that margin to run into the day headers -- and a
+    # bigger margin.t alone wouldn't fix a title that overlaps only because it had room to sit
+    # lower. automargin (with yref="container", so it also accounts for axis tick labels) pins
+    # the title+subtitle to the very top of the margin instead, which is what actually buys the
+    # day headers their space, and keeps buying it if the subtitle's entry/hour counts grow.
+    layout["title"]["automargin"] = True
+    layout["title"]["yref"] = "container"
     fig.update_layout(
-        **base_layout(title, width=None,
-                      height=height or int(min(max((hi - lo) / 60 * 46, 420), 1150)),
-                      subtitle=f"{format_hm(week_total)} tracked · "
-                               f"{len(segments['id'].unique()) if len(segments) else 0} entries"
-                               + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
-                                  if planned else "")),
+        **layout,
         barmode="overlay", bargap=0,
         margin=dict(l=60, r=20, t=110, b=60),
         # Every inside label is drawn at one size, and one that still doesn't fit its block is
