@@ -36,7 +36,9 @@ pages under section headings instead of listing them flat:
   project / category / major-task vocabulary the Week editor uses, with the week drawn as
   a calendar and as a per-day breakdown, idle detection while a timer runs, an optional
   read-only Google Calendar layer, and an explicit, previewed push of that week into
-  `track_time.csv`) and Add Data (`pages/4_Add_Data.py`)
+  `track_time.csv`), Add Data (`pages/4_Add_Data.py`), and Data Health
+  (`pages/9_Data_Health.py` — every data-quality flag the other pages already compute,
+  gathered in one place with a link to where to go fix each one; nothing is computed fresh)
 
 Sidebar icons are Material Symbols (`":material/name:"`), which stay monochrome and take the
 theme's ink colour; the browser-tab icon each page sets in its own `st.set_page_config` stays

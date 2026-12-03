@@ -1,4 +1,7 @@
-"""Unit tests for the pure, Streamlit-free decision logic in kpi_data.py and kpi_activity.py.
+"""Unit tests for the pure, Streamlit-free decision logic in kpi_data.py, kpi_activity.py and
+kpi_charts.py (also Streamlit-free -- it only takes already-filtered data and builds Plotly
+figures, so its own non-rendering logic, like fig_cv_skill_matrix's eras union, is just as
+testable here).
 
 Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
 and checks every page still runs, but says nothing about whether any particular number or
@@ -21,8 +24,9 @@ from pathlib import Path
 import pandas as pd
 from datetime import datetime, timedelta
 
-import kpi_data as kd
 import kpi_activity as ka
+import kpi_charts as kc
+import kpi_data as kd
 
 
 def check(name, got, want):
@@ -774,6 +778,154 @@ def test_active_stretches():
     return results
 
 
+# --- kd.add_cv_skill_era: inserting/appending an era column across every row --------------
+
+def test_add_cv_skill_era():
+    results = []
+
+    # before=None (a new, more recent era) is appended after every existing key, defaulted
+    # for every row -- a skill that predates the era still gets an explicit "not used"
+    # rather than silently having no value for it.
+    cv = {"skill_matrix": [{"skill": "A", "Era1": "used"}, {"skill": "B", "Era1": "not used"}]}
+    kd.add_cv_skill_era(cv, "Era2")
+    results.append(check("add_cv_skill_era: appended era added to every row, in order",
+                          [list(r.keys()) for r in cv["skill_matrix"]],
+                          [["skill", "Era1", "Era2"], ["skill", "Era1", "Era2"]]))
+    results.append(check("add_cv_skill_era: appended era defaults to 'not used'",
+                          [r["Era2"] for r in cv["skill_matrix"]], ["not used", "not used"]))
+
+    # before=<existing era> inserts immediately ahead of it (for an era that comes earlier
+    # than what's already there), rather than at the end.
+    cv2 = {"skill_matrix": [{"skill": "A", "Era1": "used", "Era2": "basic"}]}
+    kd.add_cv_skill_era(cv2, "Era1.5", before="Era2")
+    results.append(check("add_cv_skill_era: inserted era lands directly before the named one",
+                          list(cv2["skill_matrix"][0].keys()),
+                          ["skill", "Era1", "Era1.5", "Era2"]))
+
+    # A row that never got the `before` era (an older hand-edit) has no sensible insertion
+    # point, so it falls back to being appended instead of erroring or being skipped.
+    cv3 = {"skill_matrix": [
+        {"skill": "A", "Era1": "used", "Era2": "basic"},
+        {"skill": "B", "Era1": "used"},
+    ]}
+    kd.add_cv_skill_era(cv3, "Era1.5", before="Era2")
+    results.append(check("add_cv_skill_era: insert target absent on a row -> appended there instead",
+                          list(cv3["skill_matrix"][1].keys()),
+                          ["skill", "Era1", "Era1.5"]))
+
+    # A caller-chosen default (rather than the usual "not used") is honored.
+    cv4 = {"skill_matrix": [{"skill": "A", "Era1": "used"}]}
+    kd.add_cv_skill_era(cv4, "Era2", default="basic")
+    results.append(check("add_cv_skill_era: custom default is used instead of 'not used'",
+                          cv4["skill_matrix"][0]["Era2"], "basic"))
+
+    return results
+
+
+# --- kc.fig_cv_skill_matrix: era columns are a union across every row, not just row 0 -----
+
+def test_fig_cv_skill_matrix_eras_union():
+    results = []
+
+    # Era2 only exists on the second row -- a row-0-only reading of the columns would drop
+    # it from the chart entirely instead of drawing it (blank) for Skill A too.
+    skill_matrix = [
+        {"skill": "Skill A", "Era1": "used"},
+        {"skill": "Skill B", "Era1": "not used", "Era2": "used"},
+    ]
+    fig = kc.fig_cv_skill_matrix(skill_matrix)
+
+    eras = list(fig.layout.xaxis.categoryarray)
+    results.append(check("fig_cv_skill_matrix: era axis is the union of every row's eras, "
+                          "first-seen order", eras, ["Era1", "Era2"]))
+
+    traces = {t.name: t for t in fig.data}
+    used_points = set(zip(traces["used"].x, traces["used"].y))
+    results.append(check("fig_cv_skill_matrix: Skill A used at Era1",
+                          ("Era1", "Skill A") in used_points, True))
+    results.append(check("fig_cv_skill_matrix: Skill B used at Era2 (an era absent from row 0)",
+                          ("Era2", "Skill B") in used_points, True))
+
+    not_used_points = set(zip(traces["not used"].x, traces["not used"].y))
+    results.append(check("fig_cv_skill_matrix: a row missing an era key defaults to 'not used' "
+                          "for it rather than being left out", ("Era2", "Skill A") in not_used_points, True))
+
+    return results
+
+
+# --- kd.cv_html_to_pdf: call wiring to Playwright, mocked -- no real browser needed -------
+
+def test_cv_html_to_pdf_wiring():
+    """Launching a real headless Chromium belongs with the manual PDF check, not here -- but
+    the wiring around it (what gets handed to Playwright, and that the browser is always
+    closed) is plain Python and worth pinning down without paying for a browser launch."""
+    results = []
+    import playwright.sync_api as pw_sync_api
+
+    class FakePage:
+        def __init__(self):
+            self.set_content_calls = []
+            self.pdf_calls = []
+
+        def emulate_media(self, **kwargs):
+            pass
+
+        def set_content(self, html, **kwargs):
+            self.set_content_calls.append((html, kwargs))
+
+        def pdf(self, **kwargs):
+            self.pdf_calls.append(kwargs)
+            return b"FAKE-PDF-BYTES"
+
+    class FakeBrowser:
+        def __init__(self, page):
+            self._page = page
+            self.closed = False
+
+        def new_page(self):
+            return self._page
+
+        def close(self):
+            self.closed = True
+
+    class FakeP:
+        def __init__(self, browser):
+            self.chromium = type("_C", (), {"launch": staticmethod(lambda: browser)})()
+
+    class FakeSyncPlaywrightCM:
+        def __init__(self, p):
+            self._p = p
+
+        def __enter__(self):
+            return self._p
+
+        def __exit__(self, *exc_info):
+            return False
+
+    page = FakePage()
+    browser = FakeBrowser(page)
+    p_obj = FakeP(browser)
+
+    original_sync_playwright = pw_sync_api.sync_playwright
+    pw_sync_api.sync_playwright = lambda: FakeSyncPlaywrightCM(p_obj)
+    try:
+        pdf_bytes = kd.cv_html_to_pdf("<html><body>hi</body></html>")
+    finally:
+        pw_sync_api.sync_playwright = original_sync_playwright
+
+    results.append(check("cv_html_to_pdf: returns page.pdf()'s bytes untouched",
+                          pdf_bytes, b"FAKE-PDF-BYTES"))
+    results.append(check("cv_html_to_pdf: hands the exact html straight to set_content",
+                          page.set_content_calls[0][0], "<html><body>hi</body></html>"))
+    results.append(check("cv_html_to_pdf: renders backgrounds (card fills/badges would be "
+                          "invisible in the PDF otherwise)",
+                          page.pdf_calls[0].get("print_background"), True))
+    results.append(check("cv_html_to_pdf: closes the browser after rendering",
+                          browser.closed, True))
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -793,6 +945,9 @@ def main():
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()
+    all_results += test_add_cv_skill_era()
+    all_results += test_fig_cv_skill_matrix_eras_union()
+    all_results += test_cv_html_to_pdf_wiring()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

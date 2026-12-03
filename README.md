@@ -230,6 +230,12 @@ together instead of being scattered through one flat list.
   address is stored on that machine only, never in the project folder. Click-by-click
   instructions are on the page itself — see below.
 - **Add Data** — quick-add and edit forms for projects and consultation meetings.
+- **Data Health** — every "something needs fixing" flag the other pages already compute
+  (bad dates, projects needing attention, overdue Special Project tasks, a `gains.xlsx`
+  sanity check), gathered in one place instead of a page-by-page sweep. Nothing is computed
+  fresh here — each row calls the exact function its own page already uses and names where
+  to go fix it, since Streamlit's multipage nav can't jump straight to a widget on another
+  page.
 
 Appending `?readonly=true` to any page URL hides every editing control. It's a display
 flag, **not** authentication — anyone can remove it from the URL.
