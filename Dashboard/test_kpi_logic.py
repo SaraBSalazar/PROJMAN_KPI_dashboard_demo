@@ -15,6 +15,8 @@ prints OK/FAIL, a main() that calls it, sys.exit(main()) at the bottom.
 """
 
 import sys
+import tempfile
+from pathlib import Path
 
 import pandas as pd
 from datetime import datetime, timedelta
@@ -552,6 +554,97 @@ def test_split_lineage_relation():
     return results
 
 
+# --- load_expected_gains: an "evolved" lineage parent counts as retired even with a BLANK
+# tools.xlsx Status cell -- "output" does not (the parent is still alive). Reproduced with a
+# throwaway workbook instead of ../Data since load_expected_gains reads gains.xlsx straight
+# off kd.GAINS_PATH with no DataFrame seam to inject into. -------------------------------
+
+def _write_test_gains_workbook(path, overview_rows, came_from_by_id):
+    """A minimal gains.xlsx-shaped file: just enough columns for load_expected_gains to read
+    without raising, with every value this test doesn't care about left blank."""
+    overview = pd.DataFrame([{
+        "ID": r["ID"], "Category": "Special Project", "Goal": "", "Project": r["Project"],
+        "Status": "", "Output level": "", "Expected gains": "",
+        "Internal users": "", "External users": "", "Facility use / collaboration": "",
+        "Publication potential": "", "Market-equivalent value": "", "Use pattern": "",
+    } for r in overview_rows])
+    # One real gain column (+ its "Gain types (n)" boundary marker), with at least one actual
+    # "x" mark, so gain_columns/gain_summary don't end up empty -- that's not what this test is
+    # about, but an empty gain_columns list trips sort_values("n_total") on a columnless
+    # DataFrame downstream, and an all-blank one trips a pandas dtype quirk on an empty
+    # boolean mask the same way.
+    gains = pd.DataFrame([{
+        "ID": r["ID"], "Project": r["Project"],
+        "Faster project completion": "x" if i == 0 else "",
+        "Gain types (n)": "",
+    } for i, r in enumerate(overview_rows)])
+    reuse = pd.DataFrame([{
+        "ID": r["ID"], "Development / tool": r["Project"], "Came from (n)": "",
+        "Came from: user projects": came_from_by_id.get(r["ID"], ""),
+        "User projects served (n)": "", "User projects served: list": "",
+    } for r in overview_rows])
+    value = pd.DataFrame([{
+        "ID": r["ID"], "Project": r["Project"], "Audience": "", "Value basis": "",
+        "Unit price (€)": None, "Unit": "",
+    } for r in overview_rows])
+    notes = pd.DataFrame({"Note": ["placeholder"]})
+    with pd.ExcelWriter(path, engine="openpyxl") as writer:
+        overview.to_excel(writer, sheet_name="Overview", index=False)
+        gains.to_excel(writer, sheet_name="Gains", index=False)
+        reuse.to_excel(writer, sheet_name="Reuse", index=False)
+        value.to_excel(writer, sheet_name="Value", index=False)
+        notes.to_excel(writer, sheet_name="Notes", index=False)
+
+
+def test_load_expected_gains_evolved_parent_counts_as_deprecated():
+    results = []
+
+    overview_rows = [
+        {"ID": "SP01", "Project": "Child Dev A"},   # came from an EVOLVED parent
+        {"ID": "SP02", "Project": "Child Dev B"},   # came from an OUTPUT parent
+    ]
+    came_from_by_id = {
+        "SP01": "ghost-tool-evolved",              # no bracket -> defaults to evolved
+        "SP02": "ghost-tool-output (output)",
+    }
+    tools_df = pd.DataFrame({
+        "Name": ["ghost-tool-evolved", "ghost-tool-output"],
+        "Status": ["", ""],   # neither has ever been ticked Deprecated by hand
+    })
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gains_path = Path(tmp) / "gains_test.xlsx"
+        _write_test_gains_workbook(gains_path, overview_rows, came_from_by_id)
+        old_path = kd.GAINS_PATH
+        kd.GAINS_PATH = gains_path
+        try:
+            result = kd.load_expected_gains(goals_df=None, tools_df=tools_df, project_lookup=None)
+        finally:
+            kd.GAINS_PATH = old_path
+
+    # Evolved-from, blank Status: never flagged as "missing a gains row" -- the evolution
+    # itself is the retirement.
+    results.append(check(
+        "load_expected_gains: blank-Status EVOLVED-from parent is not unmatched",
+        "ghost-tool-evolved" in result["unmatched_tools"], False))
+    # ... and gets an inferred lineage_parent_status entry, since nobody ticked one by hand.
+    results.append(check(
+        "load_expected_gains: blank-Status EVOLVED-from parent gets an inferred status",
+        result["lineage_parent_status"].get("ghost-tool-evolved"),
+        "Evolved into Child Dev A -- treated as retired"))
+
+    # Output-from, blank Status: the parent is still alive by definition (it just produced
+    # something) -- blank Status still means "needs a gains row", same as any other live tool.
+    results.append(check(
+        "load_expected_gains: blank-Status OUTPUT-from parent is still unmatched",
+        "ghost-tool-output" in result["unmatched_tools"], True))
+    results.append(check(
+        "load_expected_gains: blank-Status OUTPUT-from parent gets no inferred status",
+        "ghost-tool-output" in result["lineage_parent_status"], False))
+
+    return results
+
+
 # --- order_project_options: dropdown ordering rules --------------------------------------
 
 def test_order_project_options():
@@ -696,6 +789,7 @@ def main():
     all_results += test_gap_weeks()
     all_results += test_split_and_format_hm()
     all_results += test_split_lineage_relation()
+    all_results += test_load_expected_gains_evolved_parent_counts_as_deprecated()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()

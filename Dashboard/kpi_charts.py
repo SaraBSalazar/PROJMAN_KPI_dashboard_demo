@@ -2673,12 +2673,15 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     markdown explainer instead (see pages/5_Gains.py's own n_evolved check), but this function
     stays safe to call directly either way -- tests, or a future caller.
 
-    `parent_status` (kd.load_expected_gains's "lineage_parent_status", or None) is the live
-    tools.xlsx status of a parent that has no row in this workbook -- today only ever
-    "Deprecated". A parent being deprecated is the normal, healthy end state for one that got
-    folded into its own child (Request Triage Tool -> Template Library), not a data gap, so the node
-    says which it is rather than leaving a reader to guess from a hollow dot. The Tools page
-    is where the deprecation reason itself lives; this chart only reports the fact.
+    `parent_status` (kd.load_expected_gains's "lineage_parent_status", or None) is a
+    ready-to-render explanation for why a parent with no row in this workbook has no
+    Delivered/In use/Potential state of its own -- an explicit tools.xlsx Status (today only
+    ever "Deprecated") when that cell was actually filled in, or, when it's blank, kd's own
+    inference that a parent which evolved INTO one of its children is itself proof the parent
+    is done. Either way it's the normal, healthy end state for a parent that got folded into
+    its own child (Request Triage Tool -> Template Library), not a data gap, so the node says
+    which case it is rather than leaving a reader to guess from a hollow dot. kd builds the
+    full phrase already; this chart just drops it into the hover text.
 
     `project_lookup` is accepted for call-site symmetry with this page's other reuse-aware
     chart functions but genuinely unused here: Part A of this redesign draws no user-project
@@ -2836,9 +2839,11 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         if tracked:
             detail = f"<br>State: {state_label}"
         else:
+            # kd already built the full phrase (explicit Status or its evolved-parent
+            # inference -- see this function's own docstring on `parent_status`); this just
+            # drops it in rather than assuming it's always a bare "Deprecated"-style word.
             live = (parent_status or {}).get(_norm(node_label(node_id)), "")
-            detail = (f"<br>{live} -- see the Tools page for why" if live
-                      else "<br>Not tracked in the gains workbook")
+            detail = f"<br>{live}" if live else "<br>Not tracked in the gains workbook"
         hover = f"<b>{node_label(node_id)}</b><br>{kind}{detail}"
         node_groups[kind].append((node_id, hover))
 
@@ -2913,9 +2918,10 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         ))
     if None in states_present:
         # "Deprecated / not tracked", not just "not tracked": most hollow nodes here are a
-        # parent that was deliberately retired once its child took over (that's what an
-        # evolution chain usually ENDS with), which is a result, not a missing row. Hovering
-        # the node says which of the two it is, from the live tools.xlsx status.
+        # parent that was retired once its child took over (that's what an evolution chain
+        # usually ENDS with), which is a result, not a missing row -- whether that retirement
+        # was ticked by hand in tools.xlsx or only inferred from the evolution itself. Hovering
+        # the node says which of the three it is (live status, inferred, or genuinely untracked).
         fig.add_trace(go.Scatter(
             x=[None], y=[None], mode="markers", name="Deprecated / not tracked",
             showlegend=True, legendgroup="state", legendgrouptitle_text="Fill = state",

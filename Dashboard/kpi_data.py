@@ -1734,21 +1734,28 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         project -- lineage, not reuse).
       - "value": the Value sheet, unit_price numeric-or-None, joined to active/state.
       - "notes": the Notes sheet's free-text lines as a list of strings (title row dropped).
-      - "unmatched_tools": non-deprecated tools_df names with no row in this workbook at all
-        (by name, alias included) -- a data-health check, not restricted to rows categorized
-        "Tools" (e.g. a tool that's actually catalogued here as a Special Project still
-        counts as matched).
-      - "unmatched_projects": same idea for goals_df project names.
+      - "unmatched_tools": tools_df names with no row in this workbook at all (by name, alias
+        included) that are ALSO not retired -- by an explicit Status of "Deprecated", or, when
+        that cell is blank, by having EVOLVED into something else per the Reuse sheet's "Came
+        from" lineage (see "lineage_parent_status" below and LINEAGE_EVOLVED above -- an
+        "(output)" parent does NOT count, it's still alive). A data-health check, not
+        restricted to rows categorized "Tools" (e.g. a tool that's actually catalogued here
+        as a Special Project still counts as matched).
+      - "unmatched_projects": same idea for goals_df project names (including the
+        evolved-into-something-else exemption -- goals_df has no Status column at all, so
+        only that inference, never an explicit one, can exempt a Special Project here).
       - "unmatched_reuse_ids": project-tag ids used in the Reuse sheet's "Came from" or
         "User projects served" columns that match no project in `project_lookup` across any
         period -- a typo catcher (only populated when `project_lookup` is given; empty, not
         wrongly "all unmatched", when it's None).
-      - "lineage_parent_status": for a lineage parent with no row in this workbook, its live
-        tools.xlsx status (today only ever "Deprecated"), keyed by normalized name. Lets the
-        lineage chart say why such a node has no Delivered/In use/Potential state of its own.
-      - "lineage_parent_status": for a lineage parent with no row in this workbook, its live
-        tools.xlsx status (today only ever "Deprecated"), keyed by normalized name. Lets the
-        lineage chart say why such a node has no Delivered/In use/Potential state of its own.
+      - "lineage_parent_status": for a lineage parent with no row in this workbook, a
+        ready-to-render reason why it has no Delivered/In use/Potential state of its own,
+        keyed by normalized name. An explicit tools.xlsx Status (today only ever "Deprecated")
+        wins whenever its cell was actually filled in; when that cell is blank, a parent that
+        EVOLVED into one of its children (not merely produced an "(output)" of one) gets an
+        inferred entry instead -- evolving into something IS the retirement, whether or not
+        anyone ever ticked the checkbox. The inferred entry never overrules an explicit one
+        someone set on purpose.
       - "led_to_by_name": the full lineage reverse-index, keyed by EVERY parent identity seen
         in any "Came from" cell (a workbook ID like "SP01", or a normalized free-text name) --
         not just ones with their own Overview row, so a tool like "variant-highlighter-skill"
@@ -1815,11 +1822,23 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     led_to_by_name = {}
     # A lineage parent with no row in THIS workbook still has a live status in tools.xlsx --
     # most usefully "Deprecated", with its reason, which is exactly what a parent that got
-    # folded into its own child looks like (Request Triage Tool -> Template Library). Collected here,
-    # keyed by the parent's normalized name, so the lineage chart can say WHY a node has no
-    # Delivered/In use/Potential state instead of just "not tracked". Only non-blank statuses
-    # are recorded; a parent that's simply absent from this workbook stays out of the dict.
+    # folded into its own child looks like (Request Triage Tool -> Template Library). Collected
+    # here, keyed by the parent's normalized name, so the lineage chart can say WHY a node has
+    # no Delivered/In use/Potential state instead of just "not tracked".
+    #
+    # But a parent can have EXACTLY that shape -- an evolved-into child, no row of its own --
+    # with nobody having ticked the Deprecated checkbox at all. Evolving into something is
+    # itself proof the parent is done, the same "an edge implies a fact about the OTHER end"
+    # reasoning _decide_state already applies in the other direction (is_parent -> In use; see
+    # its own docstring's point 2) -- so that case is filled in too, below, once every row's
+    # "Came from" has been walked. An "(output)" parent does NOT get this treatment: it's
+    # still alive by definition, just having produced something (see
+    # LINEAGE_EVOLVED/LINEAGE_OUTPUT above). And an explicit, non-blank Status always wins
+    # over the inference either way, via setdefault below: never silently overrule a status
+    # someone set on purpose (e.g. a tool kept "Active" by hand despite something having
+    # evolved out of it).
     lineage_parent_status = {}
+    evolved_parent_children = {}  # normalized parent label -> [child name, ...], evolved edges only
     for dev_id, tokens in zip(reuse["ID"], reuse["came_from_ids"]):
         child_name = project_name_by_id.get(dev_id, dev_id)
         projects, developments_here, relations_here = [], [], {}
@@ -1833,15 +1852,26 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
                 # chart can look up an edge's relation with what it already iterates.
                 relations_here[label] = relation
                 led_to_by_name.setdefault(key, []).append(child_name)
-                if key not in valid_ids and tools_by_name:
-                    for variant in _name_variants(label):
-                        status = tools_by_name.get(variant, "")
-                        if status and status != "nan":
-                            lineage_parent_status[_norm_name(label)] = status.title()
-                            break
+                if key not in valid_ids:
+                    norm_label = _norm_name(label)
+                    if relation == LINEAGE_EVOLVED:
+                        evolved_parent_children.setdefault(norm_label, []).append(child_name)
+                    if tools_by_name:
+                        for variant in _name_variants(label):
+                            status = tools_by_name.get(variant, "")
+                            if status and status != "nan":
+                                lineage_parent_status[norm_label] = (
+                                    f"{status.title()} -- see the Tools page for why"
+                                )
+                                break
         came_from_projects_col.append(projects)
         came_from_developments_col.append(developments_here)
         came_from_relations_col.append(relations_here)
+    # Fill the gap a blank tools.xlsx Status leaves -- setdefault so this NEVER overrules an
+    # explicit status recorded above (see the comment block above this loop).
+    for norm_label, children in evolved_parent_children.items():
+        evolved_into = ", ".join(dict.fromkeys(children))
+        lineage_parent_status.setdefault(norm_label, f"Evolved into {evolved_into} -- treated as retired")
     reuse["came_from_projects"] = came_from_projects_col
     reuse["came_from_developments"] = came_from_developments_col
     reuse["came_from_relations"] = came_from_relations_col
@@ -1987,16 +2017,32 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         # Deprecated tools are deliberately NOT reported as missing: this list exists to
         # prompt "that one still needs a gains row", and a retired tool never will -- it has
         # no gains left to expect. Flagging it would be a to-do item that can't be closed.
-        live_tools = tools_df[tools_df["Status"].astype(str).str.strip() != "Deprecated"]
-        unmatched_tools = [
-            name for name in live_tools["Name"]
-            if not (_name_variants(name) & overview_variants)
-        ]
+        #
+        # A tool with a BLANK Status that evolved into something else gets the same pass --
+        # evolved_parent_children (built above) is proof enough on its own that it's retired,
+        # same as a ticked Deprecated checkbox. But an explicit, non-blank Status that
+        # disagrees always wins: this is a gap-filler for a blank cell, never a silent
+        # override of one someone set on purpose -- so it only applies when the cell is
+        # genuinely empty.
+        unmatched_tools = []
+        for name, status in zip(tools_df["Name"], tools_df["Status"]):
+            status_text = str(status).strip()
+            if status_text == "Deprecated":
+                continue
+            if not status_text or status_text.lower() == "nan":
+                if _name_variants(name) & evolved_parent_children.keys():
+                    continue
+            if not (_name_variants(name) & overview_variants):
+                unmatched_tools.append(name)
     unmatched_projects = []
     if goals_df is not None:
+        # Same evolved-into-something-else exemption as unmatched_tools above -- goals_df has
+        # no Status column at all, so only the inference (never an explicit Deprecated) can
+        # exempt a Special Project here.
         unmatched_projects = [
             name for name in goals_df["Project"]
             if not (_name_variants(name) & overview_variants)
+            and not (_name_variants(name) & evolved_parent_children.keys())
         ]
 
     # A Reuse-sheet user-project id that matches no tracker entry in ANY period is usually a
