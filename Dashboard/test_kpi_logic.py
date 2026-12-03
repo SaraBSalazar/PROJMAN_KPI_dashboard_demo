@@ -1,0 +1,523 @@
+"""Unit tests for the pure, Streamlit-free decision logic in kpi_data.py and kpi_activity.py.
+
+Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
+and checks every page still runs, but says nothing about whether any particular number or
+decision is actually correct. This file never touches ../Data at all. Every test builds its
+own tiny DataFrame/dict by hand and calls one function directly, so a failure here points at
+one specific documented rule rather than "something, somewhere, broke".
+
+Run from the Dashboard folder:
+
+    python test_kpi_logic.py
+
+Plain script, no pytest/unittest -- same shape as test_dashboard.py: a check() helper that
+prints OK/FAIL, a main() that calls it, sys.exit(main()) at the bottom.
+"""
+
+import sys
+
+import pandas as pd
+from datetime import datetime, timedelta
+
+import kpi_data as kd
+import kpi_activity as ka
+
+
+def check(name, got, want):
+    ok = got == want
+    print(f"{'OK' if ok else 'FAIL'}: {name}" + ("" if ok else f" -- got {got!r}, want {want!r}"))
+    return ok
+
+
+# --- _decide_state: the Delivered / In use / Potential call ------------------------------
+
+def test_decide_state():
+    results = []
+
+    # Delivered only ever comes from a Special Project's own Completed date (goals_by_name).
+    state = kd._decide_state("Special Project", "SP01", "In development",
+                              goals_by_name={"sp01": True}, tools_by_name=None,
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: finished Special Project -> Delivered/ratings",
+                          state, ("Delivered", "ratings")))
+
+    # Trigger 1: served_ids alone is enough, even with no live-table match at all (base
+    # status falls all the way through to the unverified Status-column fallback).
+    state = kd._decide_state("Special Project", "Nobody Rated This", "Unclear",
+                              goals_by_name={}, tools_by_name={},
+                              served_ids=["GEN_001"], is_parent=False)
+    results.append(check("decide_state: served_ids alone -> In use/status",
+                          state, ("In use", "status")))
+
+    # Trigger 2: is_parent alone is enough -- no served project required.
+    state = kd._decide_state("Special Project", "Nobody Rated This Either", "Unclear",
+                              goals_by_name={}, tools_by_name={},
+                              served_ids=[], is_parent=True)
+    results.append(check("decide_state: is_parent alone -> In use/status",
+                          state, ("In use", "status")))
+
+    # Trigger 3: a matched Tool whose live Status isn't Deprecated.
+    state = kd._decide_state("Tools", "ToolX", "Unclear",
+                              goals_by_name=None, tools_by_name={"toolx": "active"},
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: live Tool, not deprecated -> In use/tools",
+                          state, ("In use", "tools")))
+
+    # Same tool match, but Deprecated: none of the three triggers fire -> Potential.
+    state = kd._decide_state("Tools", "DeprecatedTool", "Unclear",
+                              goals_by_name=None, tools_by_name={"deprecatedtool": "deprecated"},
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: deprecated Tool, nothing else -> Potential/tools",
+                          state, ("Potential", "tools")))
+
+    # Nothing matches any live table, and the Status column doesn't say anything useful
+    # either -- the plain Potential case.
+    state = kd._decide_state("Special Project", "Mystery", "Idea stage",
+                              goals_by_name={}, tools_by_name={},
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: no match anywhere -> Potential/status",
+                          state, ("Potential", "status")))
+
+    # Status-column fallback, delivered branch: goals_by_name is None (no live ratings
+    # table loaded at all), so Status="Completed" is the only thing deciding it.
+    state = kd._decide_state("Special Project", "OldSP", "Completed",
+                              goals_by_name=None, tools_by_name=None,
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: Status fallback, Completed -> Delivered/status",
+                          state, ("Delivered", "status")))
+
+    # Status-column fallback, in-use branch: tools_by_name is None (no live tools table).
+    state = kd._decide_state("Tools", "SomeTool", "In use",
+                              goals_by_name=None, tools_by_name=None,
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: Status fallback, In use -> In use/status",
+                          state, ("In use", "status")))
+
+    return results
+
+
+# --- lead_time_coverage: measured + flagged + consulting + undated == total --------------
+
+def test_lead_time_coverage():
+    results = []
+
+    # Set A: a bit of everything -- 5 tagged projects, 1 consulting (never charted at all),
+    # 3 charted (2 clean + 1 flagged), leaving 1 "just registered, no dates yet" (undated).
+    projects_a = pd.DataFrame({
+        "Project tag": ["GEN_001", "GEN_002", "GEN_003", "GEN_004", "GEN_005"],
+        "Project Trigger": ["First User Meeting", "First User Meeting", "Consulting",
+                             "First User Meeting", "First User Meeting"],
+    })
+    lead_df_a = pd.DataFrame(index=range(3))  # charted = 3 (2 clean + 1 flagged)
+    stats_a = {"n_internal": 0, "forgiven_days": 0, "n_flagged": 1, "n_shown": 2}
+    cov_a = kd.lead_time_coverage(projects_a, lead_df_a, stats_a)
+    results.append(check("lead_time_coverage A: reconciled tile counts", cov_a, {
+        "total": 5, "charted": 3, "consulting": 1, "undated": 1,
+        "internal": 0, "forgiven_days": 0, "flagged": 1, "measured": 2,
+    }))
+    results.append(check(
+        "lead_time_coverage A: measured+flagged+consulting+undated == total",
+        cov_a["measured"] + cov_a["flagged"] + cov_a["consulting"] + cov_a["undated"],
+        cov_a["total"]))
+
+    # Set B: the clean case -- everything charted, nothing consulting/flagged/undated.
+    projects_b = pd.DataFrame({
+        "Project tag": ["GEN_010", "GEN_011", "GEN_012"],
+        "Project Trigger": ["First User Meeting"] * 3,
+    })
+    lead_df_b = pd.DataFrame(index=range(3))
+    stats_b = {"n_internal": 0, "forgiven_days": 0, "n_flagged": 0, "n_shown": 3}
+    cov_b = kd.lead_time_coverage(projects_b, lead_df_b, stats_b)
+    results.append(check("lead_time_coverage B: reconciled tile counts", cov_b, {
+        "total": 3, "charted": 3, "consulting": 0, "undated": 0,
+        "internal": 0, "forgiven_days": 0, "flagged": 0, "measured": 3,
+    }))
+    results.append(check(
+        "lead_time_coverage B: measured+flagged+consulting+undated == total",
+        cov_b["measured"] + cov_b["flagged"] + cov_b["consulting"] + cov_b["undated"],
+        cov_b["total"]))
+
+    return results
+
+
+# --- apply_week_edits: merging a week editor's result back into the raw frame ------------
+#
+# This demo's time log rolls up on three keys (project, category, major task) rather than
+# the private tree's five -- there is no Tool/AI name or Special project name column here --
+# and this version of apply_week_edits returns just the updated frame, not a
+# (frame, skipped_incomplete) pair: there is no "held back for a blank Category" rule to
+# verify, since the only requirement this function checks before writing a new row is that
+# the Project cell itself isn't blank.
+
+def test_apply_week_edits():
+    results = []
+
+    raw_cols = ["Weekly entry name (chart)", "Category", "Major task name (chart)",
+                "Hrs", "Min", "Timesheet updated", "Notes", "Hours (exact)"]
+    raw_df = pd.DataFrame({
+        "Weekly entry name (chart)": ["ProjA", "ProjB", "ProjC"],
+        "Category": ["Cat1", "Cat1", "Cat1"],
+        "Major task name (chart)": ["TaskA", "TaskB", "TaskC"],
+        "Hrs": [1, 2, 0], "Min": [0, 0, 30],
+        "Timesheet updated": ["No", "No", "No"],
+        "Notes": ["orig A", "orig B", "orig C"],
+        "Hours (exact)": [1.0, 2.0, 0.5],
+    }, index=[10, 20, 30])[raw_cols]
+    orig_index = [10, 20, 30]  # editor position i came from raw_df label orig_index[i]
+
+    edited = pd.DataFrame({
+        "Weekly entry name (chart)": ["ProjA", "ProjC", "ProjD"],
+        "Category": ["Cat1", "Cat1", "Cat2"],
+        "Major task name (chart)": ["TaskA", "TaskC", "TaskD"],
+        "Hrs": [3, 0, 1], "Min": [15, 30, 0],
+        "Timesheet updated": ["No", "No", "No"],
+        "Notes": ["orig A edited", "orig C", "new D"],
+    }, index=[0, 2, 3])
+    # position 1 (ProjB, label 20) is missing -> deleted; position 3 (>= n_orig=3) is new
+
+    week_start = pd.Timestamp("2026-01-05")
+    updated = kd.apply_week_edits(raw_df, orig_index, edited, week_start)
+    # A new row got appended, and apply_week_edits concats with ignore_index=True, so the
+    # whole frame's index is fresh afterwards -- look rows up by content, not by old label.
+    by_name = {n: r for n, r in updated.set_index("Weekly entry name (chart)").iterrows()}
+
+    row_a = by_name["ProjA"]
+    results.append(check("apply_week_edits: edited row's hours recomputed",
+                          (row_a["Hrs"], row_a["Min"], row_a["Hours (exact)"]),
+                          (3, 15, 3.25)))
+    results.append(check("apply_week_edits: deleted row (ProjB) is gone",
+                          "ProjB" in by_name, False))
+
+    new_row = updated[updated["Weekly entry name (chart)"] == "ProjD"]
+    results.append(check("apply_week_edits: new, fully-filled row appended", len(new_row), 1))
+    if len(new_row):
+        row = new_row.iloc[0]
+        results.append(check(
+            "apply_week_edits: new row's hours/category/month filled in",
+            (row["Category"], row["Hrs"], row["Min"], row["Hours (exact)"], row["Month"]),
+            ("Cat2", 1, 0, 1.0, "January")))
+
+    results.append(check("apply_week_edits: final row count (2 survivors + 1 new)",
+                          len(updated), 3))
+
+    return results
+
+
+# --- timelog_push_preview: new / changed / same / duplicate ------------------------------
+
+def test_timelog_push_preview():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")
+
+    segments = pd.DataFrame([
+        dict(project="ProjA", category="Cat1", major_task="Task1",
+             description="work A", hours=2.5, running=False, day=0),
+        dict(project="ProjB", category="Cat1", major_task="Task2",
+             description="work B", hours=1.0, running=False, day=1),
+        dict(project="ProjC", category="Cat1", major_task="Task3",
+             description="work C", hours=0.75, running=False, day=2),
+        dict(project="ProjD", category="Cat1", major_task="Task4",
+             description="work D", hours=1.5, running=False, day=3),
+        # Category left blank -- an entry started before it was labelled.
+        dict(project="ProjE", category="", major_task="Task5",
+             description="work E", hours=1.0, running=False, day=4),
+        # Still running: time that hasn't stopped yet is not time you can report.
+        dict(project="ProjF", category="Cat1", major_task="Task6",
+             description="still going", hours=3.0, running=True, day=5),
+    ])
+
+    timelog_df = pd.DataFrame({
+        "_week_sort": [week_start] * 4,
+        "Project": ["ProjA", "ProjB", "ProjD", "ProjD"],
+        "Category": ["Cat1", "Cat1", "Cat1", "Cat1"],
+        "Major task name (chart)": ["Task1", "Task2", "Task4", "Task4"],
+        "Hours (exact)": [2.0, 1.0, 1.5, 1.5],  # ProjD logged twice -> ambiguous to update
+    }, index=[0, 1, 2, 3])
+    timelog_raw = pd.DataFrame({
+        "Timesheet updated": ["No", "Yes", "No", "No"],
+        "Notes": ["existing note A", "note B", "dup1", "dup2"],
+    }, index=[0, 1, 2, 3])
+
+    proposals = kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
+    by_project = {p["project"]: p for p in proposals}
+
+    results.append(check("push_preview: more hours than logged -> changed",
+                          (by_project["ProjA"]["status"], by_project["ProjA"]["current_hours"],
+                           by_project["ProjA"]["hrs"], by_project["ProjA"]["min"]),
+                          ("changed", 2.0, 2, 30)))
+    results.append(check("push_preview: same hours, to the minute -> same",
+                          by_project["ProjB"]["status"], "same"))
+    results.append(check("push_preview: nothing logged yet -> new",
+                          (by_project["ProjC"]["status"], by_project["ProjC"]["row_index"]),
+                          ("new", None)))
+    results.append(check("push_preview: two log rows for one key -> duplicate",
+                          (by_project["ProjD"]["status"], by_project["ProjD"]["row_index"]),
+                          ("duplicate", None)))
+    results.append(check("push_preview: blank Category flagged unfiled",
+                          by_project["ProjE"]["unfiled"], True))
+    results.append(check("push_preview: a filled-in row is not unfiled",
+                          by_project["ProjA"]["unfiled"], False))
+    results.append(check("push_preview: still-running block excluded entirely",
+                          "ProjF" in by_project, False))
+
+    return results
+
+
+# --- pack_lanes: side-by-side lanes for blocks overlapping within a day ------------------
+
+def test_pack_lanes():
+    results = []
+    segments = pd.DataFrame([
+        # Day 0: two blocks with a gap between them -- neither ever overlaps the other.
+        dict(id="n1", day=0, start_min=0, end_min=60),
+        dict(id="n2", day=0, start_min=120, end_min=180),
+        # Day 1: a plain double-booking -- one pair, two lanes.
+        dict(id="o1", day=1, start_min=0, end_min=60),
+        dict(id="o2", day=1, start_min=30, end_min=90),
+        # Day 2: the chained-cluster case from pack_lanes' own docstring. A(0-2) truly ends
+        # before C(5-20) starts -- they don't touch -- but A is shorter than
+        # MIN_DRAWN_MINUTES (7), so its PACKING width is floored out to minute 7, past
+        # C's start. B(1-6) bridges A and C, so all three land in one cluster, and A's
+        # lane isn't free yet when C arrives -> a 3rd lane, not the 2 true overlap alone
+        # would need.
+        dict(id="c_a", day=2, start_min=0, end_min=2),
+        dict(id="c_b", day=2, start_min=1, end_min=6),
+        dict(id="c_c", day=2, start_min=5, end_min=20),
+    ])
+
+    packed = kd.pack_lanes(segments).set_index("id")
+
+    results.append(check("pack_lanes: non-overlapping blocks both lane 0 / lanes 1",
+                          (packed.loc["n1", "lane"], packed.loc["n1", "lanes"],
+                           packed.loc["n2", "lane"], packed.loc["n2", "lanes"]),
+                          (0, 1, 0, 1)))
+    results.append(check("pack_lanes: overlapping pair takes lanes 0 and 1, lanes==2",
+                          (packed.loc["o1", "lane"], packed.loc["o2", "lane"],
+                           packed.loc["o1", "lanes"], packed.loc["o2", "lanes"]),
+                          (0, 1, 2, 2)))
+    results.append(check("pack_lanes: chained cluster (A-B-C) all share lanes==3",
+                          (packed.loc["c_a", "lane"], packed.loc["c_b", "lane"],
+                           packed.loc["c_c", "lane"],
+                           packed.loc["c_a", "lanes"], packed.loc["c_b", "lanes"],
+                           packed.loc["c_c", "lanes"]),
+                          (0, 1, 2, 3, 3, 3)))
+
+    return results
+
+
+# --- gap_weeks: splitting a detected pause into its individual 7-day weeks ---------------
+
+def test_gap_weeks():
+    results = []
+
+    gap_1wk = {"start": pd.Timestamp("2026-01-05"), "end": pd.Timestamp("2026-01-11"),
+               "weeks": 1}
+    results.append(check("gap_weeks: 1-week gap is identical to the gap",
+                          kd.gap_weeks(gap_1wk),
+                          [{"start": pd.Timestamp("2026-01-05"),
+                            "end": pd.Timestamp("2026-01-11")}]))
+
+    gap_3wk = {"start": pd.Timestamp("2026-01-05"), "end": pd.Timestamp("2026-01-20"),
+               "weeks": 3}
+    results.append(check(
+        "gap_weeks: 3-week gap splits in 3, last one clipped to gap end",
+        kd.gap_weeks(gap_3wk),
+        [{"start": pd.Timestamp("2026-01-05"), "end": pd.Timestamp("2026-01-11")},
+         {"start": pd.Timestamp("2026-01-12"), "end": pd.Timestamp("2026-01-18")},
+         # Uncut this would run to 2026-01-25, past the gap's actual end.
+         {"start": pd.Timestamp("2026-01-19"), "end": pd.Timestamp("2026-01-20")}]))
+
+    return results
+
+
+# --- split_hm / format_hm: hours <-> the (Hrs, Min) pair the time log stores -------------
+
+def test_split_and_format_hm():
+    results = []
+
+    # The whole reason split_hm rounds the TOTAL minutes, not Hrs and Min separately: naive
+    # rounding would give (1, 60), an invalid Min value the file was never meant to hold.
+    results.append(check("split_hm: 1.9999h rounds to (2, 0), never (1, 60)",
+                          kd.split_hm(1.9999), (2, 0)))
+
+    results.append(check("format_hm: 3.9166 -> '3h55min'", kd.format_hm(3.9166), "3h55min"))
+    results.append(check("format_hm: 4.0 -> '4h' (no minutes shown)",
+                          kd.format_hm(4.0), "4h"))
+    results.append(check("format_hm: -1.1 -> '-1h06min'", kd.format_hm(-1.1), "-1h06min"))
+    results.append(check("format_hm: signed=True adds '+' for a positive value",
+                          kd.format_hm(2.5, signed=True), "+2h30min"))
+
+    return results
+
+
+# --- split_lineage_relation: parsing a "Came from" cell's relation word ------------------
+
+def test_split_lineage_relation():
+    results = []
+
+    results.append(check("split_lineage_relation: explicit (output) relation",
+                          kd.split_lineage_relation("SP01 (output)"), ("SP01", "output")))
+    results.append(check("split_lineage_relation: no bracket -> defaults to evolved",
+                          kd.split_lineage_relation("SP01"), ("SP01", "evolved")))
+    # "Cookiecutter" is part of the development's own NAME, not a relation word -- stripping
+    # it would break the name match that resolves this token to a node, so it must survive
+    # completely untouched (including the brackets) rather than being parsed as a relation.
+    results.append(check(
+        "split_lineage_relation: unrecognised bracket word stays part of the name",
+        kd.split_lineage_relation("Project Starter (Cookiecutter)"),
+        ("Project Starter (Cookiecutter)", "evolved")))
+
+    return results
+
+
+# --- order_project_options: dropdown ordering rules --------------------------------------
+
+def test_order_project_options():
+    results = []
+
+    options = ["P1", "P2", "P3", "P4", "P5"]
+    pinned = ["P3"]
+    finished = ["P2", "P3", "P5"]
+    keep = ["P2"]  # simulates: this row's own current value is P2
+
+    result = kd.order_project_options(options, pinned=pinned, finished=finished,
+                                       hide_finished=True, keep=keep)
+    # One call exercises all four rules at once:
+    #  - P3 is pinned AND finished -> still shown, and shown first (pinning outranks hiding)
+    #  - P2 is finished but in `keep` -> never dropped (it's the row's own value)
+    #  - P5 is finished, not pinned, not kept -> dropped, proving "finished dropped" still
+    #    holds for everything that isn't specially protected
+    #  - P1/P4 are plain untouched options -> pass through in their original order
+    results.append(check("order_project_options: pinned-first, finished-dropped, keep-wins",
+                          result, ["P3", "P1", "P2", "P4"]))
+
+    return results
+
+
+# --- kpi_activity.away_periods: idle vs unwatched stretches ------------------------------
+
+def _iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def test_away_periods():
+    results = []
+
+    # Case 1: an idle stretch inside a fully-watched window is reported as "idle".
+    base = datetime(2026, 2, 2, 9, 0, 0)
+    end = base + timedelta(hours=8)
+    idle_start, idle_end = base + timedelta(hours=1), base + timedelta(hours=1, minutes=20)
+    state = {"watch": [{"from": _iso(base), "to": _iso(end)}],
+              "idle": [{"from": _iso(idle_start), "to": _iso(idle_end)}],
+              "acknowledged_until": None}
+    periods = ka.away_periods(base, end, state=state, min_minutes=5)
+    results.append(check("away_periods: idle stretch inside watched window -> reported",
+                          [(p["kind"], p["from"], p["to"], p["minutes"]) for p in periods],
+                          [("idle", idle_start, idle_end, 20.0)]))
+
+    # Case 2: a gap between two watch spans comes back as "unwatched" -- the laptop-was-shut
+    # case, which must never be silently read as either work or plain idleness.
+    base = datetime(2026, 2, 3, 9, 0, 0)
+    end = base + timedelta(hours=8)
+    watch = [{"from": _iso(base), "to": _iso(base + timedelta(hours=1))},
+             {"from": _iso(base + timedelta(hours=3)), "to": _iso(end)}]
+    state = {"watch": watch, "idle": [], "acknowledged_until": None}
+    periods = ka.away_periods(base, end, state=state, min_minutes=5)
+    results.append(check("away_periods: gap between watch spans -> unwatched",
+                          [(p["kind"], p["from"], p["to"], p["minutes"]) for p in periods],
+                          [("unwatched", base + timedelta(hours=1),
+                            base + timedelta(hours=3), 120.0)]))
+
+    # Case 3: an idle stretch that falls entirely inside an unwatched gap is "one fact, not
+    # two" -- it must show up ONLY as the unwatched period, not also as a separate idle one.
+    base = datetime(2026, 2, 4, 9, 0, 0)
+    end = base + timedelta(hours=8)
+    watch = [{"from": _iso(base), "to": _iso(base + timedelta(hours=1))},
+             {"from": _iso(base + timedelta(hours=3)), "to": _iso(end)}]
+    idle = [{"from": _iso(base + timedelta(hours=1, minutes=30)),
+             "to": _iso(base + timedelta(hours=1, minutes=50))}]
+    state = {"watch": watch, "idle": idle, "acknowledged_until": None}
+    periods = ka.away_periods(base, end, state=state, min_minutes=5)
+    results.append(check("away_periods: idle fully inside unwatched -> one period, not two",
+                          [(p["kind"], p["from"], p["to"]) for p in periods],
+                          [("unwatched", base + timedelta(hours=1), base + timedelta(hours=3))]))
+
+    # Case 4: acknowledged_until suppresses anything before it -- an idle stretch before the
+    # cutoff vanishes, one after it still shows up normally.
+    base = datetime(2026, 2, 5, 9, 0, 0)
+    end = base + timedelta(hours=8)
+    before = (base + timedelta(minutes=30), base + timedelta(minutes=50))     # before ack
+    after = (base + timedelta(hours=3), base + timedelta(hours=3, minutes=25))  # after ack
+    state = {"watch": [{"from": _iso(base), "to": _iso(end)}],
+              "idle": [{"from": _iso(before[0]), "to": _iso(before[1])},
+                       {"from": _iso(after[0]), "to": _iso(after[1])}],
+              "acknowledged_until": _iso(base + timedelta(hours=2))}
+    periods = ka.away_periods(base, end, state=state, min_minutes=5)
+    results.append(check("away_periods: acknowledged_until drops the earlier idle stretch",
+                          [(p["kind"], p["from"], p["to"], p["minutes"]) for p in periods],
+                          [("idle", after[0], after[1], 25.0)]))
+
+    # Case 5: the dashboard process (and so the watcher) started well before a real sleep
+    # gap -- the overnight case: left running, machine slept, woke up hours later. Passing
+    # watcher_started must not paper over that gap; it should only cover the live tail after
+    # the last recorded watch span. Regression test for a bug where it bridged the whole
+    # thing back to watcher_started and the gap vanished entirely.
+    base = datetime(2026, 2, 6, 9, 0, 0)
+    end = base + timedelta(hours=8)
+    watch = [{"from": _iso(base), "to": _iso(base + timedelta(hours=1))},
+             {"from": _iso(base + timedelta(hours=3)), "to": _iso(base + timedelta(hours=3, minutes=5))}]
+    state = {"watch": watch, "idle": [], "acknowledged_until": None}
+    periods = ka.away_periods(base, end, state=state, min_minutes=5, watcher_started=base)
+    results.append(check(
+        "away_periods: watcher_started doesn't bridge a real gap since process start",
+        [(p["kind"], p["from"], p["to"]) for p in periods],
+        [("unwatched", base + timedelta(hours=1), base + timedelta(hours=3))]))
+
+    return results
+
+
+# --- kpi_activity.active_stretches: what's left once away time is cut out ---------------
+
+def test_active_stretches():
+    results = []
+
+    # Cutting a stretch out of the middle leaves one stretch on either side of it.
+    results.append(check("active_stretches: cut from the middle -> two stretches",
+                          ka.active_stretches(0, 100, [{"from": 40, "to": 60}]),
+                          [(0, 40), (60, 100)]))
+
+    # Cutting a stretch flush against the end leaves just the one stretch before it.
+    results.append(check("active_stretches: cut from the end -> one stretch",
+                          ka.active_stretches(0, 100, [{"from": 80, "to": 100}]),
+                          [(0, 80)]))
+
+    # Cutting the whole window leaves nothing -- a day that was entirely away time.
+    results.append(check("active_stretches: cut the whole window -> no stretches",
+                          ka.active_stretches(0, 100, [{"from": 0, "to": 100}]),
+                          []))
+
+    return results
+
+
+def main():
+    all_results = []
+    all_results += test_decide_state()
+    all_results += test_lead_time_coverage()
+    all_results += test_apply_week_edits()
+    all_results += test_timelog_push_preview()
+    all_results += test_pack_lanes()
+    all_results += test_gap_weeks()
+    all_results += test_split_and_format_hm()
+    all_results += test_split_lineage_relation()
+    all_results += test_order_project_options()
+    all_results += test_away_periods()
+    all_results += test_active_stretches()
+
+    n_ok = sum(1 for r in all_results if r)
+    n_total = len(all_results)
+    print(f"\n{n_ok}/{n_total} checks passed.")
+    return 0 if n_ok == n_total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
