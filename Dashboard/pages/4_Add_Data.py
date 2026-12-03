@@ -54,6 +54,9 @@ def field_with_options(container, label, options, key, current=""):
     return (value or "").strip()
 
 
+_UNSET = object()  # tells apart "never seeded" from "seeded, and the source is genuinely blank"
+
+
 def date_or_none(container, label, current, key):
     """An optional date -- no extra checkbox needed. Tested directly: st.date_input only grows
     a real clear ("×") button next to the calendar icon when the *Python-side* `value` it's
@@ -62,12 +65,24 @@ def date_or_none(container, label, current, key):
     substitute: it edits one segment (year/month/day) at a time, and the moment focus leaves
     the field with only some segments cleared, the whole thing silently snaps back to the
     last complete date. So `value=None` is passed unconditionally here, and an existing date
-    is seeded straight into the widget's own session state instead, once, the first time
-    this key appears -- that still shows pre-filled on load, but keeps the × live and
-    reliable for clearing it."""
+    is seeded straight into the widget's own session state instead -- that still shows
+    pre-filled on load, but keeps the × live and reliable for clearing it.
+
+    Re-seeded whenever `current` itself changes (tracked in a shadow "_src" key), not just
+    the first time this widget's key appears: `projects_now` is re-read from the Excel file
+    on every rerun this page's own cache sees as changed, so a date edited directly in Excel
+    while this form sits open must win here too, instead of the widget silently going on
+    showing whatever was on screen when the key was first created -- which Save would then
+    write straight back out, quietly undoing the Excel edit."""
     state_key = f"{key}_date"
-    if pd.notna(current) and state_key not in st.session_state:
-        st.session_state[state_key] = current.date()
+    src_key = f"{state_key}_src"
+    current_date = current.date() if pd.notna(current) else None
+    if st.session_state.get(src_key, _UNSET) != current_date:
+        if current_date is not None:
+            st.session_state[state_key] = current_date
+        else:
+            st.session_state.pop(state_key, None)
+        st.session_state[src_key] = current_date
     return container.date_input(
         f"{label} (leave empty if none)", value=None, key=state_key,
         help="To clear this date, click the × next to the calendar icon -- backspacing "
@@ -265,9 +280,21 @@ else:
                 # only goes in the payload when the number actually changed.
                 meetings_edit = ({} if pd.notna(meetings_now) and int(meetings_now) == e_meetings
                                  else {"Number of Meetings": e_meetings})
+                # Number of Reports and Price Charged both default their widget to 0 when the
+                # cell is genuinely blank (number_input has no way to start empty) -- so a
+                # blank cell left untouched and saved used to write a literal 0 ("never
+                # charged" became "charged €0", "not yet reported" became "0 reports"). Only
+                # include either in the payload when there was already a real number on file,
+                # or the typed value is non-zero -- a project that really has 0 of either
+                # still can't be told apart from "left blank" through this widget, but that's
+                # the same pre-existing limit Number of Meetings has always had, not a new one.
+                reports_edit = ({"Number of Reports": e_reports}
+                                if pd.notna(reports_now) or e_reports != 0 else {})
+                price_edit = ({"Price Charged": e_price}
+                              if pd.notna(price_now) or e_price != 0 else {})
                 kd.update_project_row(period["file"], period["sheet"], edit_tag, {
                     "Short Description": e_desc.strip(),
-                    "Number of Reports": e_reports,
+                    **reports_edit,
                     **meetings_edit,
                     "Project Trigger": e_trigger,
                     "Type of Data": e_type,
@@ -281,7 +308,7 @@ else:
                     "Begining": e_begin,
                     "Final Report Sent": e_final,
                     "Closing Day": e_closing,
-                    "Price Charged": e_price,
+                    **price_edit,
                     "Notas": e_notes.strip(),
                 })
                 st.success(f"Updated \"{edit_tag}\".")

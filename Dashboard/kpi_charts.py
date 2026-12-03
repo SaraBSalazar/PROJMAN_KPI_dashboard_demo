@@ -185,7 +185,11 @@ def fig_week_hours_by_project(week_df, label, project_desc=None):
         ]
         fig.add_trace(go.Bar(
             x=project_totals.values, y=project_totals.index, orientation="h",
-            marker_color="#2a78d6", marker_line=dict(color=TL_SURFACE, width=1),
+            # Read live off the current theme (like output_colors() below does), not frozen
+            # at import time -- a flat "#2a78d6" here was the one chart fill in this file
+            # that never followed set_theme() into dark mode.
+            marker_color=(TL_PALETTE_DARK if _DARK else TL_PALETTE)[0],
+            marker_line=dict(color=TL_SURFACE, width=1),
             text=[format_hm(v) for v in project_totals.values], textposition="outside",
             textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
             hovertext=hovertext, hoverinfo="text",
@@ -478,7 +482,7 @@ def fig_major_task_share_stacked(df_period, title, task_category, category_order
     return fig
 
 
-def _month_grouped_bar(pivot, bar_colors, title, y_title, extra_legend=None):
+def _month_grouped_bar(pivot, bar_colors, title, y_title):
     months_present = list(pivot.columns)
     n_months = len(months_present)
     bar_width = 0.8 / max(n_months, 1)
@@ -623,7 +627,9 @@ def fig_hours_by_project(projects, df_period=None):
     if len(project_hours):
         fig.add_trace(go.Bar(
             x=project_hours.index, y=project_hours.values,
-            marker_color="#2a78d6", marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
+            # Same themed read as "Hours by project" above -- not a frozen hex literal.
+            marker_color=(TL_PALETTE_DARK if _DARK else TL_PALETTE)[0],
+            marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
             text=[format_hm(v) for v in project_hours.values], textposition="outside",
             textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
             hovertext=[
@@ -3097,7 +3103,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
     seg = segments.copy()
     group_order = []
-    seg["_group"] = seg[color_by].map(lambda v: str(v or "").strip() or "(unlabelled)")         if len(seg) else pd.Series(dtype=object)
+    seg["_group"] = (seg[color_by].map(lambda v: str(v or "").strip() or "(unlabelled)")
+                     if len(seg) else pd.Series(dtype=object))
     # Floored so a two-minute entry is still a visible, hoverable block. Only the drawn
     # height moves; `hours` -- what every total on the page is summed from -- stays exact.
     if len(seg):
@@ -3127,8 +3134,11 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             # exactly what makes a chart unreadable.
             labels.append(f"<i>{label}</i>" if label and row["running"] else label)
             day = week_start + pd.Timedelta(int(row["day"]), "D")
-            span = (f"{(day + pd.Timedelta(row['start_min'], "m")).strftime('%H:%M')}"
-                    f"–{(day + pd.Timedelta(row['end_min'], "m")).strftime('%H:%M')}")
+            # Single-quoted 'm': the matching double quote this f-string itself uses is
+            # PEP 701 syntax (same-quote nesting inside an f-string expression), which only
+            # parses on Python >= 3.12 -- on anything older the whole module fails to import.
+            span = (f"{(day + pd.Timedelta(row['start_min'], 'm')).strftime('%H:%M')}"
+                    f"–{(day + pd.Timedelta(row['end_min'], 'm')).strftime('%H:%M')}")
             filed = " · ".join(v for v in (str(row.get("project") or "").strip(),
                                            str(row.get("category") or "").strip(),
                                            str(row.get("major_task") or "").strip()) if v)
@@ -3162,7 +3172,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
     edges = ([(seg["start_min"].min(), (seg["start_min"] + seg["_draw_min"]).max())]
              if len(seg) else [])
-    edges += [(min(b["start_min"] for b in planned), max(b["end_min"] for b in planned))]         if planned else []
+    edges += ([(min(b["start_min"] for b in planned), max(b["end_min"] for b in planned))]
+             if planned else [])
     starts, ends = min(e[0] for e in edges), max(e[1] for e in edges)
     lo = max(0, math.floor(starts / 60) * 60 - 30)
     hi = min(1440, math.ceil(ends / 60) * 60 + 30)

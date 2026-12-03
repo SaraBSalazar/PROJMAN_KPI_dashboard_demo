@@ -55,8 +55,7 @@ def load_settings():
     except (OSError, json.JSONDecodeError, ValueError):
         data = {}
     return {"url": str(data.get("url") or ""), "email": str(data.get("email") or ""),
-            "skip_declined": bool(data.get("skip_declined", True)),
-            "skip_all_day": bool(data.get("skip_all_day", True))}
+            "skip_declined": bool(data.get("skip_declined", True))}
 
 
 def save_settings(**fields):

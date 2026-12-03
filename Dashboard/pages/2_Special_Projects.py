@@ -200,6 +200,10 @@ def render_tasks(project_name):
     if st.session_state.pop("tasks_save_warning", None):
         st.warning(f"Saved, but couldn't update {kd.TASKS_XLSX_PATH.name} — close it in Excel "
                    "to refresh the mirror on the next edit.", icon="⚠️")
+    if st.session_state.pop("tasks_mirror_warning", None):
+        st.info(f"The {kd.TASKS_XLSX_PATH.name} mirror is a little behind — close it in Excel "
+                "if it's open there, and it'll catch up next time this page loads. Nothing "
+                "is lost: the checklists themselves are safely saved.", icon="📄")
     all_tasks = kcache.load_project_tasks()
     tasks = all_tasks.setdefault(project_name, [])
 
@@ -425,11 +429,14 @@ def quadrant_key():
     )
 
 # Editing throttles the Excel mirror (see kd.TASKS_MIRROR_MAX_LAG), so catch it up once
-# when the page is first opened in a session rather than on every rerun.
+# when the page is first opened in a session rather than on every rerun. This is its own
+# session-state key, not "tasks_save_warning" -- nothing was actually SAVED on this pass (no
+# edit happened, this just catches a stale mirror up), so re-using that key's save-phrased
+# message would tell the user something was saved when it wasn't.
 if not READONLY and not st.session_state.get("_tasks_excel_synced"):
     st.session_state["_tasks_excel_synced"] = True
     if kd.sync_tasks_excel():
-        st.session_state["tasks_save_warning"] = True
+        st.session_state["tasks_mirror_warning"] = True
 
 goals_df = kcache.load_goals()
 

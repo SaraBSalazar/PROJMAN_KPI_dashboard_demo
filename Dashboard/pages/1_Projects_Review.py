@@ -208,7 +208,10 @@ st.caption(kd.lead_time_coverage_note(lead_cov))
 # effort-weighted tile at the end re-averages; then the work-only span inside it, then the
 # administrative span Timesheet tracks.
 lead_effort = kd.lead_time_effort(lead_df)
-ef1, ef2, ef3, ef4 = st.columns(4)
+# 4 equal columns, only 3 metrics -- the 4th is left blank on purpose (narrower tiles read
+# better here than 3 equal columns stretched across the full page width) rather than bound
+# to a name nothing ever used.
+ef1, ef2, ef3, _ = st.columns(4)
 ef1.metric("Typical total turnaround to user", kd.format_days(lead_stats["median_total"]),
            help="What the user experiences end to end — median days from first contact to "
                 "the final report, so it carries the time waiting on us as well as the work "
@@ -392,8 +395,24 @@ if "Non-quantifiable outputs" in projects.columns:
         )
         if st.button("💾 Save changes", key=f"save_impact_{period_label}"):
             editable_cols = [c for c in impact_cols if c != "Project tag"]
+
+            def _cell_changed(a, b):
+                # NaN counts as equal to NaN here (neither pandas' nor Python's == does
+                # that on its own) -- otherwise every untouched blank cell would look
+                # "changed" and every row would get rewritten regardless.
+                a_blank, b_blank = pd.isna(a), pd.isna(b)
+                return (a_blank != b_blank) or (not a_blank and a != b)
+
             errors = []
             for i in range(len(impact_table)):
+                # update_project_row re-opens and re-saves the whole workbook through
+                # openpyxl -- real cost in a OneDrive-synced folder. Skipping a row whose
+                # edited values match what's already on file turns "one Save click, every
+                # row rewritten" into "one Save click, only the rows that actually changed",
+                # with the same end result either way.
+                if not any(_cell_changed(impact_table.loc[i, c], edited_impact.loc[i, c])
+                          for c in editable_cols):
+                    continue
                 tag = impact_table.loc[i, "Project tag"]
                 changes = {c: (None if pd.isna(edited_impact.loc[i, c]) else edited_impact.loc[i, c]) for c in editable_cols}
                 try:

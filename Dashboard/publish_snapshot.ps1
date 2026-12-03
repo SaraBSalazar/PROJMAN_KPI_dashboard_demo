@@ -44,14 +44,63 @@ function Write-Log($message) {
     Add-Content -Path $LogFile -Value $line -Encoding utf8
 }
 
+function ConvertTo-QuotedArgString($argList) {
+    <#  One argv array -> the single command-line string Win32 CreateProcess expects,
+        quoted per the MSVCRT/CommandLineToArgvW rules every non-cmd.exe Windows program
+        parses its argv with (PowerShell's own native-exe invocation included).
+
+        This is the actual fix for a bug that silently broke every scheduled publish on the
+        private tree this demo is kept in sync with: Start-Process -ArgumentList $argList,
+        given an ARRAY, just joins the elements with plain spaces and does NO quoting at
+        all -- so a multi-line prompt (the Artifact-publish prompt below) arrives at the
+        claude CLI as its first word only, with the rest landing as separate stray
+        arguments.
+
+        [System.Diagnostics.ProcessStartInfo].ArgumentList -- the obvious-looking .NET fix,
+        which quotes each element automatically -- was tried and reverted: on the machine
+        this was fixed on, that property does not exist on the installed .NET Framework at
+        all; accessing it resolves to $null with no error, so every .Add() call below it
+        silently no-ops and the child process ends up launched with ZERO arguments -- worse
+        than the original bug, not better. Build the quoted string by hand instead; it has
+        no such dependency. #>
+    $parts = foreach ($arg in $argList) {
+        $text = [string]$arg
+        if ($text -eq "") { '""'; continue }
+        if ($text -notmatch '[\s"]') { $text; continue }
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append('"')
+        $backslashes = 0
+        foreach ($ch in $text.ToCharArray()) {
+            if ($ch -eq '\') { $backslashes++; continue }
+            if ($ch -eq '"') {
+                # N backslashes immediately before a literal quote must become 2N+1 (the
+                # extra one escapes the quote itself) -- CommandLineToArgvW's own rule.
+                [void]$sb.Append('\' * ($backslashes * 2 + 1)).Append('"')
+                $backslashes = 0
+                continue
+            }
+            if ($backslashes -gt 0) { [void]$sb.Append('\' * $backslashes); $backslashes = 0 }
+            [void]$sb.Append($ch)
+        }
+        # Backslashes trailing the whole argument sit right before the CLOSING quote this
+        # function adds next, so they need doubling too, even with no literal quote to escape.
+        if ($backslashes -gt 0) { [void]$sb.Append('\' * ($backslashes * 2)) }
+        [void]$sb.Append('"')
+        $sb.ToString()
+    }
+    return ($parts -join ' ')
+}
+
 function Invoke-Captured($exe, $argList, $workDir) {
     <#  Run a native command and return @{ Code; Out; Err }. Start-Process (rather than a
         bare call with 2>&1) keeps PowerShell 5.1 from turning ordinary stderr output into a
-        terminating NativeCommandError.  #>
+        terminating NativeCommandError. -ArgumentList is given ONE pre-quoted string (see
+        ConvertTo-QuotedArgString), never the raw array -- passing the array here is exactly
+        the bug this function used to have.  #>
     $outFile = [System.IO.Path]::GetTempFileName()
     $errFile = [System.IO.Path]::GetTempFileName()
     try {
-        $proc = Start-Process -FilePath $exe -ArgumentList $argList -WorkingDirectory $workDir `
+        $proc = Start-Process -FilePath $exe -ArgumentList (ConvertTo-QuotedArgString $argList) -WorkingDirectory $workDir `
             -NoNewWindow -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
         return @{
             Code = $proc.ExitCode
@@ -61,6 +110,42 @@ function Invoke-Captured($exe, $argList, $workDir) {
     } finally {
         Remove-Item $outFile, $errFile -Force -ErrorAction SilentlyContinue
     }
+}
+
+function Test-ArtifactPublished($jsonLines, $artifactId) {
+    <#  Whether the Artifact tool actually ran and succeeded, read from the --output-format
+        stream-json transcript -- NOT a text search for the word "Published" near the
+        artifact id. That text match could match Claude's own explanation of why it DIDN'T
+        publish just as readily as a real success (both "published" and the artifact id can
+        appear within the same few hundred characters of prose about failing to publish).
+
+        This instead looks for the real signal: an assistant message whose content includes
+        a tool_use block named "Artifact", followed by that tool call's own tool_result (not
+        flagged is_error) naming this artifact id. Anything else -- including Claude merely
+        TALKING about the Artifact tool -- returns false.  #>
+    $openArtifactCalls = @{}
+    foreach ($line in ($jsonLines -split "`r?`n")) {
+        if (-not $line.Trim()) { continue }
+        try { $obj = $line | ConvertFrom-Json } catch { continue }
+
+        if ($obj.type -eq "assistant" -and $obj.message.content) {
+            foreach ($block in $obj.message.content) {
+                if ($block.type -eq "tool_use" -and $block.name -eq "Artifact") {
+                    $openArtifactCalls[$block.id] = $true
+                }
+            }
+        }
+        if ($obj.type -eq "user" -and $obj.message.content) {
+            foreach ($block in $obj.message.content) {
+                if ($block.type -ne "tool_result" -or -not $openArtifactCalls.ContainsKey($block.tool_use_id)) { continue }
+                if ($block.is_error) { continue }
+                $text = if ($block.content -is [array]) { ($block.content | ForEach-Object { $_.text }) -join "`n" }
+                        else { [string]$block.content }
+                if ($text -match [regex]::Escape($artifactId)) { return $true }
+            }
+        }
+    }
+    return $false
 }
 
 Write-Log "--- snapshot publish started ---"
@@ -101,7 +186,6 @@ Call the Artifact tool exactly once with that file_path and url, and set favicon
 '@ -f $SnapshotFile, $ArtifactUrl
 
 $artifactId = ([uri]$ArtifactUrl).Segments[-1].Trim('/')
-$successPattern = "Published[\s\S]{0,500}$([regex]::Escape($artifactId))"
 $published = $false
 
 # A headless session occasionally ends without running the tool (a permission prompt it
@@ -126,7 +210,7 @@ foreach ($attempt in 1, 2) {
     }
     if ($publish.Err) { $publish.Err.TrimEnd() -split "`r?`n" | ForEach-Object { Write-Log "  claude(err): $_" } }
 
-    if ($publish.Code -eq 0 -and ($publish.Out -match $successPattern)) {
+    if ($publish.Code -eq 0 -and (Test-ArtifactPublished $publish.Out $artifactId)) {
         $published = $true
         break
     }

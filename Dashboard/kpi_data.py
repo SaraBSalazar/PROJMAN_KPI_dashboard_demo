@@ -1,8 +1,11 @@
 """Data loading and shared computation for the KPI dashboard.
 
-Everything here reads straight from the Excel/CSV files in ../Data each time it's
-called — there's no caching, so editing a file and rerunning the app (or clicking
-any widget, which reruns the whole script) always reflects the latest data on disk.
+Every reader here reads straight from the Excel/CSV/JSON files in ../Data, with no caching
+of its own -- this module is deliberately Streamlit-free (see kpi_cache.py's own docstring),
+so the snapshot exporter can import it headless with no `st.cache_data` in the picture at
+all. The pages themselves call through kpi_cache's mtime-keyed wrappers instead of these
+functions directly, which is what makes "edit a file and rerun" still work: any edit bumps
+the file's mtime, which changes the cache key, which transparently reloads.
 """
 
 import json
@@ -126,12 +129,6 @@ GAIN_STATE_LABELS = {"Delivered": "Delivered", "In use": "In use & developing", 
 # source of truth.
 ADA_PERSONAL_COLOR = TL_PALETTE[1]
 ADA_PERSONAL_COLOR_DARK = TL_PALETTE_DARK[1]
-
-RAW_COLUMNS = [
-    "Entry", "Timesheet updated", "Category", "Hours (exact)", "Major task name (chart)",
-    "Hrs", "Min", "", "Month", "Month and year (chart)", "Notes", "Week",
-    "Weekly entry name (chart)", "Year",
-]
 
 # Historical major-task values renamed on load; saving a row afterwards migrates the file.
 MAJOR_TASK_RENAMES = {"AI Agent": "AI Skills", "Study": "Plan/Study"}
@@ -1677,8 +1674,8 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
 
 
 def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
-    """Read SpecialProjects_Tools_expected_gains_v5.xlsx -- the catalogue of Special
-    Projects' and Tools' expected (or already-delivered) gains -- and fold it together with
+    """Read gains.xlsx -- the catalogue of Special Projects' and Tools' expected (or
+    already-delivered) gains -- and fold it together with
     whatever's live on the dashboard. Optional `goals_df` (load_goals()) and `tools_df`
     (load_tools()) let a Special Project / Tool's real status override the Excel's own
     Status column for the Delivered/In use/Potential call (see _decide_state); pass neither
@@ -2299,9 +2296,6 @@ def set_cv_bullets(cv, experience_id, bullets):
 # store (publications.json); the Publications & Courses page edits both.
 CV_OUTPUTS_PATH = DATA_DIR / "cv_outputs.json"
 CV_OUTPUTS_XLSX_PATH = DATA_DIR / "CV_Outputs.xlsx"
-
-CV_OUTPUT_KINDS = ["Course attended", "Certification", "Course taught", "Conference poster",
-                   "Conference talk", "Thesis jury", "Outreach", "Other"]
 
 # kind -> the section of a CV such an entry belongs in: it is what groups the kinds on the
 # page, and what a CV view would fold them into. "Other" maps to nothing on purpose -- a
