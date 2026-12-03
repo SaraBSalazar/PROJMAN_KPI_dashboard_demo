@@ -1540,8 +1540,19 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     fig.update_xaxes(type="date", showgrid=True, gridcolor=TL_GRID, tickformat="%d %b",
                      range=[clean["first_contact"].min() - left_pad, right_edge])
     fig.update_yaxes(showgrid=False, tickfont=dict(size=12, color=TL_INK_SECONDARY))
+    layout = base_layout(title, width=950, height=max(260, 120 + 34 * len(clean)))
+    # This legend can carry up to ten entries (Waiting/Waiting (inherited)/Working
+    # (closed)/Working (open)/Internal project/Paused/Paused (forgiven)/Really working/Final
+    # report sent/Update sent to user), which wraps to two or three lines at this width --
+    # Plotly auto-expands margin.t to fit all of them, but the title's default position is
+    # anchored to the PLOT's top edge, not to the top of that grown margin, so it rode down
+    # into the legend's own lines instead of clearing them. Same fix fig_week_calendar uses for
+    # its title/day-header collision: pin title+subtitle to the very top of the (auto-grown)
+    # margin instead, so it stays clear of the legend whatever it wraps to.
+    layout["title"]["automargin"] = True
+    layout["title"]["yref"] = "container"
     fig.update_layout(
-        **base_layout(title, width=950, height=max(260, 120 + 34 * len(clean))),
+        **layout,
         # "overlay", not "stack": every bar trace here sets its own explicit `base` (an
         # absolute date), so nothing actually needs Plotly's stacking math -- these bars are
         # positioned, not accumulated. "stack" matters because a multi-week pause puts
@@ -1552,7 +1563,11 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         # of a multi-week pause ever showed a tooltip. "overlay" has no such per-category
         # bookkeeping, so every week's own segment stays independently hoverable.
         barmode="overlay", bargap=0.35, margin=dict(l=10, r=30, t=80, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
+        # y=1.12, not 1.04: at 1.04 the legend's own bottom row sat close enough to the plot's
+        # top edge to read as crowding it (and the "15 Oct"/"today" labels just below, at
+        # y=1.02, made that gap feel smaller still) -- this is purely the legend-to-PLOT gap,
+        # separate from the title-to-legend gap the automargin/yref fix above already handles.
+        legend=dict(orientation="h", yanchor="bottom", y=1.12, xanchor="right", x=1),
         hovermode="closest",
     )
     return fig
@@ -2125,7 +2140,7 @@ def fig_gains_matrix(gains_long, developments, state_colors, gain_columns, gain_
         fig.add_annotation(
             xref="x", x=(start_i + end_i - 1) / 2, yref="paper", y=(header_y0 + header_y1) / 2,
             text=_wrap_label(group, 16), showarrow=False, align="center",
-            font=dict(color=_label_on(color), size=10), xanchor="center", yanchor="middle",
+            font=dict(color=_label_on(color), size=12), xanchor="center", yanchor="middle",
         )
     for i in range(1, len(col_groups)):
         if col_groups[i] != col_groups[i - 1]:
@@ -2158,8 +2173,12 @@ def fig_gains_matrix(gains_long, developments, state_colors, gain_columns, gain_
     # Clear of the x tick labels, which WRAP: "AI skills (Bigorna Project)" is three lines at
     # _wrap_label's 14-character width here, and a fixed offset that looked right against a
     # one-line label printed the total straight through a three-line one. Measured off the
-    # labels themselves so it stays right however they wrap -- ~15px per line at 11pt, plus a
-    # gap. The bottom margin below is widened by the same measurement.
+    # labels themselves so it stays right however they wrap -- ~15px per line, plus a gap; at
+    # the x tickfont's actual 8pt (below) that overstates a line's real height, which is exactly
+    # the point -- the slack it leaves is the one thing standing in for the line count Plotly
+    # would actually need if it ever rotates these labels instead of wrapping them (see the
+    # tickfont comment below), which this measurement has no way to predict or match exactly.
+    # The bottom margin below is widened by the same measurement.
     tick_lines = max(w.count("<br>") for w in wrapped_x) + 1
     totals_yshift = -(tick_lines * 15 + 16)
     for xi, gain in enumerate(gain_columns):
@@ -2182,17 +2201,39 @@ def fig_gains_matrix(gains_long, developments, state_colors, gain_columns, gain_
                         font=dict(color=TL_INK_MUTED, size=10))
 
     fig.update_xaxes(categoryorder="array", categoryarray=wrapped_x, showgrid=True, gridcolor=TL_GRID,
-                      tickfont=dict(size=11, color=TL_INK_SECONDARY),
+                      # 8, not 11: this is a category axis with as many as a dozen columns, and
+                      # Plotly rotates a wrapped tick label to vertical, on its own, the moment it
+                      # judges the horizontal text won't fit the per-column width it's been
+                      # given -- which, at 11pt and width="stretch" rendering this chart at
+                      # whatever the viewer's actual screen/sidebar leaves for it (not the
+                      # width= below, which Streamlit overrides), started well above the typical
+                      # width this page is actually viewed at. Once that happens, the column
+                      # totals below -- positioned off tick_lines' HORIZONTAL-wrap assumption --
+                      # no longer land where the (now vertical, far taller) labels end, and
+                      # print straight through them. Smaller text needs less width to lay out
+                      # horizontally in the first place, which is what actually keeps Plotly from
+                      # reaching for rotation at the widths this chart is normally seen at -- not
+                      # a complete guarantee (still a per-column WIDTH plotly decides on its own,
+                      # same unknowable-in-Python render width as fig_reuse_both_directions'
+                      # pad/cliponaxis), but ~12pt's own margin before that threshold was far
+                      # worse, and ALSO shrinks the labels (hence the totals) just as much if
+                      # rotation does still happen -- which is why it still looked right rather
+                      # than clipped on the odd case this was checked against.
+                      tickfont=dict(size=8, color=TL_INK_SECONDARY),
                       range=[-0.5, len(gain_columns) - 0.5 + 0.4])
     fig.update_yaxes(categoryorder="array", categoryarray=wrapped_y, showgrid=True, gridcolor=TL_GRID,
-                      tickfont=dict(size=11, color=TL_INK_SECONDARY), autorange="reversed")
+                      tickfont=dict(size=12, color=TL_INK_SECONDARY), autorange="reversed")
     fig.update_layout(
-        # 36px/row (was 30): the old pitch was sized for a one-line label and collided the
-        # moment a name wrapped to two lines (e.g. "Functional enrichment analysis" running
-        # into the long development name above it). 36px comfortably fits a two-line
-        # 11pt label with clearance even though width=34 above means almost nothing wraps today.
+        # 39px/row (was 36, before that 30): the old pitch was sized for a one-line label and
+        # collided the moment a name wrapped to two lines (e.g. "Functional enrichment
+        # analysis" running into the long development name above it); 36px comfortably
+        # fit a two-line label at the tick font's old 11pt. Bumping that tickfont to 12pt above
+        # (readability -- 11pt read small against the rest of this chart) grows a two-line
+        # label's own height by the same ~1/11 it grows the font, so the row pitch is scaled up
+        # by that ratio too (36 * 12/11 ~ 39) to keep the same clearance a two-line label had
+        # before, even though width=34 above means almost nothing wraps today.
         **base_layout("What delivers what", width=1000,
-                      height=max(440, 165 + 36 * len(dev) + 16 * tick_lines)),
+                      height=max(440, 165 + 39 * len(dev) + 16 * tick_lines)),
         legend=dict(orientation="h", yanchor="bottom", y=1.2, xanchor="right", x=1),
         # The column totals live in the BOTTOM margin, below wrapped tick labels -- so the
         # margin has to cover both, measured off the same tick_lines as the offset above.
@@ -2385,7 +2426,17 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
                 marker=dict(color=state_colors[state], cornerradius=4,
                             line=dict(color=TL_SURFACE, width=2), pattern=pattern),
                 text=[_side_text(ids) for ids in sub["_left_ids"]], textposition="outside",
-                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
+                # cliponaxis=True (not the False every other "outside" bar label in this file
+                # uses): those are single short numbers with room to spare, but this chart's
+                # text is a comma-joined id list that can run long, and `pad` below is only a
+                # best-effort pixel estimate -- good at the width it assumes, but Streamlit
+                # renders every chart at width="stretch", so the REAL width (and so how much
+                # room the estimate actually has) is whatever the viewer's browser ends up
+                # giving it, which pad can't know in advance. Clipping is Plotly's own
+                # boundary, recomputed at render time against whatever width that turns out to
+                # be -- so a too-small estimate degrades to a clean cut (the tooltip still has
+                # the full list) instead of silently overlapping the row label next to it.
+                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=True,
                 hovertext=[hover(name, "Built from", ids)
                            for name, ids in zip(sub["Development / tool"], sub["_left_ids"])],
                 hoverinfo="text",
@@ -2398,7 +2449,7 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
                 marker=dict(color=state_colors[state], cornerradius=4,
                             line=dict(color=TL_SURFACE, width=2), pattern=pattern),
                 text=[_side_text(ids) for ids in sub["_right_ids"]], textposition="outside",
-                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
+                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=True,  # see left side above
                 hovertext=[hover(name, "Benefits", ids)
                            for name, ids in zip(sub["Development / tool"], sub["_right_ids"])],
                 hoverinfo="text",
@@ -2406,10 +2457,42 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
 
     # Symmetric axis frame even when the right side is entirely empty (today) -- max_n covers
     # whichever side is bigger, so BOTH sides keep the same visual scale and the zero line
-    # stays dead centre. `pad` leaves room for the printed id text to sit past the bar tips
-    # without clipping (see cliponaxis=False above).
+    # stays dead centre. `pad` leaves room for the printed id text (_side_text, textposition=
+    # "outside" above) to sit past the bar tips -- aiming to clear them WITHOUT clipping, same
+    # as cliponaxis=True's comment above explains, since it's only a best-effort pixel estimate
+    # and the real render width is whatever the viewer's browser gives this width="stretch"
+    # chart, not something this code can know. It still has to be wide enough in actual PIXELS
+    # to hold that text, not just wide enough to hold `max_n` more dots' worth of bar: the
+    # printed text is the comma-joined id STRING, whose length depends on the ids' own
+    # characters, not on how many of them there are relative to the chart's biggest bar. A row
+    # with a few long ids can print past a pad sized only by count, overflowing past the plot's
+    # left edge into the y-axis row labels sitting just beyond it -- the same idea as
+    # fig_gains_matrix's own tick_lines measurement, applied to this chart's own printed text
+    # instead of its wrapped tick labels.
     max_n = max(int(df["_left_n"].max()), int(df["_right_n"].max()), 1)
-    pad = max(4, max_n)
+    all_side_texts = ([_side_text(ids) for ids in df["_left_ids"]]
+                       + [_side_text(ids) for ids in df["_right_ids"]])
+    max_chars = max((len(t) for t in all_side_texts), default=0)
+    PLOT_PX = 1050 - 10 - 30  # fig width below, minus its l/r margins below
+    CHAR_PX = 6.0  # ~px/character for _side_text's 11pt font -- a rough estimate, not real
+                   # font metrics, same spirit as _wrap_label's own character-count wrapping
+    required_px = max_chars * CHAR_PX + 24  # +24: clearance past the text, on top of the small
+                                             # gap "outside" itself already adds past the bar tip
+    # Solved exactly, not estimated off the old count-only pad: `pad` (in x-axis COUNT units)
+    # only reserves pixels via the plot's own pixel-per-count scale, which is PLOT_PX spread
+    # over the FULL 2*(max_n+pad) count span -- so growing pad to fit more text also grows
+    # that span and shrinks pixels-per-count, and a one-step estimate off the old scale
+    # under-reserves badly once the correction itself gets big. Solving
+    # "pad * pixel-per-count(pad) == required_px" for pad directly avoids that:
+    # pad = 2*k*max_n / (1-2*k), where k = required_px / PLOT_PX is the fraction of the plot's
+    # pixel width the text needs. k is clamped below 0.5, where the chart would need more axis
+    # range than exists to reserve that many pixels at all -- capped at 0.4 (a comfortable
+    # margin under that ceiling) so a handful of this workbook's longer project ids landing on
+    # one row still gets a bounded, generous pad instead of an unbounded one that squeezes
+    # every bar to an unreadable sliver.
+    k = min(required_px / PLOT_PX, 0.4) if PLOT_PX > 0 else 0
+    text_pad = math.ceil((2 * k * max_n) / (1 - 2 * k)) if k > 0 else 0
+    pad = max(4, max_n, text_pad)
     tick_step = max(1, -(-max_n // 5))  # ceil(max_n / 5): at most ~5 ticks per side
     tick_range = list(range(-max_n, max_n + 1, tick_step))
     if tick_range[-1] != max_n:
@@ -2422,7 +2505,12 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
         showgrid=True, gridcolor=TL_GRID, zeroline=False,
     )
     fig.update_yaxes(showgrid=False, tickfont=dict(size=12, color=TL_INK_SECONDARY),
-                      categoryorder="array", categoryarray=wrapped_all, autorange="reversed")
+                      categoryorder="array", categoryarray=wrapped_all, autorange="reversed",
+                      # A real gap, not a printed character standing in for one: pins the row
+                      # labels this many px further from the plot, so the "built from" text
+                      # above (pad/cliponaxis) always has clear air before it, however close
+                      # it runs.
+                      ticklabelstandoff=16)
     fig.update_layout(
         # Height and top margin both grow with the subtitle -- it is a second title line,
         # sitting above the legend, which anchors to the plot area and so moves down with it.
