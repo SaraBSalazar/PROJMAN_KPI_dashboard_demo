@@ -64,6 +64,8 @@ st.markdown(
 .tt-live {{ color: {TOKENS['ink3']}; font-size: 0.78rem; font-weight: 600;
             text-transform: uppercase; letter-spacing: 0.08em; }}
 .tt-filed {{ color: {TOKENS['ink2']}; font-size: 0.9rem; }}
+.tt-idle {{ color: {TOKENS['ink3']}; font-size: 0.78rem; margin-top: 0.2rem; }}
+.tt-idle-flag {{ color: #d97706; font-size: 0.78rem; font-weight: 600; margin-top: 0.2rem; }}
 
 /* The breakdown grid. Wide weeks scroll inside this box rather than the page. */
 .tt-table-wrap {{ overflow-x: auto; }}
@@ -198,16 +200,30 @@ running = kd.running_entry(entries)
 
 
 @st.fragment(run_every="1s")
-def running_clock(started_iso):
+def running_clock(started_iso, idle_minutes=None):
     """The elapsed-time readout, in a fragment so it ticks once a second without rerunning
     the whole page (and without touching a file). Every button lives outside it — a control
-    inside a fragment that reruns every second is a control you can lose a click on."""
+    inside a fragment that reruns every second is a control you can lose a click on.
+
+    Also ticks the OS idle clock right here, live. The away-time panel only ever appears
+    once you're back and only if a stretch was long enough to flag -- which from where
+    you're sitting looks identical to "the detector isn't running". Watching this number
+    climb while you're away is the proof it is."""
     started = pd.Timestamp(started_iso)
     seconds = max(int((pd.Timestamp.now() - started).total_seconds()), 0)
     h, rem = divmod(seconds, 3600)
     m, s = divmod(rem, 60)
     st.markdown('<div class="tt-live">running</div>'
                 f'<div class="tt-clock">{h}:{m:02d}:{s:02d}</div>', unsafe_allow_html=True)
+
+    idle_seconds = ka.os_idle_seconds()
+    if idle_seconds is not None and idle_minutes is not None:
+        im, isec = divmod(int(idle_seconds), 60)
+        flagged = idle_seconds >= idle_minutes * 60
+        label = "away" if flagged else "watching"
+        cls = "tt-idle-flag" if flagged else "tt-idle"
+        st.markdown(f'<div class="{cls}">{label} · idle {im}:{isec:02d}</div>',
+                    unsafe_allow_html=True)
 
 
 def save_entries(frame, success, remember=True):
@@ -427,10 +443,13 @@ def activity_watcher():
 
 
 watcher = None if READONLY else activity_watcher()
+activity_snapshot = watcher.snapshot() if watcher is not None else None
 away = []
-if running is not None and watcher is not None:
+if running is not None and activity_snapshot is not None:
     away = ka.away_periods(pd.Timestamp(running["start"]).to_pydatetime(), NOW.to_pydatetime(),
-                           state=watcher.snapshot(), watcher_started=watcher.started_at)
+                           state=activity_snapshot, watcher_started=watcher.started_at)
+idle_minutes = (activity_snapshot.get("idle_minutes", ka.DEFAULT_IDLE_MINUTES)
+                if activity_snapshot else ka.DEFAULT_IDLE_MINUTES)
 
 if away:
     run_start = pd.Timestamp(running["start"]).to_pydatetime()
@@ -500,7 +519,7 @@ if not READONLY:
                 f'<span class="tt-filed">{html.escape(filed or "not filed yet")} · '
                 f'started {started.strftime("%H:%M")}</span>', unsafe_allow_html=True)
             with c_clock:
-                running_clock(running["start"])
+                running_clock(running["start"], idle_minutes)
             with c_stop:
                 if st.button("⏹ Stop", type="primary", key="tt_stop", width="stretch"):
                     stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
