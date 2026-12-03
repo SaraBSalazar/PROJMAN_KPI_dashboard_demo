@@ -28,7 +28,7 @@
       "section": "Institutional experience",
       "key": "years_research",
       "value": "10+",
-      "label": "years in research (since 2015)"
+      "label": "years in research (since 2016)"
     },
     {
       "section": "Institutional experience",
@@ -73,7 +73,7 @@
       "title": "Data Analyst, Advanced Data Analysis group",
       "organisation": "Example Institute",
       "location": "Example City",
-      "start": "2024-01",
+      "start": "2025-01",
       "end": "present",
       "date_note": "",
       "lead": "Embedded analyst supporting research groups across the institute with sequencing, imaging and multi-omics data, from raw files to interpretation."
@@ -83,8 +83,8 @@
       "title": "Postdoctoral Researcher, Computational Genomics",
       "organisation": "Example University",
       "location": "Example City",
-      "start": "2021-09",
-      "end": "2024-12",
+      "start": "2022-09",
+      "end": "2025-12",
       "date_note": "",
       "lead": "Moved from bench work to computational analysis of sequencing and proteomics data."
     },
@@ -93,8 +93,8 @@
       "title": "Visiting Researcher, Systems Biology",
       "organisation": "Example Institute of Technology",
       "location": "Another Example City",
-      "start": "2022-09",
-      "end": "2022-11",
+      "start": "2023-09",
+      "end": "2023-11",
       "date_note": "",
       "lead": ""
     },
@@ -103,8 +103,8 @@
       "title": "PhD Researcher, Molecular Biology",
       "organisation": "Example University",
       "location": "Example City",
-      "start": "2016-09",
-      "end": "2021-06",
+      "start": "2017-09",
+      "end": "2022-06",
       "date_note": "",
       "lead": ""
     }
@@ -165,7 +165,7 @@
     {
       "title": "A multiomics pipeline for routine lipidomics QC",
       "venue": "Journal of Open Bioinformatics (example)",
-      "year": 2025,
+      "year": 2026,
       "type": "article",
       "first_author": true,
       "doi": "",
@@ -174,7 +174,7 @@
     {
       "title": "Benchmarking structural variant callers on facility sequencing data",
       "venue": "bioRxiv preprint (example)",
-      "year": 2025,
+      "year": 2026,
       "type": "preprint",
       "first_author": false,
       "doi": "",
@@ -183,7 +183,7 @@
     {
       "title": "Reporting standards for small data-analysis services",
       "venue": "Journal of Research Infrastructure (example)",
-      "year": 2024,
+      "year": 2025,
       "type": "article",
       "first_author": true,
       "doi": "",
@@ -192,7 +192,7 @@
     {
       "title": "Integrated proteomics and metabolomics of a microbial stress response",
       "venue": "Example Journal of Microbiology",
-      "year": 2023,
+      "year": 2024,
       "type": "article",
       "first_author": false,
       "doi": "",
@@ -201,7 +201,7 @@
     {
       "title": "A reusable workflow for differential expression in small cohorts",
       "venue": "Example Methods",
-      "year": 2022,
+      "year": 2023,
       "type": "article",
       "first_author": false,
       "doi": "",
@@ -210,7 +210,7 @@
     {
       "title": "Transcriptional regulation under acid stress",
       "venue": "Example Journal of Microbiology",
-      "year": 2020,
+      "year": 2021,
       "type": "article",
       "first_author": false,
       "doi": "",
@@ -221,35 +221,35 @@
     {
       "title": "A reusable QC dashboard for facility sequencing runs",
       "event": "Example Bioinformatics Open Days",
-      "date": "2025-03",
+      "date": "2026-03",
       "type": "poster",
       "note": "Corresponding author"
     },
     {
       "title": "What a small data-analysis service can measure about itself",
       "event": "Example National Bioinformatics Meeting",
-      "date": "2025-10",
+      "date": "2026-10",
       "type": "oral",
       "note": ""
     },
     {
       "title": "Integrating proteomics and metabolomics in a stress-response model",
       "event": "Example Systems Biology Conference",
-      "date": "2023",
+      "date": "2024",
       "type": "poster",
       "note": ""
     },
     {
       "title": "Transcriptional regulation under acid stress",
       "event": "Example Microbiology Congress",
-      "date": "2020",
+      "date": "2021",
       "type": "oral",
       "note": "Best early-career talk"
     },
     {
       "title": "(6 further posters, not listed individually)",
       "event": "National and international meetings",
-      "date": "2016–2022",
+      "date": "2017–2023",
       "type": "poster",
       "note": "count only"
     }
@@ -258,21 +258,21 @@
     {
       "item": "Introduction to reproducible analysis, 2-day module (designed from scratch)",
       "institution": "Example University",
-      "date": "2025-05",
+      "date": "2026-05",
       "students": "18",
       "detail": "Project-based, taught in Python."
     },
     {
       "item": "Main arguer, MSc thesis defence on sequencing QC",
       "institution": "Example University",
-      "date": "2025-12",
+      "date": "2026-12",
       "students": "",
       "detail": ""
     },
     {
       "item": "Molecular biology, practical sessions",
       "institution": "Example University",
-      "date": "2016–2021 (during PhD)",
+      "date": "2017–2022 (during PhD)",
       "students": "40+",
       "detail": ""
     }
@@ -281,21 +281,21 @@
     {
       "degree": "PhD in Molecular Biology",
       "institution": "Example University",
-      "years": "2016–2021",
+      "years": "2017–2022",
       "grade": "With distinction",
       "thesis": "Thesis on transcriptional regulation of the microbial stress response"
     },
     {
       "degree": "MSc in Biotechnology",
       "institution": "Example University",
-      "years": "2013–2015",
+      "years": "2014–2016",
       "grade": "17/20",
       "thesis": ""
     },
     {
       "degree": "BSc in Biology",
       "institution": "Example University",
-      "years": "2010–2013",
+      "years": "2011–2014",
       "grade": "15/20",
       "thesis": ""
     }
@@ -304,37 +304,37 @@
     {
       "title": "Machine learning for multi-omics integration",
       "provider": "Example Courses",
-      "date": "2025-09",
+      "date": "2026-09",
       "topics": "machine learning, multi-omics integration, Python"
     },
     {
       "title": "Statistics and data analysis with R",
       "provider": "Example Training Centre",
-      "date": "2025-02",
+      "date": "2026-02",
       "topics": "R, statistics, data analysis"
     },
     {
       "title": "Research data management, practitioner level",
       "provider": "Example Institute",
-      "date": "2025-06",
+      "date": "2026-06",
       "topics": "data management, FAIR data"
     },
     {
       "title": "Scientific communication for researchers",
       "provider": "Example Academy",
-      "date": "2024-04",
+      "date": "2025-04",
       "topics": "scientific communication"
     },
     {
       "title": "Analysis of high-throughput sequencing data",
       "provider": "Example Courses",
-      "date": "2022",
+      "date": "2023",
       "topics": "sequencing data analysis, QC, variant calling"
     },
     {
       "title": "Introduction to Python",
       "provider": "Example Online School",
-      "date": "2020",
+      "date": "2021",
       "topics": "Python basics"
     }
   ],
@@ -342,7 +342,7 @@
     {
       "award": "Best talk by an early-career researcher",
       "event": "Example Microbiology Congress",
-      "year": 2020
+      "year": 2021
     }
   ],
   "skills": [
@@ -495,57 +495,57 @@
   "skill_matrix": [
     {
       "skill": "User support and consulting",
-      "PhD era 2016–2021": "not used",
-      "Postdoc 2021–2024": "not used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "not used",
+      "Postdoc 2022–2025": "not used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "Pipeline and tool building",
-      "PhD era 2016–2021": "not used",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "not used",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "Python",
-      "PhD era 2016–2021": "basic",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "basic",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "R",
-      "PhD era 2016–2021": "not used",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "not used",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "Multi-omics integration",
-      "PhD era 2016–2021": "not used",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "not used",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "Teaching and mentoring",
-      "PhD era 2016–2021": "used",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "used"
+      "PhD era 2017–2022": "used",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "used"
     },
     {
       "skill": "Sequencing analysis",
-      "PhD era 2016–2021": "used",
-      "Postdoc 2021–2024": "used",
-      "Service 2024–now": "not used"
+      "PhD era 2017–2022": "used",
+      "Postdoc 2022–2025": "used",
+      "Service 2025–now": "not used"
     },
     {
       "skill": "Wet lab and microbiology",
-      "PhD era 2016–2021": "used",
-      "Postdoc 2021–2024": "not used",
-      "Service 2024–now": "not used"
+      "PhD era 2017–2022": "used",
+      "Postdoc 2022–2025": "not used",
+      "Service 2025–now": "not used"
     }
   ],
   "volunteering_languages": [
     {
       "item": "Local science fair: ran a hands-on data-analysis stand for school students",
-      "date": "2024-05"
+      "date": "2025-05"
     },
     {
       "item": "Example language: native · English: advanced (C1)",

@@ -26,8 +26,8 @@ import pandas as pd
 
 random.seed(20250101)  # fixed seed -> reproducible demo data across re-runs
 
-TODAY = date(2026, 11, 17)
-YEAR = TODAY.year - 1  # most recently completed calendar year -> 2025
+TODAY = date(2027, 1, 15)
+YEAR = TODAY.year - 1  # most recently completed calendar year -> 2026
 DATA_DIR = Path(__file__).resolve().parent / "Data"
 DATA_DIR.mkdir(exist_ok=True)
 
@@ -239,11 +239,17 @@ def build_time_log(projects):
     def add_entry(monday, category, major_task, tag, hrs, mins):
         nonlocal entry_id
         month_name, week_label = _week_label(monday)
+        # monday.year, not the module-level YEAR: the very first Monday of the year rolls
+        # BACK into the prior December whenever Jan 1 isn't itself a Monday (most years), so
+        # stamping every row with the blanket YEAR mislabels that one week -- harmless if the
+        # two Decembers happen to have the same number of Mondays, a week_bounds() crash on
+        # "5th <Month>" the one year they don't.
         rows.append({
             "Entry": f"DEMO_{entry_id:03d}", "Timesheet updated": random.choice(["Yes", "Yes", "Yes", "No"]),
             "Category": category, "Hours (exact)": hrs + mins / 60, "Major task name (chart)": major_task,
-            "Hrs": hrs, "Min": mins, "Month": month_name, "Month and year (chart)": f"{month_name} {YEAR}",
-            "Notes": "", "Week": week_label, "Weekly entry name (chart)": tag, "Year": YEAR,
+            "Hrs": hrs, "Min": mins, "Month": month_name,
+            "Month and year (chart)": f"{month_name} {monday.year}",
+            "Notes": "", "Week": week_label, "Weekly entry name (chart)": tag, "Year": monday.year,
             "Unnamed: 13": "",
         })
         entry_id += 1
@@ -388,7 +394,7 @@ def build_time_entries(projects):
     going since the weekend is just confusing."""
     today = date.today()
     monday = today - timedelta(days=today.weekday())
-    tags = [p["Project tag"] for p in projects] or ["DEMO_001"]
+    tags = list(projects["Project tag"]) or ["DEMO_001"]
 
     rows, n = [], 0
     for week in range(TRACKER_WEEKS - 1, -1, -1):
@@ -1201,7 +1207,7 @@ def build_empty(year=None):
                   "beyond_projects.json", "Beyond_Projects.xlsx",
                   "publications.json", "Publications.xlsx",
                   "cv_outputs.json", "CV_Outputs.xlsx",
-                  "cv_data.json", "cv_data.xlsx", "KPI_2025.xlsx"):
+                  "cv_data.json", "cv_data.xlsx", f"KPI_{YEAR}.xlsx"):
         p = DATA_DIR / stray
         if p.exists():
             p.unlink()
