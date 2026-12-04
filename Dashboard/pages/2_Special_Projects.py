@@ -27,6 +27,11 @@ READONLY = st.session_state.get("readonly", False)
 MAX_TASK_LEVEL = 2  # top level + 2 nested levels
 
 
+def _clean(value):
+    v = "" if pd.isna(value) else str(value).strip()
+    return "" if v in ("", "nan", "None") else v
+
+
 def render_card(row):
     st.markdown(f"### {'✅ ' if row.get('_finished') else ''}{row['Project']}")
     st.caption(row["Goal"])
@@ -36,6 +41,22 @@ def render_card(row):
         st.success(
             "**Finished**" + (f" — {when.strftime('%d %b %Y')}" if when else ""), icon="✅",
         )
+
+    # Status is a separate axis from "finished" above -- see render_goal_editor's own comment
+    # for the full reasoning. "Delivered to" shows independently of Status, same rule as the
+    # Tools page's card: a project can be handed off externally regardless of what Status says.
+    status = _clean(row.get("Status"))
+    status_bits = []
+    if status == "Deprecated":
+        reason = _clean(row.get("Why deprecated"))
+        status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+    delivered_to = _clean(row.get("Delivered to"))
+    if delivered_to:
+        status_bits.append(f"📦 Delivered to {delivered_to}")
+    elif status == "Delivered":
+        status_bits.append("📦 Delivered")
+    if status_bits:
+        st.caption(" · ".join(status_bits))
 
     stars = " · ".join(
         f"**{label}** {'★' * int(row[label])}"
@@ -310,6 +331,38 @@ def render_goal_editor(goals_df, row, project_names):
                 help="Only used when the box on the left is ticked.",
             )
 
+            # Status is a SEPARATE axis from "finished"/Completed above, same shape as the
+            # Tools page's own Status: "Deprecated" (superseded, no longer the thing to reach
+            # for -- what it evolved into, if anything, still lives on the Reuse sheet's own
+            # lineage, not here) or "Delivered" (handed off to someone outside this workflow --
+            # who, goes under "Delivered to", which stays editable no matter what Status says).
+            # "Finished"/Completed is what the Gains page actually reads as this project's own
+            # Delivered state (kd._decide_state) -- Status here never feeds that call. The two
+            # axes are independent and every combination is real: a project can be Deprecated
+            # without ever finishing (abandoned/superseded mid-way), finished and only later
+            # marked Deprecated (its result superseded after the fact), or finished with no
+            # Status set at all -- nothing here gates or clears the other.
+            st.caption("Status is separate from \"finished\" above -- Deprecated = superseded, "
+                       "not the thing to reach for anymore; Delivered = handed off to someone "
+                       "outside this workflow, recorded under \"Delivered to\" below, which "
+                       "stays editable no matter what Status says. A project can be Deprecated "
+                       "without ever finishing, or finished and only later marked Deprecated.")
+            current_status = _clean(row.get("Status"))
+            status = st.selectbox(
+                "Status", kd.TOOL_STATUS_OPTIONS,
+                index=kd.TOOL_STATUS_OPTIONS.index(current_status) if current_status in kd.TOOL_STATUS_OPTIONS else 0,
+                key=f"gstatus_{old_name}", format_func=lambda s: s or "(none)",
+            )
+            why_deprecated = st.text_input(
+                "Why deprecated", value=_clean(row.get("Why deprecated")), key=f"gwhy_{old_name}",
+                placeholder="e.g. superseded by X, or no longer needed",
+                disabled=status != "Deprecated",
+            )
+            delivered_to = st.text_input(
+                "Delivered to", value=_clean(row.get("Delivered to")), key=f"gdelto_{old_name}",
+                placeholder="who/what group or person it was handed off to",
+            )
+
             st.caption("Star ratings — Development and Impact place the bubble, Visibility sizes it.")
             s1, s2, s3, s4 = st.columns(4)
             stars = {}
@@ -338,6 +391,9 @@ def render_goal_editor(goals_df, row, project_names):
                     edited.loc[mask, "Completed"] = (
                         completed_on.isoformat() if (finished and completed_on) else ""
                     )
+                    edited.loc[mask, "Status"] = status
+                    edited.loc[mask, "Why deprecated"] = why_deprecated if status == "Deprecated" else ""
+                    edited.loc[mask, "Delivered to"] = delivered_to
                     for col, value in stars.items():
                         edited.loc[mask, col] = value
                     try:
@@ -533,7 +589,14 @@ else:
         else:
             st.caption("Edit any cell, or add a new row (only Project is required — blank star "
                        "ratings default to 1), then save.")
-            edited = st.data_editor(edit_df, num_rows="dynamic", width="stretch", key="goals_editor")
+            edited = st.data_editor(
+                edit_df, num_rows="dynamic", width="stretch", key="goals_editor",
+                column_config={
+                    "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+                    "Delivered to": st.column_config.TextColumn("Delivered to"),
+                    "Why deprecated": st.column_config.TextColumn("Why deprecated"),
+                },
+            )
             if st.button("💾 Save changes to Special_Projects_Ratings.xlsx"):
                 try:
                     kd.save_goals(edited)

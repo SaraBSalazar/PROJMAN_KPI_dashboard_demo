@@ -488,6 +488,20 @@ def build_special_projects():
     df["Completed"] = [finished_on[p].isoformat() if p in finished_on else ""
                        for p in df["Project"]]
 
+    # Status/Delivered to -- independent of "Completed" above, same as the Tools page's own
+    # shape: Request Triage Tool shows BOTH an explicit Deprecated (it's the parent half of
+    # this workbook's own evolved-into edge, Request Triage Tool -> Template Library) AND a
+    # Delivered to, at once -- the two are unrelated facts, neither gates the other. Hands-on
+    # Workshop shows the other real combination: already finished above AND separately marked
+    # Delivered, since "Completed" and Status track different things (an internal milestone
+    # vs. who it was handed to).
+    status = {"Request Triage Tool": "Deprecated", "Hands-on Workshop": "Delivered"}
+    why_deprecated = {"Request Triage Tool": "Superseded by Template Library"}
+    delivered_to = {"Request Triage Tool": "Intake Team", "Hands-on Workshop": "New hires (onboarding)"}
+    df["Status"] = [status.get(p, "") for p in df["Project"]]
+    df["Why deprecated"] = [why_deprecated.get(p, "") for p in df["Project"]]
+    df["Delivered to"] = [delivered_to.get(p, "") for p in df["Project"]]
+
     path = DATA_DIR / "Special_Projects_Ratings.xlsx"
     df.to_excel(path, sheet_name="Special Projects Ratings", index=False)
     print(f"wrote {path} ({len(df)} goal/project rows, {len(finished_on)} finished)")
@@ -871,6 +885,17 @@ def build_tools():
     cols = ["Name", "Description", "Type of tool", "Built in", "Use", "Project Origin",
             "Limitations", "Future gain"]
     df = pd.DataFrame(TOOLS, columns=cols)
+
+    # One example of Status + Delivered to, on the tool deliberately NOT given a row in the
+    # gains workbook (see EXPECTED_GAINS_IDS' own comment) -- "Delivered" doesn't exempt it
+    # from unmatched_tools the way "Deprecated" would (it's still a live, active handoff, not
+    # a retirement), so this also keeps demonstrating that data-health check unchanged.
+    status = {"Report Builder": "Delivered"}
+    delivered_to = {"Report Builder": "Internal reporting team"}
+    df["Status"] = [status.get(n, "") for n in df["Name"]]
+    df["Delivered to"] = [delivered_to.get(n, "") for n in df["Name"]]
+    df["Why deprecated"] = ""
+
     path = DATA_DIR / "tools.xlsx"
     df.to_excel(path, sheet_name="Tools", index=False)
     print(f"wrote {path} ({len(df)} tools)")

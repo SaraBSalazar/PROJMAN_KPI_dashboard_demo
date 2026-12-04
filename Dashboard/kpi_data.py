@@ -1108,11 +1108,22 @@ def load_goals():
         goals_df[col] = pd.to_numeric(goals_df[col], errors="coerce").fillna(1).clip(lower=1)
     goals_df = goals_df.reset_index(drop=True)
 
-    # Completion stamp: a project counts as finished once "Completed" holds a date. The
-    # column was added later than the sheet, so a file saved before it existed (or a row
-    # left blank) simply reads as not finished.
-    if "Completed" not in goals_df.columns:
-        goals_df["Completed"] = pd.NaT
+    # Any GOALS_EDIT_COLS column missing from a not-yet-migrated sheet -- "Completed" arrived
+    # after the sheet did and used to get its own special-cased check here; "Status"/
+    # "Delivered to"/"Why deprecated" are the same situation now, so this backfill is generic
+    # instead of growing a fourth near-identical check (same pattern as load_tools()'s own
+    # backfill loop below).
+    for col in GOALS_EDIT_COLS:
+        if col not in goals_df.columns:
+            goals_df[col] = ""
+    # Status/Delivered to/Why deprecated are free text, never numeric -- but a column that's
+    # genuinely blank for EVERY row comes back from pandas as float64 (all NaN), and
+    # Streamlit's data_editor hard-errors trying to edit a float64 column through a
+    # TextColumn/SelectboxColumn config (same issue load_tools() guards against below).
+    for col in ("Status", "Delivered to", "Why deprecated"):
+        goals_df[col] = goals_df[col].astype(object).fillna("")
+
+    # Completion stamp: a project counts as finished once "Completed" holds a date.
     completed = pd.to_datetime(goals_df["Completed"], errors="coerce")
     goals_df["_completed"] = [d.date() if pd.notna(d) else None for d in completed]
     goals_df["_finished"] = [d is not None for d in goals_df["_completed"]]
@@ -1160,6 +1171,7 @@ def load_goals():
 GOALS_EDIT_COLS = [
     "Goal", "Project", "Description", "Advantages", "Limitations", "Future gain",
     "Development", "Impact", "Maintenance", "Visibility", "Completed",
+    "Status", "Delivered to", "Why deprecated",
 ]
 
 
@@ -1193,19 +1205,31 @@ def save_goals(edited_df):
 TOOLS_PATH = DATA_DIR / "tools.xlsx"
 TOOLS_COLS = [
     "Name", "Description", "Type of tool", "Built in", "Use", "Project Origin",
-    "Limitations", "Future gain", "Status", "Why deprecated", "Steps",
+    "Limitations", "Future gain", "Status", "Delivered to", "Why deprecated", "Steps",
 ]
 # "Steps" is an optional per-tool breakdown table (e.g. what a multi-step automation creates
 # and how), stored as one line per row -- columns separated by a tab (so pasting straight out
 # of Excel just works) or, failing that, by "|" (so typing a row by hand in the editor's text
 # area works too, since a literal Tab keypress there would just move focus out of the box).
 TOOL_STEPS_COLUMNS = ["Step", "How", "AI involved?"]
-# "Status" is "" (active) or "Deprecated" -- a tool that's still real and worth keeping on
-# record, but no longer the thing to reach for. "Why deprecated" is a free-text reason, only
-# meaningful once Status is "Deprecated" -- it isn't always "folded into another tool"
-# (e.g. "integrated into Project Closer"); it could just as well be "no longer needed" or
-# "replaced by a manual process", so it's left open rather than framed as a successor field.
-TOOL_STATUS_OPTIONS = ["", "Deprecated"]
+# "Status" is "" (active), "Delivered" or "Deprecated" -- a single mutually-exclusive state.
+# "Deprecated" is a tool that's still real and worth keeping on record, but no longer the
+# thing to reach for; "Why deprecated" is a free-text reason, only meaningful once Status is
+# "Deprecated" -- it isn't always "folded into another tool"; it could just as well be "no
+# longer needed" or "replaced by a manual process", so it's left open rather than framed as a
+# successor field.
+# "Delivered" means handed off to someone OUTSIDE this workflow (an external group, another
+# facility, a collaborator) -- who, is recorded in "Delivered to". That field is its own
+# always-editable column, NOT gated behind Status == "Delivered": a development can be handed
+# off to someone externally and *separately* be superseded internally by something else
+# entirely -- see Request Triage Tool below, which is both: Delivered to the intake team, and
+# -- independently -- evolved into Template Library (see the "Came from"/lineage comments
+# further down). These are two different facts and neither gates the other; this constant only
+# governs the single Status cell, same shape as before, just with one more option.
+TOOL_STATUS_OPTIONS = ["", "Delivered", "Deprecated"]
+# Special Projects (kpi_data.GOALS_EDIT_COLS) share this exact same Status/Why-deprecated/
+# Delivered-to shape -- see pages/2_Special_Projects.py's render_goal_editor for how it
+# interacts with that page's separate "Completed"/finished milestone.
 
 
 def load_tools():
@@ -1223,6 +1247,14 @@ def load_tools():
         if col not in tools_df.columns:
             tools_df[col] = ""
     tools_df = tools_df[TOOLS_COLS]
+    # Every TOOLS_COLS entry is free text, never numeric -- but a column that's genuinely
+    # blank for EVERY row (e.g. "Why deprecated" before any tool has ever been retired) comes
+    # back from pandas as float64 (all NaN), and Streamlit's data_editor hard-errors trying to
+    # edit a float64 column through a TextColumn/SelectboxColumn config. Cast up front so a
+    # column that starts out all-blank doesn't crash the very first time someone opens the
+    # full "All tools" table.
+    for col in TOOLS_COLS:
+        tools_df[col] = tools_df[col].astype(object).fillna("")
     tools_df = tools_df[tools_df["Name"].astype(str).str.strip().replace({"nan": "", "None": ""}) != ""]
     return tools_df.reset_index(drop=True)
 
@@ -1392,6 +1424,13 @@ _DEVELOPMENT_ID_RE = re.compile(r"^(SP\d+|T\d+)$", re.IGNORECASE)
 
 def _norm_name(name):
     return str(name).strip().lower()
+
+
+def _clean_text(value):
+    """A free-text cell (e.g. "Delivered to") -> its trimmed text, or "" for anything blank --
+    NaN, None, or the literal string "nan" pandas reads a genuinely empty Excel cell as."""
+    text = "" if pd.isna(value) else str(value).strip()
+    return "" if text.lower() in ("", "nan", "none") else text
 
 
 def _name_variants(name):
@@ -1631,18 +1670,28 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
     """The core Delivered / In use / Potential call for one development -- a pure function of
     plain values (no DataFrame access), so every branch is directly unit-testable.
 
-    Delivered only ever comes from a Special Project's own Completed date
-    (`goals_by_name[name]` is `_finished`), or, as a fallback with no live match at all, the
-    workbook's own Status column reading "Completed" -- there's no "delivered because XYZ"
-    shortcut the way there is for In use.
+    Delivered comes from one of three places, no priority between them (whichever branch
+    matches first just decides `match_source`):
+      - a Special Project's own Completed date (`goals_by_name[name]` is `_finished`);
+      - a Tool's own live Status reading "Delivered" (the same column tools.xlsx uses for
+        "Deprecated" -- see TOOL_STATUS_OPTIONS) -- handed off to someone OUTSIDE this
+        workflow. Who, is recorded in tools.xlsx's separate "Delivered to" column, which plays
+        no part in this decision at all: it's an always-editable record, never a gate: a tool
+        can be delivered externally while this function still calls it "In use" internally
+        (status blank/anything but Deprecated) the moment this status wasn't "Delivered" --
+        or, same idea the other way, a Tool's Status can be "Deprecated" (superseded
+        internally) while still having a real external delivery in its "Delivered to" history;
+      - as a fallback with no live match at all, the workbook's own Status column reading
+        "Completed".
 
-    In use is Delivered's weaker sibling -- demonstrably being used, but not (yet) finished
-    and banked -- and ANY of these is enough on its own, independent of how the base status
+    In use is Delivered's weaker sibling -- demonstrably being used, but not (yet) finished/
+    delivered -- and ANY of these is enough on its own, independent of how the base status
     below was decided:
       1. `served_ids` is non-empty (it serves at least one real user project), or
       2. `is_parent` is True (some OTHER development names this one as where it came from --
          itself proof of use, with no served project required), or
-      3. it's matched as a Tool whose live Status isn't Deprecated.
+      3. it's matched as a Tool whose live Status isn't Deprecated (this includes "Delivered",
+         which also sets `delivered` above and so wins outright -- see the return below).
     Live dashboard data wins the BASE status when it's available and matches by name; the
     Excel's own Status column is only a fallback for the base -- the workbook's Notes sheet
     says those statuses were filled in as a blanket guess ("Tools = In use, Special Projects
@@ -1666,7 +1715,9 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
     if match_source == "status" and category == "Tools" and tools_by_name is not None:
         for v in variants:
             if v in tools_by_name:
-                in_use = tools_by_name[v] != "deprecated"
+                tool_status = tools_by_name[v]
+                delivered = tool_status == "delivered"
+                in_use = tool_status != "deprecated"
                 match_source = "tools"
                 break
 
@@ -1741,21 +1792,32 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         "(output)" parent does NOT count, it's still alive). A data-health check, not
         restricted to rows categorized "Tools" (e.g. a tool that's actually catalogued here
         as a Special Project still counts as matched).
-      - "unmatched_projects": same idea for goals_df project names (including the
-        evolved-into-something-else exemption -- goals_df has no Status column at all, so
-        only that inference, never an explicit one, can exempt a Special Project here).
+      - "unmatched_projects": same idea for goals_df project names, now via goals_df's own
+        Status column (same shape as tools_df's) -- an explicit "Deprecated" or the same
+        blank-Status evolved-into-something-else inference exempts a Special Project here
+        exactly as it does a Tool; "Delivered" exempts neither (it's still a live development).
       - "unmatched_reuse_ids": project-tag ids used in the Reuse sheet's "Came from" or
         "User projects served" columns that match no project in `project_lookup` across any
         period -- a typo catcher (only populated when `project_lookup` is given; empty, not
         wrongly "all unmatched", when it's None).
       - "lineage_parent_status": for a lineage parent with no row in this workbook, a
         ready-to-render reason why it has no Delivered/In use/Potential state of its own,
-        keyed by normalized name. An explicit tools.xlsx Status (today only ever "Deprecated")
-        wins whenever its cell was actually filled in; when that cell is blank, a parent that
-        EVOLVED into one of its children (not merely produced an "(output)" of one) gets an
-        inferred entry instead -- evolving into something IS the retirement, whether or not
-        anyone ever ticked the checkbox. The inferred entry never overrules an explicit one
-        someone set on purpose.
+        keyed by normalized name. An explicit "Deprecated" (tools.xlsx or, now,
+        Special_Projects_Ratings.xlsx's own Status column) wins whenever its cell was actually
+        filled in; when that cell is blank, a parent that EVOLVED into one of its children (not
+        merely produced an "(output)" of one) gets an inferred entry instead -- evolving into
+        something IS the retirement, whether or not anyone ever ticked the checkbox. The
+        inferred entry never overrules an explicit one someone set on purpose. Separately, a
+        parent's "Delivered to" -- an independent fact, never a retirement reason -- gets
+        appended to whichever of the above applies (or stands alone): a parent can be BOTH
+        handed off externally AND believed to have evolved into one of its children at once
+        (see Request Triage Tool / Template Library below), and both survive here.
+      - "lineage_parent_state": for a lineage parent with no row in this workbook whose live
+        Status is literally "Delivered", {normalized name: "Delivered"} -- the one case simple
+        enough to justify a real FILL on the lineage chart instead of the usual hollow "no
+        state of its own" marker (see kc.fig_lineage_tree's own `parent_state` docstring).
+        "Deprecated" is NOT in here -- that stays hollow, same as always; this key only ever
+        holds "Delivered".
       - "led_to_by_name": the full lineage reverse-index, keyed by EVERY parent identity seen
         in any "Came from" cell (a workbook ID like "SP01", or a normalized free-text name) --
         not just ones with their own Overview row, so a tool like "variant-highlighter-skill"
@@ -1787,6 +1849,27 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     tools_by_name = None
     if tools_df is not None:
         tools_by_name = {_norm_name(n): _norm_name(s) for n, s in zip(tools_df["Name"], tools_df["Status"])}
+    # Special Projects' own Status column (Delivered/Deprecated, same shape as tools_by_name
+    # above) -- used below for the lineage/data-health parity tools_by_name already gets, NOT
+    # for the Delivered/In use/Potential call itself (a Special Project's Delivered state
+    # always comes from its Completed date via goals_by_name/_finished above; this Status
+    # column tracks a different, orthogonal thing -- see GOALS_EDIT_COLS's own comment).
+    goals_status_by_name = None
+    if goals_df is not None and "Status" in goals_df.columns:
+        goals_status_by_name = {_norm_name(p): _norm_name(s) for p, s in zip(goals_df["Project"], goals_df["Status"])}
+    # "Delivered to" lookups, kept separate from the Status dicts above: who a tool/Special
+    # Project was handed off to is an independent, always-editable fact (see TOOL_STATUS_OPTIONS'
+    # own comment) -- a parent can be "Delivered to X" regardless of what its Status says.
+    tools_delivered_to_by_name = None
+    if tools_df is not None and "Delivered to" in tools_df.columns:
+        tools_delivered_to_by_name = {
+            _norm_name(n): _clean_text(d) for n, d in zip(tools_df["Name"], tools_df["Delivered to"])
+        }
+    goals_delivered_to_by_name = None
+    if goals_df is not None and "Delivered to" in goals_df.columns:
+        goals_delivered_to_by_name = {
+            _norm_name(p): _clean_text(d) for p, d in zip(goals_df["Project"], goals_df["Delivered to"])
+        }
 
     # Every live name (tool or Special Project) this dashboard knows about, normalized ->
     # that source's own display spelling -- lets a "Came from" cell name a parent that has NO
@@ -1820,11 +1903,12 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
 
     came_from_projects_col, came_from_developments_col, came_from_relations_col = [], [], []
     led_to_by_name = {}
-    # A lineage parent with no row in THIS workbook still has a live status in tools.xlsx --
-    # most usefully "Deprecated", with its reason, which is exactly what a parent that got
-    # folded into its own child looks like (Request Triage Tool -> Template Library). Collected
-    # here, keyed by the parent's normalized name, so the lineage chart can say WHY a node has
-    # no Delivered/In use/Potential state instead of just "not tracked".
+    # A lineage parent with no row in THIS workbook still has a live status in tools.xlsx (or
+    # now, the same way, in Special_Projects_Ratings.xlsx) -- most usefully "Deprecated", with
+    # its reason, which is exactly what a parent that got folded into its own child looks like
+    # (Request Triage Tool -> Template Library). Collected here, keyed by the parent's
+    # normalized name, so the lineage chart can say WHY a node has no Delivered/In use/Potential
+    # state instead of just "not tracked".
     #
     # But a parent can have EXACTLY that shape -- an evolved-into child, no row of its own --
     # with nobody having ticked the Deprecated checkbox at all. Evolving into something is
@@ -1833,12 +1917,52 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     # its own docstring's point 2) -- so that case is filled in too, below, once every row's
     # "Came from" has been walked. An "(output)" parent does NOT get this treatment: it's
     # still alive by definition, just having produced something (see
-    # LINEAGE_EVOLVED/LINEAGE_OUTPUT above). And an explicit, non-blank Status always wins
+    # LINEAGE_EVOLVED/LINEAGE_OUTPUT above). And an explicit, non-blank "Deprecated" always wins
     # over the inference either way, via setdefault below: never silently overrule a status
     # someone set on purpose (e.g. a tool kept "Active" by hand despite something having
     # evolved out of it).
+    #
+    # "Delivered" (handed off to someone OUTSIDE this workflow) is a DIFFERENT, independent
+    # fact that says nothing about whether the parent is retired -- a parent can be both
+    # evolved-into-a-child internally AND delivered externally at the same time (see Request
+    # Triage Tool below: Delivered to the intake team, and separately believed to have evolved
+    # into Template Library). So it's never treated as a retirement reason and never replaces
+    # one -- it's collected into its own dict below and appended to whatever retirement text
+    # (explicit or inferred) was decided, so both survive into the tooltip.
     lineage_parent_status = {}
+    delivered_to_by_label = {}    # normalized parent label -> "Delivered" / "Delivered to X"
+    lineage_parent_state = {}     # normalized parent label -> "Delivered" (a FILL, not just hover text)
     evolved_parent_children = {}  # normalized parent label -> [child name, ...], evolved edges only
+
+    def _parent_live_facts(label):
+        """-> (retirement_reason_or_None, delivered_annotation_or_None, live_state_or_None)
+        for one lineage-parent label -- checked against tools_by_name first, then
+        goals_status_by_name, whichever live table actually names it (a label is
+        realistically a tool name or a project name, never both).
+
+        `live_state` is "Delivered" when the live Status itself reads "Delivered", else None
+        -- a parent with no row in this workbook normally has no Delivered/In use/Potential
+        state at all (the chart draws it hollow), but "Delivered" is a plain enough fact
+        (Status says so, directly, independent of any reuse computation) that it's safe to
+        show FILLED rather than hollow even without a gains-workbook row. "Deprecated" stays
+        hollow -- that's the correct, already-meaningful reading for a retired parent."""
+        for by_name, delivered_by_name, page_label in (
+            (tools_by_name, tools_delivered_to_by_name, "Tools"),
+            (goals_status_by_name, goals_delivered_to_by_name, "Special Projects"),
+        ):
+            if not by_name:
+                continue
+            match = next((v for v in _name_variants(label) if v in by_name), None)
+            if match is None:
+                continue
+            status = by_name.get(match, "")
+            retirement = f"Deprecated -- see the {page_label} page for why" if status == "deprecated" else None
+            delivered_to = (delivered_by_name or {}).get(match, "") if delivered_by_name else ""
+            delivered = f"Delivered to {delivered_to}" if delivered_to else None
+            live_state = "Delivered" if status == "delivered" else None
+            return retirement, delivered, live_state
+        return None, None, None
+
     for dev_id, tokens in zip(reuse["ID"], reuse["came_from_ids"]):
         child_name = project_name_by_id.get(dev_id, dev_id)
         projects, developments_here, relations_here = [], [], {}
@@ -1856,22 +1980,28 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
                     norm_label = _norm_name(label)
                     if relation == LINEAGE_EVOLVED:
                         evolved_parent_children.setdefault(norm_label, []).append(child_name)
-                    if tools_by_name:
-                        for variant in _name_variants(label):
-                            status = tools_by_name.get(variant, "")
-                            if status and status != "nan":
-                                lineage_parent_status[norm_label] = (
-                                    f"{status.title()} -- see the Tools page for why"
-                                )
-                                break
+                    retirement, delivered, live_state = _parent_live_facts(label)
+                    if retirement:
+                        lineage_parent_status.setdefault(norm_label, retirement)
+                    if delivered:
+                        delivered_to_by_label.setdefault(norm_label, delivered)
+                    if live_state:
+                        lineage_parent_state.setdefault(norm_label, live_state)
         came_from_projects_col.append(projects)
         came_from_developments_col.append(developments_here)
         came_from_relations_col.append(relations_here)
-    # Fill the gap a blank tools.xlsx Status leaves -- setdefault so this NEVER overrules an
-    # explicit status recorded above (see the comment block above this loop).
+    # Fill the gap a blank Status leaves -- setdefault so this NEVER overrules an explicit
+    # "Deprecated" recorded above (see the comment block above this loop).
     for norm_label, children in evolved_parent_children.items():
         evolved_into = ", ".join(dict.fromkeys(children))
         lineage_parent_status.setdefault(norm_label, f"Evolved into {evolved_into} -- treated as retired")
+    # Append the independent "Delivered to" fact last, onto whatever retirement text (or lack
+    # of one) was just decided -- see this block's own comment on why it's never a replacement.
+    for norm_label, delivered_text in delivered_to_by_label.items():
+        if norm_label in lineage_parent_status:
+            lineage_parent_status[norm_label] += f" · {delivered_text}"
+        else:
+            lineage_parent_status[norm_label] = delivered_text
     reuse["came_from_projects"] = came_from_projects_col
     reuse["came_from_developments"] = came_from_developments_col
     reuse["came_from_relations"] = came_from_relations_col
@@ -2036,14 +2166,21 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
                 unmatched_tools.append(name)
     unmatched_projects = []
     if goals_df is not None:
-        # Same evolved-into-something-else exemption as unmatched_tools above -- goals_df has
-        # no Status column at all, so only the inference (never an explicit Deprecated) can
-        # exempt a Special Project here.
-        unmatched_projects = [
-            name for name in goals_df["Project"]
-            if not (_name_variants(name) & overview_variants)
-            and not (_name_variants(name) & evolved_parent_children.keys())
-        ]
+        # Same shape as unmatched_tools above, now that Special Projects carry their own
+        # Status column too: an explicit "Deprecated" is never flagged as missing a gains row
+        # (same reasoning as a deprecated tool -- it has no gains left to expect), and a
+        # blank-Status project that evolved into something else gets the same inference-based
+        # pass a blank-Status tool does. "Delivered" is neither of those -- it's still a live
+        # development with real gains to expect, so it's flagged like any other active one.
+        for name, status in zip(goals_df["Project"], goals_df["Status"]):
+            status_text = str(status).strip()
+            if status_text == "Deprecated":
+                continue
+            if not status_text or status_text.lower() == "nan":
+                if _name_variants(name) & evolved_parent_children.keys():
+                    continue
+            if not (_name_variants(name) & overview_variants):
+                unmatched_projects.append(name)
 
     # A Reuse-sheet user-project id that matches no tracker entry in ANY period is usually a
     # typo (GEN_014 vs GEN_O14, a stray space, ...) -- worth flagging, but only when there's
@@ -2074,6 +2211,7 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         "project_lookup": project_lookup,
         "led_to_by_name": led_to_by_name,
         "lineage_parent_status": lineage_parent_status,
+        "lineage_parent_state": lineage_parent_state,
     }
 
 

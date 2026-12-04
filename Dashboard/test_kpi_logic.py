@@ -76,6 +76,16 @@ def test_decide_state():
     results.append(check("decide_state: deprecated Tool, nothing else -> Potential/tools",
                           state, ("Potential", "tools")))
 
+    # A Tool whose live Status is "Delivered" -- handed off to someone outside this workflow --
+    # reaches Delivered directly through the tools_by_name match, same as a finished Special
+    # Project does through goals_by_name. "Delivered to" (who) plays no part in this decision
+    # at all (see _decide_state's own docstring); only the Status word itself does.
+    state = kd._decide_state("Tools", "DeliveredTool", "Unclear",
+                              goals_by_name=None, tools_by_name={"deliveredtool": "delivered"},
+                              served_ids=[], is_parent=False)
+    results.append(check("decide_state: live Tool, Delivered -> Delivered/tools",
+                          state, ("Delivered", "tools")))
+
     # Nothing matches any live table, and the Status column doesn't say anything useful
     # either -- the plain Potential case.
     state = kd._decide_state("Special Project", "Mystery", "Idea stage",
@@ -649,6 +659,84 @@ def test_load_expected_gains_evolved_parent_counts_as_deprecated():
     return results
 
 
+# --- load_expected_gains: "Delivered" (handed off externally) is independent of retirement --
+# a lineage parent can be BOTH evolved-into-a-child (still inferred as retired) AND delivered
+# to someone outside this workflow at the same time -- the same shape as Request Triage Tool
+# (believed to have evolved into Template Library, and separately delivered to its own
+# external recipient). Also covers Special Projects' own Status column now getting the same
+# explicit-Deprecated treatment tools.xlsx's always has. -------------------------------------
+
+def test_load_expected_gains_delivered_is_independent_of_retirement():
+    results = []
+
+    overview_rows = [
+        {"ID": "SP01", "Project": "Child Dev A"},   # came from an evolved + Delivered tool
+        {"ID": "SP02", "Project": "Child Dev B"},   # came from a Deprecated Special Project
+    ]
+    came_from_by_id = {
+        "SP01": "ghost-tool-evolved-delivered",
+        "SP02": "ghost-sp-deprecated",
+    }
+    tools_df = pd.DataFrame({
+        "Name": ["ghost-tool-evolved-delivered"],
+        "Status": ["Delivered"],
+        "Delivered to": ["Intake Team -- Example Contact"],
+    })
+    goals_df = pd.DataFrame({
+        "Project": ["ghost-sp-deprecated"],
+        "_finished": [False],
+        "Status": ["Deprecated"],
+        "Delivered to": [""],
+    })
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gains_path = Path(tmp) / "gains_test2.xlsx"
+        _write_test_gains_workbook(gains_path, overview_rows, came_from_by_id)
+        old_path = kd.GAINS_PATH
+        kd.GAINS_PATH = gains_path
+        try:
+            result = kd.load_expected_gains(goals_df=goals_df, tools_df=tools_df, project_lookup=None)
+        finally:
+            kd.GAINS_PATH = old_path
+
+    # The evolved-into inference survives even though the tool's own Status is "Delivered",
+    # not Deprecated -- "Delivered" never counts as a retirement reason -- and the independent
+    # "Delivered to" fact is appended onto it rather than replacing it.
+    results.append(check(
+        "load_expected_gains: Delivered tool that also evolved keeps the evolved inference",
+        result["lineage_parent_status"].get("ghost-tool-evolved-delivered"),
+        "Evolved into Child Dev A -- treated as retired · Delivered to Intake Team -- Example Contact"))
+
+    # And it's still flagged as needing a gains row -- unlike a blank Status, an explicit
+    # "Delivered" is a real, active status that does not exempt it from unmatched_tools.
+    results.append(check(
+        "load_expected_gains: Delivered tool (non-blank Status) still counts as unmatched",
+        "ghost-tool-evolved-delivered" in result["unmatched_tools"], True))
+
+    # A Special Project's own explicit Deprecated gets the same lineage_parent_status
+    # treatment a Tool's always has, and the same unmatched_projects exemption.
+    results.append(check(
+        "load_expected_gains: explicit Deprecated Special Project gets a lineage_parent_status",
+        result["lineage_parent_status"].get("ghost-sp-deprecated"),
+        "Deprecated -- see the Special Projects page for why"))
+    results.append(check(
+        "load_expected_gains: explicit Deprecated Special Project is exempt from unmatched_projects",
+        "ghost-sp-deprecated" in result["unmatched_projects"], False))
+
+    # "lineage_parent_state" is what lets the lineage chart FILL an untracked node instead of
+    # leaving it hollow -- only ever for "Delivered" (a plain-enough fact to trust with no
+    # reuse computation at all). "Deprecated" stays hollow, same as always, so it must NOT
+    # appear in this dict.
+    results.append(check(
+        "load_expected_gains: Delivered tool gets a lineage_parent_state of Delivered",
+        result["lineage_parent_state"].get("ghost-tool-evolved-delivered"), "Delivered"))
+    results.append(check(
+        "load_expected_gains: Deprecated Special Project gets NO lineage_parent_state (stays hollow)",
+        "ghost-sp-deprecated" in result["lineage_parent_state"], False))
+
+    return results
+
+
 # --- order_project_options: dropdown ordering rules --------------------------------------
 
 def test_order_project_options():
@@ -942,6 +1030,7 @@ def main():
     all_results += test_split_and_format_hm()
     all_results += test_split_lineage_relation()
     all_results += test_load_expected_gains_evolved_parent_counts_as_deprecated()
+    all_results += test_load_expected_gains_delivered_is_independent_of_retirement()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()

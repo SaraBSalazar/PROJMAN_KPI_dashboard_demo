@@ -2327,25 +2327,6 @@ def fig_audience_outputs(developments, state_colors, ada_color, subtitle=None):
     return fig
 
 
-_PRINT_ID_LIMIT = 5  # more ids than this on one side of one row and the bar just states the
-# count instead -- printing all of them would overflow the row. Smaller than HOVER_NAME_LIMIT
-# (12): a tooltip can afford a scroll-free bulleted list, a bar label sitting next to other
-# rows' labels can't.
-
-
-def _side_text(ids):
-    """The actual project ids, printed directly on/beside a reuse bar -- the point of this
-    chart is to let the ids be SEEN, not just counted, so this is preferred over a bare number
-    whenever there are few enough to stay legible (_PRINT_ID_LIMIT); past that it falls back
-    to a plain count, same idea as _capped_list_hover's "...and N more" but for bar text,
-    which has no room for a real list at all past a handful of entries."""
-    if not ids:
-        return ""
-    if len(ids) <= _PRINT_ID_LIMIT:
-        return ", ".join(ids)
-    return f"{len(ids)} projects"
-
-
 def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle=None):
     """Diverging ("butterfly") bars, one row per development: projects involved in BUILDING it
     (`came_from_projects` -- user-project ids only; a lineage parent named in the same "Came
@@ -2358,9 +2339,9 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
 
     Both halves of one row share that development's own state colour (a development is wholly
     one state, same rule as the chart it replaces, so this stays a plain ranked bar per side,
-    never a stack); the actual ids are printed directly on each bar (see _side_text) rather
-    than left to hover alone, falling back to hover only when a side has too many to print
-    legibly -- the whole point of drawing both directions is to let the ids be SEEN.
+    never a stack); the actual ids used to be printed directly on each bar, but a comma-joined
+    id list routinely overflowed into neighbouring rows at this chart's width -- they're hover
+    only now (see hover() below), same as every other chart on this page.
 
     `serves_project_ids` is empty for EVERY row in today's workbook (nothing has been typed
     under "User projects served" yet), so the right half renders empty -- deliberately: the
@@ -2425,18 +2406,6 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
                 legendgroup=state, showlegend=True,
                 marker=dict(color=state_colors[state], cornerradius=4,
                             line=dict(color=TL_SURFACE, width=2), pattern=pattern),
-                text=[_side_text(ids) for ids in sub["_left_ids"]], textposition="outside",
-                # cliponaxis=True (not the False every other "outside" bar label in this file
-                # uses): those are single short numbers with room to spare, but this chart's
-                # text is a comma-joined id list that can run long, and `pad` below is only a
-                # best-effort pixel estimate -- good at the width it assumes, but Streamlit
-                # renders every chart at width="stretch", so the REAL width (and so how much
-                # room the estimate actually has) is whatever the viewer's browser ends up
-                # giving it, which pad can't know in advance. Clipping is Plotly's own
-                # boundary, recomputed at render time against whatever width that turns out to
-                # be -- so a too-small estimate degrades to a clean cut (the tooltip still has
-                # the full list) instead of silently overlapping the row label next to it.
-                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=True,
                 hovertext=[hover(name, "Built from", ids)
                            for name, ids in zip(sub["Development / tool"], sub["_left_ids"])],
                 hoverinfo="text",
@@ -2448,8 +2417,6 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
                 legendgroup=state, showlegend=not left_present,
                 marker=dict(color=state_colors[state], cornerradius=4,
                             line=dict(color=TL_SURFACE, width=2), pattern=pattern),
-                text=[_side_text(ids) for ids in sub["_right_ids"]], textposition="outside",
-                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=True,  # see left side above
                 hovertext=[hover(name, "Benefits", ids)
                            for name, ids in zip(sub["Development / tool"], sub["_right_ids"])],
                 hoverinfo="text",
@@ -2457,42 +2424,11 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
 
     # Symmetric axis frame even when the right side is entirely empty (today) -- max_n covers
     # whichever side is bigger, so BOTH sides keep the same visual scale and the zero line
-    # stays dead centre. `pad` leaves room for the printed id text (_side_text, textposition=
-    # "outside" above) to sit past the bar tips -- aiming to clear them WITHOUT clipping, same
-    # as cliponaxis=True's comment above explains, since it's only a best-effort pixel estimate
-    # and the real render width is whatever the viewer's browser gives this width="stretch"
-    # chart, not something this code can know. It still has to be wide enough in actual PIXELS
-    # to hold that text, not just wide enough to hold `max_n` more dots' worth of bar: the
-    # printed text is the comma-joined id STRING, whose length depends on the ids' own
-    # characters, not on how many of them there are relative to the chart's biggest bar. A row
-    # with a few long ids can print past a pad sized only by count, overflowing past the plot's
-    # left edge into the y-axis row labels sitting just beyond it -- the same idea as
-    # fig_gains_matrix's own tick_lines measurement, applied to this chart's own printed text
-    # instead of its wrapped tick labels.
+    # stays dead centre. `pad` is just breathing room now that the bars carry no printed text
+    # past their tips (ids are hover-only, see above) -- enough that the longest bar doesn't
+    # run flush to the plot edge, nothing more.
     max_n = max(int(df["_left_n"].max()), int(df["_right_n"].max()), 1)
-    all_side_texts = ([_side_text(ids) for ids in df["_left_ids"]]
-                       + [_side_text(ids) for ids in df["_right_ids"]])
-    max_chars = max((len(t) for t in all_side_texts), default=0)
-    PLOT_PX = 1050 - 10 - 30  # fig width below, minus its l/r margins below
-    CHAR_PX = 6.0  # ~px/character for _side_text's 11pt font -- a rough estimate, not real
-                   # font metrics, same spirit as _wrap_label's own character-count wrapping
-    required_px = max_chars * CHAR_PX + 24  # +24: clearance past the text, on top of the small
-                                             # gap "outside" itself already adds past the bar tip
-    # Solved exactly, not estimated off the old count-only pad: `pad` (in x-axis COUNT units)
-    # only reserves pixels via the plot's own pixel-per-count scale, which is PLOT_PX spread
-    # over the FULL 2*(max_n+pad) count span -- so growing pad to fit more text also grows
-    # that span and shrinks pixels-per-count, and a one-step estimate off the old scale
-    # under-reserves badly once the correction itself gets big. Solving
-    # "pad * pixel-per-count(pad) == required_px" for pad directly avoids that:
-    # pad = 2*k*max_n / (1-2*k), where k = required_px / PLOT_PX is the fraction of the plot's
-    # pixel width the text needs. k is clamped below 0.5, where the chart would need more axis
-    # range than exists to reserve that many pixels at all -- capped at 0.4 (a comfortable
-    # margin under that ceiling) so a handful of this workbook's longer project ids landing on
-    # one row still gets a bounded, generous pad instead of an unbounded one that squeezes
-    # every bar to an unreadable sliver.
-    k = min(required_px / PLOT_PX, 0.4) if PLOT_PX > 0 else 0
-    text_pad = math.ceil((2 * k * max_n) / (1 - 2 * k)) if k > 0 else 0
-    pad = max(4, max_n, text_pad)
+    pad = max(2, math.ceil(max_n * 0.15))
     tick_step = max(1, -(-max_n // 5))  # ceil(max_n / 5): at most ~5 ticks per side
     tick_range = list(range(-max_n, max_n + 1, tick_step))
     if tick_range[-1] != max_n:
@@ -2505,12 +2441,7 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
         showgrid=True, gridcolor=TL_GRID, zeroline=False,
     )
     fig.update_yaxes(showgrid=False, tickfont=dict(size=12, color=TL_INK_SECONDARY),
-                      categoryorder="array", categoryarray=wrapped_all, autorange="reversed",
-                      # A real gap, not a printed character standing in for one: pins the row
-                      # labels this many px further from the plot, so the "built from" text
-                      # above (pad/cliponaxis) always has clear air before it, however close
-                      # it runs.
-                      ticklabelstandoff=16)
+                      categoryorder="array", categoryarray=wrapped_all, autorange="reversed")
     fig.update_layout(
         # Height and top margin both grow with the subtitle -- it is a second title line,
         # sitting above the legend, which anchors to the plot area and so moves down with it.
@@ -2622,7 +2553,7 @@ def _lineage_resolve_parent(label, dev_by_id, dev_by_name):
 
 
 def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
-                      parent_status=None):
+                      parent_status=None, parent_state=None):
     """Left-to-right layered tree of development -> development evolution ONLY -- no
     user-project id anywhere on this chart. Replaces the old combined fig_lineage, which drew
     "built from user work" (14 edges in today's workbook) and "benefits" (0) in the same
@@ -2683,6 +2614,14 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     which case it is rather than leaving a reader to guess from a hollow dot. kd builds the
     full phrase already; this chart just drops it into the hover text.
 
+    `parent_state` (kd.load_expected_gains's "lineage_parent_state", or None) is the one case
+    where an untracked parent gets a real FILL instead of staying hollow: its live Status
+    reads "Delivered" outright. Unlike the rest of the Delivered/In use/Potential call, that
+    needs no reuse computation at all -- Status already says so directly -- so it's safe to
+    draw filled green even with no row in this workbook. "Deprecated" is deliberately NOT in
+    `parent_state` (only ever "Delivered") -- it stays hollow, same as a genuinely untracked
+    parent; hovering still tells them apart via `parent_status` above.
+
     `project_lookup` is accepted for call-site symmetry with this page's other reuse-aware
     chart functions but genuinely unused here: Part A of this redesign draws no user-project
     node at all, by design (see module docstring above) -- kept so a caller wiring up both this
@@ -2716,6 +2655,11 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             node_id, name, kind, state = _lineage_resolve_parent(label, dev_by_id, dev_by_name)
             if node_id == dev_id:
                 continue  # a malformed self-reference is never drawn as an edge to itself
+            if state is None:
+                # Untracked (no row in this workbook) -- normally stays hollow, but a live
+                # Status of "Delivered" is simple enough to trust without a reuse computation
+                # (see this function's own docstring on `parent_state`).
+                state = (parent_state or {}).get(_norm(name))
             resolved.append(node_id)
             # Relations are keyed by the same label came_from_developments carries (kpi_data
             # builds both in one pass); an older workbook with no relations column at all
@@ -2836,13 +2780,19 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         kind, state = node_kind_state(node_id)
         tracked = node_id in dev_by_id
         state_label = GAIN_STATE_LABELS.get(state, state)
+        # kd already built the full phrase (explicit Status or its evolved-parent inference --
+        # see this function's own docstring on `parent_status`); this just drops it in rather
+        # than assuming it's always a bare "Deprecated"-style word.
+        live = (parent_status or {}).get(_norm(node_label(node_id)), "")
         if tracked:
             detail = f"<br>State: {state_label}"
+        elif state:
+            # Untracked, but filled anyway (see `parent_state` above) -- still say so plainly,
+            # same as a tracked node, and keep whatever else kd knows about it (e.g. an
+            # evolved-into-a-child inference that survives ALONGSIDE being Delivered -- the two
+            # are independent facts, see kd.load_expected_gains' own lineage_parent_status).
+            detail = f"<br>State: {state_label}" + (f"<br>{live}" if live else "")
         else:
-            # kd already built the full phrase (explicit Status or its evolved-parent
-            # inference -- see this function's own docstring on `parent_status`); this just
-            # drops it in rather than assuming it's always a bare "Deprecated"-style word.
-            live = (parent_status or {}).get(_norm(node_label(node_id)), "")
             detail = f"<br>{live}" if live else "<br>Not tracked in the gains workbook"
         hover = f"<b>{node_label(node_id)}</b><br>{kind}{detail}"
         node_groups[kind].append((node_id, hover))

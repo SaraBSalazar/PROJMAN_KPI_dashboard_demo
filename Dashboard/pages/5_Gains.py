@@ -117,10 +117,13 @@ with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are 
         "Every development sits on a 3-step ladder, and the call is made from LIVE dashboard "
         "data wherever possible, not from this workbook's own say-so:\n\n"
         "- **Delivered** -- a Special Project you've ticked **✅ Project finished** on the "
-        "Special Projects page (saved to `Special_Projects_Ratings.xlsx`). Its gains are "
+        "Special Projects page (saved to `Special_Projects_Ratings.xlsx`), OR a **Tool** "
+        "whose Status is set to **Delivered** on the Tools page -- handed off to someone "
+        "outside this workflow (who, is recorded under **Delivered to** there, which plays no "
+        "part in this decision and stays editable regardless of Status). Its gains are "
         "banked; there's no more work expected.\n"
-        f"- **{IN_USE_LABEL}** -- not finished, but demonstrably being used already (the "
-        "underlying state is still called \"In use\" everywhere in the data -- only this "
+        f"- **{IN_USE_LABEL}** -- not finished/delivered, but demonstrably being used already "
+        "(the underlying state is still called \"In use\" everywhere in the data -- only this "
         "label spells out that it covers something still being actively built/iterated on "
         "too, e.g. the Open Analysis Toolkit). Any ONE of these moves it here: it serves a "
         "real user project (listed under **User projects served** on the Reuse sheet), OR "
@@ -128,7 +131,7 @@ with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are 
         "development's **Came from**, on the Reuse sheet -- having spawned something else is "
         "itself proof of use), OR it's a **Tool** not marked **Deprecated** on the Tools page "
         "(tools are living things with no \"Completed\" concept -- they're in use until "
-        "retired).\n"
+        "retired or delivered).\n"
         "- **Potential** -- none of the above yet; the gains are real but still ahead of it.\n\n"
         f"So to move a Special Project from Potential to {IN_USE_LABEL} without waiting for "
         "it to finish: add a user project id (`GEN_###` / `PROT_###`) under **User projects "
@@ -440,6 +443,11 @@ with st.expander("ℹ️ How these numbers are calculated"):
 # chips below this chart; it was dropped for exactly that reason -- it added no information
 # the Reuse chart didn't already carry, it just made the page longer.)
 st.subheader("Lineage: development evolution", anchor="gains-lineage-tree")
+link_cols = st.columns(2)
+link_cols[0].page_link("pages/3_Tools.py", icon="🛠️",
+                        label="Edit a tool's Status / Delivered to / lineage")
+link_cols[1].page_link("pages/2_Special_Projects.py", icon="🎯",
+                        label="Edit a Special Project's Status / Delivered to / lineage")
 with st.expander("ℹ️ How to read this tree"):
     st.markdown(
         "- **Only** development → development edges: a Special Project or tool literally "
@@ -448,13 +456,16 @@ with st.expander("ℹ️ How to read this tree"):
         "- **Shape** is Special Project / Tool / AI Skill. **Fill** is the same "
         f"Delivered / {IN_USE_LABEL} / Potential colour as every chart on this page.\n"
         "- A **hollow** node has no state to show — either deprecated (the usual, healthy "
-        "end for a parent its child took over; the Tools page holds the reason) or simply "
-        "not tracked in the gains workbook. Hover it to see which.\n"
+        "end for a parent its child took over; the Tools/Special Projects page holds the "
+        "reason) or simply not tracked in the gains workbook. Hover it to see which — a node "
+        "can ALSO say it was **delivered** to someone outside this workflow, independently of "
+        "(and even alongside) being deprecated: the two are separate facts, see **Delivered "
+        "to** on the link above.\n"
         "- The **arrow** says how the child came about: a violet solid arrow is an "
         "**evolution** (the parent became the child and is usually retired afterwards — "
         "Request Triage Tool → Template Library); a sienna open arrow is an **output** (the parent "
         "produced it and carries on — variant-highlighter-skill → Dataset Browser). "
-        "Set it on the development's own card, under **🔗 Reuse & lineage**."
+        "Set it on the development's own card, under **🔗 Reuse & lineage** (links above)."
     )
 n_evolved = int(reuse["came_from_developments"].map(len).sum())
 if not n_evolved:
@@ -465,7 +476,8 @@ if not n_evolved:
 else:
     st.plotly_chart(
         kc.fig_lineage_tree(developments, reuse, STATE_COLORS,
-                            parent_status=data["lineage_parent_status"]),
+                            parent_status=data["lineage_parent_status"],
+                            parent_state=data["lineage_parent_state"]),
         width="stretch",
     )
     st.caption("A development can be expected to spawn more than one tool -- each new one "

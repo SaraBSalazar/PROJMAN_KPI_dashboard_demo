@@ -31,13 +31,26 @@ def render_tool_card(row, faded=False):
     """`faded=True` (the Deprecated section) grays the whole card out via markdown's :gray[]
     rather than real CSS opacity -- Streamlit widgets can't be wrapped in an injected <div>
     across multiple st calls, so this is the robust way to make a card read as secondary."""
-    deprecated = _clean(row["Status"]) == "Deprecated"
+    status = _clean(row["Status"])
+    deprecated = status == "Deprecated"
     name = _clean(row["Name"])
     title = f"### {name}" if not faded else f"### :gray[{name}]"
     st.markdown(title)
+    # "Delivered to" is shown independently of Status -- a tool can be handed off to someone
+    # externally regardless of whether Status itself got set to "Delivered" (it might instead
+    # be blank, or even "Deprecated" if it was also superseded internally; see
+    # kd.TOOL_STATUS_OPTIONS' own comment) -- so this never gates on `status == "Delivered"`.
+    status_bits = []
     if deprecated:
         reason = _clean(row["Why deprecated"])
-        st.caption("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+        status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+    delivered_to = _clean(row["Delivered to"])
+    if delivered_to:
+        status_bits.append(f"📦 Delivered to {delivered_to}")
+    elif status == "Delivered":
+        status_bits.append("📦 Delivered")
+    if status_bits:
+        st.caption(" · ".join(status_bits))
 
     meta = " · ".join(
         part for part in (
@@ -117,15 +130,26 @@ def render_tool_editor(tools_df, row):
                      "e.g. 'GitHub repo + push | project template + git, on the cluster | No'.",
             )
             st.caption("Deprecated = still on record, but not the thing to reach for anymore -- "
-                       "it moves to its own (faded) section below instead of the gallery/overview.")
-            dep_col, sup_col = st.columns([1, 2])
+                       "it moves to its own (faded) section below instead of the gallery/overview. "
+                       "Delivered = handed off to someone outside this workflow -- who, goes under "
+                       "\"Delivered to\" below, which stays editable no matter what Status says: a "
+                       "tool can be delivered externally and *separately* superseded internally by "
+                       "something else entirely (so it could be \"Delivered to\" X while Status "
+                       "here still reads Deprecated, or blank, or Delivered itself).")
             current_status = _clean(row["Status"])
-            deprecated = dep_col.checkbox("Deprecated", value=current_status == "Deprecated",
-                                          key=f"tdep_{key}")
-            why_deprecated = sup_col.text_input(
+            status = st.selectbox(
+                "Status", kd.TOOL_STATUS_OPTIONS,
+                index=kd.TOOL_STATUS_OPTIONS.index(current_status) if current_status in kd.TOOL_STATUS_OPTIONS else 0,
+                key=f"tstatus_{key}", format_func=lambda s: s or "(active)",
+            )
+            why_deprecated = st.text_input(
                 "Why deprecated", value=_clean(row["Why deprecated"]), key=f"tsup_{key}",
-                placeholder="e.g. integrated into Project Closer, or no longer needed",
-                disabled=not deprecated,
+                placeholder="e.g. integrated into Template Library, or no longer needed",
+                disabled=status != "Deprecated",
+            )
+            delivered_to = st.text_input(
+                "Delivered to", value=_clean(row["Delivered to"]), key=f"tdelto_{key}",
+                placeholder="who/what group or person it was handed off to, e.g. Intake Team -- Example Contact",
             )
 
             if st.form_submit_button("💾 Save tool"):
@@ -142,8 +166,9 @@ def render_tool_editor(tools_df, row):
                                        ("Type of tool", type_of_tool), ("Built in", built_in),
                                        ("Use", use), ("Project Origin", origin),
                                        ("Limitations", limitations), ("Future gain", future_gain),
-                                       ("Status", "Deprecated" if deprecated else ""),
-                                       ("Why deprecated", why_deprecated if deprecated else ""),
+                                       ("Status", status),
+                                       ("Why deprecated", why_deprecated if status == "Deprecated" else ""),
+                                       ("Delivered to", delivered_to),
                                        ("Steps", steps)):
                         edited.loc[mask, col] = value
                     try:
@@ -263,6 +288,7 @@ else:
             "Name": st.column_config.TextColumn("Name", required=True),
             "Description": st.column_config.TextColumn("Description", width="large"),
             "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+            "Delivered to": st.column_config.TextColumn("Delivered to"),
             "Why deprecated": st.column_config.TextColumn("Why deprecated"),
         },
     )

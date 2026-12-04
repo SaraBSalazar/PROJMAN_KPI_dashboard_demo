@@ -26,9 +26,11 @@ pages under section headings instead of listing them flat:
 - **Development** — 🎯 Special Projects (`pages/2_Special_Projects.py`),
   🛠️ Tools & AI Skills (`pages/3_Tools.py`), and 💡 Gains & Outputs
   (`pages/5_Gains.py` — what the special projects and tools are expected to
-  deliver, and how much of that is **Delivered** (finished, gains banked), **In use &
-  developing** (not finished, but already serving a real user project, or having spawned
-  another development, or a tool that isn't deprecated), or still **Potential**)
+  deliver, and how much of that is **Delivered** (a Special Project finished, gains banked,
+  or a Tool whose own Status is set to Delivered -- handed off to someone outside this
+  workflow, recorded under Delivered to), **In use & developing** (not finished/delivered,
+  but already serving a real user project, or having spawned another development, or a tool
+  that isn't deprecated), or still **Potential**)
 - **Profile** — CV (`pages/7_CV.py` — the career record, with everything about the current
   role computed from the live files rather than written down, and every section editable
   behind the **✏️ Edit mode** toggle)
