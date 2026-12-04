@@ -2449,6 +2449,13 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
                       height=max(302, 112 + 34 * len(df)) if subtitle
                       else max(280, 90 + 34 * len(df))),
         margin=dict(l=10, r=30, t=92 if subtitle else 70, b=60), bargap=0.35,
+        # "overlay", not the "group" default: with up to 6 traces (3 states x 2 sides) but
+        # only one state's left+right pair ever having real data for a given row, "group"
+        # offsets each trace within the row band by its slot among ALL traces, not among the
+        # traces that actually drew a bar for that row -- so left and right bars for the same
+        # development land on different sub-lines. Left and right never overlap in x (one side
+        # is strictly negative, the other strictly positive), so "overlay" is safe here.
+        barmode="overlay",
         legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
     )
     return fig
