@@ -1735,6 +1735,24 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
     return "Potential", match_source
 
 
+def _delivered_still_in_use(state, served_ids, constant_use):
+    """True when a Delivered development (gains banked, nothing more expected, per
+    _decide_state) is ALSO still demonstrably being used -- a tool handed off externally
+    (Status -> Delivered) that the builder also keeps using, or that its new owner uses
+    constantly without it being tied to specific tracked projects. Purely additive, like the
+    "In use" triggers above: it never changes `state` itself, which stays exactly Delivered/In
+    use/Potential everywhere else (GAIN_STATE_COLORS/_LABELS, the gains matrix, the audience
+    chart all assume exactly 3 mutually exclusive states) -- this is a separate bool a caller
+    appends to the label text where it renders as plain text, not a 4th state or colour.
+
+    No new fields: `served_ids` is the same serves_project_ids a development already carries,
+    and `constant_use` must be the FIXED signal (the Reuse sheet's own flag, falling back to
+    Overview's "Use pattern" only when there's no Reuse row at all -- see the merge above) --
+    the stale Overview-only read would silently miss a checkbox tick, same bug this annotation
+    would otherwise inherit."""
+    return state == "Delivered" and (bool(served_ids) or bool(constant_use))
+
+
 def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     """Read gains.xlsx -- the catalogue of Special Projects' and Tools' expected (or
     already-delivered) gains -- and fold it together with
@@ -1751,8 +1769,12 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         flag columns parsed to bool), plus "active" (bool, state != "Potential"), "state"
         ("Delivered"/"In use"/"Potential"), "match_source" ("ratings"/"tools"/"status" --
         which rule decided the BASE status, see _decide_state), "led_to" (readable names of
-        other developments naming this one as a parent), and "constant_use" (bool, from Use
-        pattern).
+        other developments naming this one as a parent), "constant_use" (bool -- the Reuse
+        sheet's own flag, what the editor's "Constant use" checkbox actually writes, for any
+        development with a Reuse row; Overview's "Use pattern" column is only a fallback for
+        the hand-edited edge case of a development with no Reuse row at all), and
+        "delivered_still_in_use" (bool, see _delivered_still_in_use -- Delivered AND still
+        demonstrably used; purely additive, never changes "state" itself).
       - "gains_long": tidy, one row per (development, gain) marked "x" -- ID, Project,
         Category, Gain, Group, active, state.
       - "gain_summary": one row per gain ACTUALLY present on the Gains sheet (even ones with
@@ -1836,6 +1858,9 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         overview[col] = overview[col].astype(str).str.strip()
     for col in GAIN_AUDIENCE_FLAGS:
         overview[col] = overview[col].astype(str).str.strip().str.lower() == "x"
+    # Fallback only -- nothing revisits "Use pattern" after add_development's one-time default,
+    # so this is stale the moment a development has its own Reuse row; see the merge right
+    # after the Reuse sheet is parsed below, which is what actually decides overview["constant_use"].
     overview["constant_use"] = overview["Use pattern"].astype(str).str.strip() == "Constant use"
 
     valid_ids = set(overview["ID"])
@@ -1900,6 +1925,18 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     reuse["serves_project_ids"] = reuse["serves_ids"].map(
         lambda ids: [i for i in ids if _USER_PROJECT_ID_RE.match(i)]
     )
+    # The UI's "Constant use" checkbox (kpi_gains_editor._save_reuse) only ever writes THIS
+    # flag, onto the Reuse sheet -- never back onto Overview's "Use pattern" above, which
+    # add_development sets once at creation and nothing ever revisits. Prefer the Reuse sheet's
+    # own flag for any development that actually has a Reuse row (in practice, all of them --
+    # the editors always write Overview/Gains/Reuse together); the Overview-sourced fallback
+    # set above only still matters for a development with no Reuse row in the workbook at all,
+    # reachable only by hand-editing it.
+    reuse_constant_by_id = dict(zip(reuse["ID"], reuse["constant_use"]))
+    overview["constant_use"] = [
+        reuse_constant_by_id.get(dev_id, fallback)
+        for dev_id, fallback in zip(overview["ID"], overview["constant_use"])
+    ]
 
     came_from_projects_col, came_from_developments_col, came_from_relations_col = [], [], []
     led_to_by_name = {}
@@ -2041,6 +2078,17 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     overview["match_source"] = [d[1] for d in decided]
     overview["active"] = overview["state"] != "Potential"
     overview["led_to"] = overview["ID"].map(lambda i: led_to_by_name.get(i, []))
+    # "Delivered, still in use" -- see _delivered_still_in_use's own docstring. Surfaced today
+    # only where a plain state label already renders as text (render_gain_toggles' State
+    # column, the Value potential table's Status column) -- NOT yet in fig_reuse_both_directions'
+    # hover text, the gains matrix, or the lineage tree. Each of those draws state through a
+    # colour/shape keyed on the 3-state set rather than through text, so folding this in would
+    # mean a real design decision (a hatch pattern, a second marker, ...) rather than a label
+    # tweak -- left alone for now as higher-risk, lower-reward than the two plain-text spots.
+    overview["delivered_still_in_use"] = [
+        _delivered_still_in_use(state, served_project_ids_by_id.get(dev_id, []), const)
+        for dev_id, state, const in zip(overview["ID"], overview["state"], overview["constant_use"])
+    ]
 
     active_by_id = dict(zip(overview["ID"], overview["active"]))
     state_by_id = dict(zip(overview["ID"], overview["state"]))

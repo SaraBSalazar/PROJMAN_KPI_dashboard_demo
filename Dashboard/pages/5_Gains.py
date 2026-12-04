@@ -257,8 +257,11 @@ def _reuse_coverage(reuse, developments):
     counted_ids = set(counted_only["ID"])
     # Counted off the DEVELOPMENTS, not the Reuse sheet: a development with no Reuse row at
     # all (only reachable by hand-editing the workbook -- the editors write the three sheets
-    # together) has nothing recorded just as much as one with a row of empty cells, and only
-    # Overview's own "Use pattern" column can still say whether it is constant-use.
+    # together) has nothing recorded just as much as one with a row of empty cells, and
+    # developments["constant_use"] is already the right signal for either shape -- it's the
+    # Reuse sheet's own flag (what the "Constant use" checkbox actually writes) for every
+    # development that has a Reuse row, falling back to Overview's "Use pattern" only for the
+    # hand-edited edge case that has none at all (see the merge in kd.load_expected_gains).
     absent = developments[~developments["ID"].isin(drawn_ids | counted_ids)]
     absent_constant = int(absent["constant_use"].sum())
 
@@ -340,7 +343,9 @@ if not READONLY:
                      "OneDrive). Close it and refresh.")
         else:
             state_by_id = dict(zip(developments["ID"], developments["state"]))
-            kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id)
+            still_in_use_ids = set(
+                developments.loc[developments["delivered_still_in_use"], "ID"])
+            kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id, still_in_use_ids)
             st.divider()
             st.markdown("**Add a development**")
             st.caption("Anything on the Tools or Special Projects pages with no row here "
@@ -388,7 +393,14 @@ if len(value):
     # The live Delivered/In use/Potential wording, not the raw internal state string -- "In
     # use" alone is the one state whose label spells out more than its key does (see
     # kd.GAIN_STATE_LABELS), and this table should read the same as every chart above it.
-    display["Status"] = [kd.GAIN_STATE_LABELS.get(st_, st_) for st_ in display["state"]]
+    # " · still in use" is appended as plain text, same as render_gain_toggles' State column --
+    # see kd._delivered_still_in_use's own docstring for why this is additive, not a 4th state.
+    still_in_use_by_id = dict(
+        zip(developments["ID"], developments["delivered_still_in_use"]))
+    display["Status"] = [
+        kd.GAIN_STATE_LABELS.get(st_, st_) + (" · still in use" if still_in_use_by_id.get(i) else "")
+        for st_, i in zip(display["state"], display["ID"])
+    ]
     st.dataframe(
         display[["Project", "Audience", "Value basis", "Price", "Status"]],
         hide_index=True, width="stretch",

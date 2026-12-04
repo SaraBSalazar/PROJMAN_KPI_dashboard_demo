@@ -277,16 +277,24 @@ def render_reuse_editor(name, key_prefix, readonly=False):
 
 # --- The Gains page's own grid and tables --------------------------------------------------
 
-def render_gain_toggles(sheets, gain_columns, state_by_id):
+def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=frozenset()):
     """Developments x gain types as a checkbox grid, plus the form that adds a development.
 
     This is the editable face of exactly what "What delivers what" draws: tick a box and a dot
     appears there. Rows are shown in the store's own order (not the chart's state-sorted one)
-    so a row doesn't jump somewhere else the moment ticking a box changes its state."""
+    so a row doesn't jump somewhere else the moment ticking a box changes its state.
+
+    `still_in_use_ids` is the set of development ids for which kd._delivered_still_in_use is
+    True -- appended as plain text onto the State label (" · still in use"), never a new state
+    or colour of its own; see that function's own docstring for why."""
     gains = sheets["Gains"]
     display = pd.DataFrame({
         "Development": [_clean(v) for v in gains["Project"]],
-        "State": [kd.GAIN_STATE_LABELS.get(state_by_id.get(i), "") for i in gains["ID"]],
+        "State": [
+            kd.GAIN_STATE_LABELS.get(state_by_id.get(i), "")
+            + (" · still in use" if i in still_in_use_ids else "")
+            for i in gains["ID"]
+        ],
     })
     for gain in gain_columns:
         display[gain] = [_clean(v).lower() == "x" for v in gains.get(gain, "")]

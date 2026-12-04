@@ -573,14 +573,30 @@ def test_split_lineage_relation():
 # throwaway workbook instead of ../Data since load_expected_gains reads gains.xlsx straight
 # off kd.GAINS_PATH with no DataFrame seam to inject into. -------------------------------
 
-def _write_test_gains_workbook(path, overview_rows, came_from_by_id):
+def _write_test_gains_workbook(path, overview_rows, came_from_by_id, status_by_id=None,
+                                use_pattern_by_id=None, served_list_by_id=None,
+                                served_n_by_id=None, skip_reuse_ids=frozenset()):
     """A minimal gains.xlsx-shaped file: just enough columns for load_expected_gains to read
-    without raising, with every value this test doesn't care about left blank."""
+    without raising, with every value this test doesn't care about left blank.
+
+    The by-id dicts (all optional, default blank) exist for the handful of tests that need a
+    specific cell on a specific row rather than every row blank -- `status_by_id` is Overview's
+    own "Status" column (e.g. a Tool/Special Project read straight off the fallback, with no
+    goals_df/tools_df passed at all), `use_pattern_by_id` is Overview's "Use pattern",
+    `served_list_by_id`/`served_n_by_id` are the Reuse sheet's "User projects served: list" /
+    "(n)" cells. `skip_reuse_ids` drops a row from the Reuse sheet entirely for the one ID it
+    names -- the "no Reuse row in the workbook at all" edge case, only reachable by
+    hand-editing the real workbook, reproduced here by hand instead."""
+    status_by_id = status_by_id or {}
+    use_pattern_by_id = use_pattern_by_id or {}
+    served_list_by_id = served_list_by_id or {}
+    served_n_by_id = served_n_by_id or {}
     overview = pd.DataFrame([{
         "ID": r["ID"], "Category": "Special Project", "Goal": "", "Project": r["Project"],
-        "Status": "", "Output level": "", "Expected gains": "",
+        "Status": status_by_id.get(r["ID"], ""), "Output level": "", "Expected gains": "",
         "Internal users": "", "External users": "", "Facility use / collaboration": "",
-        "Publication potential": "", "Market-equivalent value": "", "Use pattern": "",
+        "Publication potential": "", "Market-equivalent value": "",
+        "Use pattern": use_pattern_by_id.get(r["ID"], ""),
     } for r in overview_rows])
     # One real gain column (+ its "Gain types (n)" boundary marker), with at least one actual
     # "x" mark, so gain_columns/gain_summary don't end up empty -- that's not what this test is
@@ -595,8 +611,9 @@ def _write_test_gains_workbook(path, overview_rows, came_from_by_id):
     reuse = pd.DataFrame([{
         "ID": r["ID"], "Development / tool": r["Project"], "Came from (n)": "",
         "Came from: user projects": came_from_by_id.get(r["ID"], ""),
-        "User projects served (n)": "", "User projects served: list": "",
-    } for r in overview_rows])
+        "User projects served (n)": served_n_by_id.get(r["ID"], ""),
+        "User projects served: list": served_list_by_id.get(r["ID"], ""),
+    } for r in overview_rows if r["ID"] not in skip_reuse_ids])
     value = pd.DataFrame([{
         "ID": r["ID"], "Project": r["Project"], "Audience": "", "Value basis": "",
         "Unit price (€)": None, "Unit": "",
@@ -733,6 +750,95 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
     results.append(check(
         "load_expected_gains: Deprecated Special Project gets NO lineage_parent_state (stays hollow)",
         "ghost-sp-deprecated" in result["lineage_parent_state"], False))
+
+    return results
+
+
+# --- load_expected_gains: developments["constant_use"] reads the Reuse sheet's own flag (what
+# kpi_gains_editor's "Constant use" checkbox actually writes), not the stale Overview "Use
+# pattern" column nothing revisits after a development's creation. Ticking the checkbox wrote
+# to Reuse, never to Overview, so reuse_coverage's "absent, constant-use" count (which used to
+# read Overview) silently never moved. Three shapes, one workbook: a Reuse row that agrees with
+# a blank Overview cell, a Reuse row that DISAGREES with Overview (Overview must lose), and the
+# one legitimate fallback case -- no Reuse row in the workbook at all. ----------------------
+
+def test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview():
+    results = []
+
+    overview_rows = [
+        {"ID": "SP01", "Project": "Checkbox Ticked"},       # Reuse says constant, Overview blank
+        {"ID": "SP02", "Project": "Stale Overview Only"},    # Overview says constant, Reuse says no
+        {"ID": "SP03", "Project": "No Reuse Row At All"},    # Overview says constant, no Reuse row
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        gains_path = Path(tmp) / "gains_test3.xlsx"
+        _write_test_gains_workbook(
+            gains_path, overview_rows, came_from_by_id={},
+            use_pattern_by_id={"SP02": "Constant use", "SP03": "Constant use"},
+            served_n_by_id={"SP01": "Constant use"},
+            skip_reuse_ids={"SP03"},
+        )
+        old_path = kd.GAINS_PATH
+        kd.GAINS_PATH = gains_path
+        try:
+            result = kd.load_expected_gains(goals_df=None, tools_df=None, project_lookup=None)
+        finally:
+            kd.GAINS_PATH = old_path
+
+    const_by_id = dict(zip(result["developments"]["ID"], result["developments"]["constant_use"]))
+    results.append(check(
+        "constant_use: Reuse sheet's own flag counts even with a blank Overview cell",
+        const_by_id.get("SP01"), True))
+    results.append(check(
+        "constant_use: a disagreeing Reuse row overrules a stale Overview 'Use pattern'",
+        const_by_id.get("SP02"), False))
+    results.append(check(
+        "constant_use: Overview is still the fallback when there is no Reuse row at all",
+        const_by_id.get("SP03"), True))
+
+    # And the fix actually reaches the caption it was reported against: _reuse_coverage's
+    # "absent, constant-use" count (pages/5_Gains.py) should be 2 (SP01 and SP03), not 0 (the
+    # pre-fix read) or 3. That function lives on the page here, not in kpi_data.py, so this
+    # just checks the fixed input it reads -- developments["constant_use"] -- directly.
+    results.append(check(
+        "constant_use: exactly SP01 + SP03 read True (what _reuse_coverage's absent_constant sums)",
+        sorted(i for i, c in const_by_id.items() if c), ["SP01", "SP03"]))
+
+    return results
+
+
+# --- _delivered_still_in_use: a Delivered development that's ALSO still being actively used --
+# additive on top of the 3-state Delivered/In use/Potential split, never a 4th state. Same
+# "pure function of plain values" shape as _decide_state above, so every branch is directly
+# testable without a workbook. --------------------------------------------------------------
+
+def test_delivered_still_in_use():
+    results = []
+
+    # Status -> Delivered, Benefits (served_ids) left empty, Constant use ticked (the FIXED
+    # signal, from the fix above).
+    results.append(check(
+        "delivered_still_in_use: Delivered + constant_use (no served projects) -> True",
+        kd._delivered_still_in_use("Delivered", served_ids=[], constant_use=True), True))
+
+    results.append(check(
+        "delivered_still_in_use: Delivered + a served project (no constant_use) -> True",
+        kd._delivered_still_in_use("Delivered", served_ids=["GEN_001"], constant_use=False), True))
+
+    results.append(check(
+        "delivered_still_in_use: Delivered with neither signal -> False",
+        kd._delivered_still_in_use("Delivered", served_ids=[], constant_use=False), False))
+
+    # Not Delivered at all -- even with both "still in use" signals present, it's moot: "In
+    # use"/"Potential" already say that on their own, this annotation only ever qualifies
+    # Delivered.
+    results.append(check(
+        "delivered_still_in_use: In use, not Delivered -> False regardless of the signals",
+        kd._delivered_still_in_use("In use", served_ids=["GEN_001"], constant_use=True), False))
+    results.append(check(
+        "delivered_still_in_use: Potential, not Delivered -> False regardless of the signals",
+        kd._delivered_still_in_use("Potential", served_ids=[], constant_use=True), False))
 
     return results
 
@@ -1031,6 +1137,8 @@ def main():
     all_results += test_split_lineage_relation()
     all_results += test_load_expected_gains_evolved_parent_counts_as_deprecated()
     all_results += test_load_expected_gains_delivered_is_independent_of_retirement()
+    all_results += test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview()
+    all_results += test_delivered_still_in_use()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()
