@@ -1160,14 +1160,15 @@ def test_cv_html_to_pdf_wiring():
 
 
 # --- kpi_gains_editor: what an EVOLVED parent hands down to the child that replaced it ------
-# The "Copy the parent's facts into this row" button (render_reuse_editor) is a one-off
+# The "Check if an evolved parent was Delivered" button (render_reuse_editor) is a one-off
 # snapshot, so everything it decides happens in these two pure helpers -- the widgets only
-# display the result. Two parent shapes matter, and the second is the common one:
-#   - a parent the gains store TRACKS -> its own Reuse row supplies both project lists;
-#   - a parent with no row at all (variant-highlighter-skill) -> only its live tools.xlsx /
-#     ratings Delivered facts, since there is no Reuse row to read lists from.
-# Delivered comes from the live table either way: it is a tools.xlsx column, never a gains
-# one (see kd.TOOL_STATUS_OPTIONS).
+# display the result. ONLY the Delivered fact is carried -- the "Built out of"/"Benefits"
+# lists deliberately are not (see _parent_carryover's own docstring: a child that isn't itself
+# retired tracks its own real user projects going forward; what the parent evolved INTO is
+# already drawn by the Lineage tree). Two parent shapes matter, and the second is the common
+# one: a parent the gains store TRACKS (resolved to its live name via Overview) and a parent
+# with no row at all (variant-highlighter-skill, already a live name). Delivered comes from the
+# live tools.xlsx/ratings table either way -- it is never a gains-store column.
 
 def test_parent_carryover():
     results = []
@@ -1175,13 +1176,6 @@ def test_parent_carryover():
     overview = pd.DataFrame([
         {"ID": "SP01", "Project": "Tracked Parent"},
         {"ID": "SP02", "Project": "Poor Parent"},
-    ])
-    reuse = pd.DataFrame([
-        # A lineage parent sits in the same "Came from" cell as the project ids, exactly as
-        # _save_reuse writes it -- it must NOT be carried down as a grandparent.
-        {"ID": "SP01", "Came from: user projects": "GEN_001, GEN_002, ghost-grandparent",
-         "User projects served: list": "GEN_003"},
-        {"ID": "SP02", "Came from: user projects": "", "User projects served: list": ""},
     ])
     tools_df = pd.DataFrame({
         "Name": ["ghost-untracked-tool", "Tracked Parent"],
@@ -1193,15 +1187,15 @@ def test_parent_carryover():
     })
 
     def carry(tokens):
-        return kge._parent_carryover(tokens, overview, reuse, tools_df, goals_df)
+        return kge._parent_carryover(tokens, overview, tools_df, goals_df)
 
     tracked = carry(["SP01"])
     results.append(check(
-        "_parent_carryover: a tracked parent hands down its own user projects, both sides",
-        (tracked["projects"], tracked["serves"]), (["GEN_001", "GEN_002"], ["GEN_003"])))
+        "_parent_carryover: a tracked parent with no Delivered flag hands down nothing",
+        tracked["delivered"], False))
     results.append(check(
-        "_parent_carryover: a lineage grandparent in the same cell is NOT carried down",
-        "ghost-grandparent" in tracked["projects"], False))
+        "_parent_carryover: a tracked parent's name comes from Overview, not the id",
+        tracked["names"], ["Tracked Parent"]))
 
     untracked = carry(["ghost-untracked-tool"])
     results.append(check(
@@ -1209,20 +1203,13 @@ def test_parent_carryover():
         (untracked["delivered"], untracked["delivered_to"]),
         (True, "Intake Team -- Example Contact")))
     results.append(check(
-        "_parent_carryover: an untracked parent has no Reuse row, so no lists to hand down",
-        (untracked["projects"], untracked["serves"]), ([], [])))
-    results.append(check(
         "_parent_carryover: an untracked parent is named by its own token",
         untracked["names"], ["ghost-untracked-tool"]))
-
-    results.append(check(
-        "_parent_carryover: a tracked parent's name comes from Overview, not the id",
-        tracked["names"], ["Tracked Parent"]))
 
     nothing = carry(["SP02"])
     results.append(check(
         "_parent_carryover: a parent with nothing recorded hands down nothing",
-        (nothing["projects"], nothing["serves"], nothing["delivered"]), ([], [], False)))
+        nothing["delivered"], False))
     results.append(check(
         "_parent_carryover: a token neither table knows hands down nothing either",
         carry(["ghost-nowhere"])["delivered"], False))
@@ -1230,8 +1217,8 @@ def test_parent_carryover():
     both = carry(["SP01", "ghost-untracked-tool"])
     results.append(check(
         "_parent_carryover: several parents merge, and the Delivered fact comes from whichever has it",
-        (both["projects"], both["delivered_to"]),
-        (["GEN_001", "GEN_002"], "Intake Team -- Example Contact")))
+        (both["delivered"], both["delivered_to"]),
+        (True, "Intake Team -- Example Contact")))
 
     # A parent whose "Delivered to" is filled but whose Delivered box was never ticked still
     # counts as delivered -- the text says so outright.
@@ -1240,7 +1227,7 @@ def test_parent_carryover():
     })
     results.append(check(
         "_parent_carryover: a 'Delivered to' with the box unticked still counts as Delivered",
-        kge._parent_carryover(["ghost-told-not-ticked"], overview, reuse,
+        kge._parent_carryover(["ghost-told-not-ticked"], overview,
                                delivered_to_only, goals_df)["delivered"], True))
 
     return results
