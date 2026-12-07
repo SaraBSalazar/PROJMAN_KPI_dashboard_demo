@@ -317,6 +317,7 @@ def render_block_editor(selected, events):
                              accept_new_options=True, key=f"tt_sel_task_{ident}", placeholder="pick or type")
             if st.button("➕ Track this meeting", key=f"tt_sel_track_{ident}", type="primary"):
                 _clear_selection()
+                st.session_state.pop("tt_paused", None)
                 save_entries(
                     kd.add_entry(entries, event["from"], event["to"],
                                  description=event["title"].replace("\n", " "),
@@ -415,6 +416,7 @@ def render_block_editor(selected, events):
         if b2.button("⏵ Start a new timer like this", key=f"tt_sel_again_{ident}",
                      help="Same tags and description, starting now.", disabled=running_now):
             _clear_selection()
+            st.session_state.pop("tt_paused", None)
             save_entries(
                 kd.start_entry(entries, pd.Timestamp.now().floor("s"), description=sel_desc,
                                project=sel_project, category=sel_category, major_task=sel_task,
@@ -521,6 +523,15 @@ if not READONLY:
             with c_clock:
                 running_clock(running["start"], idle_minutes)
             with c_stop:
+                if st.button("⏸ Pause", key="tt_pause", width="stretch",
+                             help="Stop now and remember these tags, so you can pick it back up "
+                                  "with one click."):
+                    paused_fields = {k: str(running[k] or "").strip() for k in
+                                     ("description", "project", "category", "major_task")}
+                    stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
+                    elapsed = (pd.Timestamp.now() - started).total_seconds() / 3600
+                    st.session_state["tt_paused"] = paused_fields
+                    save_entries(stopped, f"Paused — {kd.format_hm(max(elapsed, 0))} logged.")
                 if st.button("⏹ Stop", type="primary", key="tt_stop", width="stretch"):
                     stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
                     elapsed = (pd.Timestamp.now() - started).total_seconds() / 3600
@@ -530,6 +541,24 @@ if not READONLY:
                     save_entries(kd.delete_entries(entries, [running["id"]]),
                                  "Running entry discarded.", remember=False)
         else:
+            paused = st.session_state.get("tt_paused")
+            if paused:
+                desc_label = paused.get("description") or "(no description)"
+                filed = " · ".join(v for v in (paused.get("project"), paused.get("category"),
+                                               paused.get("major_task")) if str(v).strip())
+                pr1, pr2 = st.columns([6, 0.5], vertical_alignment="center")
+                if pr1.button(f"▶ Resume {desc_label}", key="tt_resume", width="stretch",
+                             help=filed or "not filed yet"):
+                    st.session_state.pop("tt_paused", None)
+                    save_entries(kd.start_entry(entries, pd.Timestamp.now().floor("s"), **paused),
+                                "Timer resumed.")
+                if pr2.button("✕", key="tt_resume_dismiss",
+                             help="Dismiss this suggestion without starting anything"):
+                    st.session_state.pop("tt_paused", None)
+                    st.rerun()
+                if filed:
+                    st.caption(f"Picks back up as: {filed}")
+
             c = st.columns([3.2, 1.6, 1.5, 1.6, 1.1], vertical_alignment="bottom")
             desc = c[0].text_input("What are you working on?", key="tt_desc",
                                    placeholder="e.g. rewriting the intake parser")
@@ -548,6 +577,7 @@ if not READONLY:
                                  placeholder="anything worth remembering about this stretch")
 
             if start_clicked:
+                st.session_state.pop("tt_paused", None)
                 save_entries(
                     kd.start_entry(entries, pd.Timestamp.now().floor("s"), description=desc,
                                    project=project, category=category, major_task=task,
@@ -875,6 +905,149 @@ computer only, and never in the project folder.
                            f"{len(planned_events)} event(s) this week.")
             elif connected and cal_error:
                 b3.caption("Not reachable right now.")
+    st.divider()
+    # --- editing entries directly ---------------------------------------------------------
+    # This Streamlit install (1.51) has no `key=` for st.expander, so a manual save_entries()
+    # rerun would otherwise always snap it back to `expanded`'s literal default -- the Save
+    # button below sets this flag to True right before it reruns, which is the one thing that
+    # needs to survive that rerun.
+    with st.expander("✏️ Edit entries directly / add a forgotten stretch",
+                     expanded=st.session_state.get("tt_entries_expanded", False)):
+        st.subheader(f"Entries — week of {week_label}")
+
+        editable = week_entries[~week_entries["running"]].sort_values("start_dt", kind="stable")
+        orig_ids = list(editable["id"])
+
+        if READONLY:
+            st.dataframe(
+                pd.DataFrame({
+                    "Date": [d.date() for d in editable["start_dt"]],
+                    "Start": [d.strftime("%H:%M") for d in editable["start_dt"]],
+                    "End": [d.strftime("%H:%M") for d in editable["end_dt"]],
+                    "Duration": [kd.format_hm(h) for h in editable["hours"]],
+                    "Project": list(editable["project"]), "Category": list(editable["category"]),
+                    "Major task": list(editable["major_task"]),
+                    "Description": list(editable["description"]),
+                }), width="stretch", hide_index=True)
+        else:
+            N_BLANK_ROWS = 5
+            blanks = range(len(editable), len(editable) + N_BLANK_ROWS)
+            editor_df = pd.concat([
+                pd.DataFrame({
+                    "🗑": False,
+                    "Date": [d.date() for d in editable["start_dt"]],
+                    "Start": [d.time() for d in editable["start_dt"]],
+                    "End": [d.time() for d in editable["end_dt"]],
+                    "Duration": [kd.format_hm(h) for h in editable["hours"]],
+                    "Project": tag_cells(editable["project"]),
+                    "Category": tag_cells(editable["category"]),
+                    "Major task": tag_cells(editable["major_task"]),
+                    "Description": list(editable["description"]),
+                    "Notes": list(editable["notes"]),
+                }).reset_index(drop=True),
+                # dtype=object on the tag columns explicitly: on a week with no entries the blanks
+                # would otherwise come out all-NA float, which MultiselectColumn rejects.
+                pd.DataFrame({
+                    "🗑": pd.Series([False] * N_BLANK_ROWS, index=blanks),
+                    "Date": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
+                    "Start": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
+                    "End": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
+                    "Duration": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
+                    **{col: pd.Series([[] for _ in range(N_BLANK_ROWS)], index=blanks, dtype=object)
+                       for col in ("Project", "Category", "Major task")},
+                    **{col: pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object)
+                       for col in ("Description", "Notes")},
+                })[["🗑", "Date", "Start", "End", "Duration", "Project", "Category", "Major task",
+                    "Description", "Notes"]],
+            ])
+
+            st.caption("Edit a stretch's times or tags, or fill a blank row at the bottom for one you "
+                       "forgot to track — nothing is written until you save. An End earlier than the "
+                       "Start is read as crossing midnight. Tick 🗑 to remove a row on save. The timer "
+                       "that's running now isn't listed: stop it first.")
+            editor_key = f"tt_editor_{week_start.date()}"
+            edited = st.data_editor(
+                editor_df, num_rows="fixed", width="stretch", key=editor_key,
+                column_config={
+                    "🗑": st.column_config.CheckboxColumn("🗑", default=False, width="small",
+                                                          help="Tick to delete this row when you save."),
+                    "Date": st.column_config.DateColumn("Date", format="ddd DD MMM"),
+                    "Start": st.column_config.TimeColumn("Start", format="HH:mm", step=60),
+                    "End": st.column_config.TimeColumn("End", format="HH:mm", step=60),
+                    "Duration": st.column_config.TextColumn(
+                        "Duration", disabled=True, width="small",
+                        help="Worked out from Start and End — it catches up when you save."),
+                    **{label: st.column_config.MultiselectColumn(
+                        label, options=options[key], accept_new_options=True, color="primary",
+                        help="Pick a tag, or type a new one and press Enter. One tag per cell.")
+                       for label, key in (("Category", "categories"), ("Major task", "major_tasks"))},
+                    "Project": st.column_config.MultiselectColumn(
+                        "Project", options=project_options(keep=list(editable["project"])),
+                        accept_new_options=True, color="primary",
+                        help="Pinned projects first, finished ones left out — type any tag to use it "
+                             "anyway. Manage the list under the timer."),
+                },
+            )
+
+            if st.button("💾 Save entries", key=f"tt_save_{week_start.date()}", type="primary"):
+                rows, incomplete, overfilled = [], 0, False
+                for i in edited.index:
+                    row = edited.loc[i]
+                    if bool(row["🗑"]):
+                        continue
+                    tags = {}
+                    for field, label in (("project", "Project"), ("category", "Category"),
+                                         ("major_task", "Major task")):
+                        overfilled |= kd.tag_cell_overfilled(row[label])
+                        tags[field] = kd.tag_from_cell(row[label])
+                    date, start_t, end_t = row["Date"], row["Start"], row["End"]
+                    is_new = i >= len(orig_ids)
+
+                    if date is None or start_t is None or end_t is None:
+                        if is_new:
+                            # An untouched blank row is just an unused row; a half-filled one is a
+                            # mistake worth saying out loud rather than writing a nonsense span.
+                            if any([date, start_t, end_t, tags["project"], str(row["Description"] or "").strip()]):
+                                incomplete += 1
+                            continue
+                        # An original row whose Date/Start/End got cleared keeps the times it already
+                        # had: blanking a cell should never silently relocate (or delete) a real entry.
+                        original = editable.iloc[i]
+                        start_dt, end_dt = original["start_dt"], original["end_dt"]
+                        incomplete += 1
+                    else:
+                        start_dt = pd.Timestamp.combine(date, start_t)
+                        end_dt = pd.Timestamp.combine(date, end_t)
+                        if end_dt <= start_dt:
+                            end_dt = end_dt + pd.Timedelta(1, "D")
+
+                    rows.append({
+                        "id": orig_ids[i] if not is_new else kd.new_entry_id(),
+                        "start": kd.iso_stamp(start_dt), "end": kd.iso_stamp(end_dt),
+                        "description": str(row["Description"] or "").strip(),
+                        "notes": str(row["Notes"] or "").strip(), **tags,
+                    })
+
+                # Every row the editor was showing is replaced wholesale by what came back, so a
+                # ticked row is a row that simply isn't in `rows`. Entries from other weeks, and the
+                # running one, are untouched.
+                kept = kd.delete_entries(entries, orig_ids)
+                updated = pd.concat([kept, pd.DataFrame(rows, columns=kd.TIME_ENTRY_COLS)],
+                                    ignore_index=True) if rows else kept
+                if overfilled:
+                    st.warning("A tag cell holds more than one tag — only the first one is saved.", icon="⚠️")
+                if incomplete:
+                    st.warning(f"{incomplete} row(s) were missing a Date, Start or End. A new row like "
+                               "that was skipped; an existing one kept the times it already had.", icon="⚠️")
+                st.session_state.pop(editor_key, None)
+                n_deleted = len(orig_ids) - sum(1 for r in rows if r["id"] in set(orig_ids))
+                st.session_state["tt_entries_expanded"] = True
+                save_entries(updated, f"Saved {len(rows)} entr{'y' if len(rows) == 1 else 'ies'}"
+                                      + (f", removed {n_deleted}." if n_deleted else "."))
+
+        st.caption("Tracked time lives in `Data/time_entries.csv`; the weekly time log every other "
+                   "page reads stays `Data/track_time.csv`. The two only meet in the Breakdown tab's "
+                   "panel.")
 
 # --- View 2: the breakdown ------------------------------------------------------------------
 with tab_break:
@@ -1062,141 +1235,3 @@ with tab_break:
                                 "They're on the Overview page's Week tab now.")
                             st.rerun()
 
-# ============================================================================================
-# THE ENTRIES — the table the two views are drawn from
-# ============================================================================================
-st.divider()
-st.subheader(f"Entries — week of {week_label}")
-
-editable = week_entries[~week_entries["running"]].sort_values("start_dt", kind="stable")
-orig_ids = list(editable["id"])
-
-if READONLY:
-    st.dataframe(
-        pd.DataFrame({
-            "Date": [d.date() for d in editable["start_dt"]],
-            "Start": [d.strftime("%H:%M") for d in editable["start_dt"]],
-            "End": [d.strftime("%H:%M") for d in editable["end_dt"]],
-            "Duration": [kd.format_hm(h) for h in editable["hours"]],
-            "Project": list(editable["project"]), "Category": list(editable["category"]),
-            "Major task": list(editable["major_task"]),
-            "Description": list(editable["description"]),
-        }), width="stretch", hide_index=True)
-else:
-    N_BLANK_ROWS = 5
-    blanks = range(len(editable), len(editable) + N_BLANK_ROWS)
-    editor_df = pd.concat([
-        pd.DataFrame({
-            "🗑": False,
-            "Date": [d.date() for d in editable["start_dt"]],
-            "Start": [d.time() for d in editable["start_dt"]],
-            "End": [d.time() for d in editable["end_dt"]],
-            "Duration": [kd.format_hm(h) for h in editable["hours"]],
-            "Project": tag_cells(editable["project"]),
-            "Category": tag_cells(editable["category"]),
-            "Major task": tag_cells(editable["major_task"]),
-            "Description": list(editable["description"]),
-            "Notes": list(editable["notes"]),
-        }).reset_index(drop=True),
-        # dtype=object on the tag columns explicitly: on a week with no entries the blanks
-        # would otherwise come out all-NA float, which MultiselectColumn rejects.
-        pd.DataFrame({
-            "🗑": pd.Series([False] * N_BLANK_ROWS, index=blanks),
-            "Date": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
-            "Start": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
-            "End": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
-            "Duration": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
-            **{col: pd.Series([[] for _ in range(N_BLANK_ROWS)], index=blanks, dtype=object)
-               for col in ("Project", "Category", "Major task")},
-            **{col: pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object)
-               for col in ("Description", "Notes")},
-        })[["🗑", "Date", "Start", "End", "Duration", "Project", "Category", "Major task",
-            "Description", "Notes"]],
-    ])
-
-    st.caption("Edit a stretch's times or tags, or fill a blank row at the bottom for one you "
-               "forgot to track — nothing is written until you save. An End earlier than the "
-               "Start is read as crossing midnight. Tick 🗑 to remove a row on save. The timer "
-               "that's running now isn't listed: stop it first.")
-    editor_key = f"tt_editor_{week_start.date()}"
-    edited = st.data_editor(
-        editor_df, num_rows="fixed", width="stretch", key=editor_key,
-        column_config={
-            "🗑": st.column_config.CheckboxColumn("🗑", default=False, width="small",
-                                                  help="Tick to delete this row when you save."),
-            "Date": st.column_config.DateColumn("Date", format="ddd DD MMM"),
-            "Start": st.column_config.TimeColumn("Start", format="HH:mm", step=60),
-            "End": st.column_config.TimeColumn("End", format="HH:mm", step=60),
-            "Duration": st.column_config.TextColumn(
-                "Duration", disabled=True, width="small",
-                help="Worked out from Start and End — it catches up when you save."),
-            **{label: st.column_config.MultiselectColumn(
-                label, options=options[key], accept_new_options=True, color="primary",
-                help="Pick a tag, or type a new one and press Enter. One tag per cell.")
-               for label, key in (("Category", "categories"), ("Major task", "major_tasks"))},
-            "Project": st.column_config.MultiselectColumn(
-                "Project", options=project_options(keep=list(editable["project"])),
-                accept_new_options=True, color="primary",
-                help="Pinned projects first, finished ones left out — type any tag to use it "
-                     "anyway. Manage the list under the timer."),
-        },
-    )
-
-    if st.button("💾 Save entries", key=f"tt_save_{week_start.date()}", type="primary"):
-        rows, incomplete, overfilled = [], 0, False
-        for i in edited.index:
-            row = edited.loc[i]
-            if bool(row["🗑"]):
-                continue
-            tags = {}
-            for field, label in (("project", "Project"), ("category", "Category"),
-                                 ("major_task", "Major task")):
-                overfilled |= kd.tag_cell_overfilled(row[label])
-                tags[field] = kd.tag_from_cell(row[label])
-            date, start_t, end_t = row["Date"], row["Start"], row["End"]
-            is_new = i >= len(orig_ids)
-
-            if date is None or start_t is None or end_t is None:
-                if is_new:
-                    # An untouched blank row is just an unused row; a half-filled one is a
-                    # mistake worth saying out loud rather than writing a nonsense span.
-                    if any([date, start_t, end_t, tags["project"], str(row["Description"] or "").strip()]):
-                        incomplete += 1
-                    continue
-                # An original row whose Date/Start/End got cleared keeps the times it already
-                # had: blanking a cell should never silently relocate (or delete) a real entry.
-                original = editable.iloc[i]
-                start_dt, end_dt = original["start_dt"], original["end_dt"]
-                incomplete += 1
-            else:
-                start_dt = pd.Timestamp.combine(date, start_t)
-                end_dt = pd.Timestamp.combine(date, end_t)
-                if end_dt <= start_dt:
-                    end_dt = end_dt + pd.Timedelta(1, "D")
-
-            rows.append({
-                "id": orig_ids[i] if not is_new else kd.new_entry_id(),
-                "start": kd.iso_stamp(start_dt), "end": kd.iso_stamp(end_dt),
-                "description": str(row["Description"] or "").strip(),
-                "notes": str(row["Notes"] or "").strip(), **tags,
-            })
-
-        # Every row the editor was showing is replaced wholesale by what came back, so a
-        # ticked row is a row that simply isn't in `rows`. Entries from other weeks, and the
-        # running one, are untouched.
-        kept = kd.delete_entries(entries, orig_ids)
-        updated = pd.concat([kept, pd.DataFrame(rows, columns=kd.TIME_ENTRY_COLS)],
-                            ignore_index=True) if rows else kept
-        if overfilled:
-            st.warning("A tag cell holds more than one tag — only the first one is saved.", icon="⚠️")
-        if incomplete:
-            st.warning(f"{incomplete} row(s) were missing a Date, Start or End. A new row like "
-                       "that was skipped; an existing one kept the times it already had.", icon="⚠️")
-        st.session_state.pop(editor_key, None)
-        n_deleted = len(orig_ids) - sum(1 for r in rows if r["id"] in set(orig_ids))
-        save_entries(updated, f"Saved {len(rows)} entr{'y' if len(rows) == 1 else 'ies'}"
-                              + (f", removed {n_deleted}." if n_deleted else "."))
-
-st.caption("Tracked time lives in `Data/time_entries.csv`; the weekly time log every other "
-           "page reads stays `Data/track_time.csv`. The two only meet in the Breakdown tab's "
-           "panel.")

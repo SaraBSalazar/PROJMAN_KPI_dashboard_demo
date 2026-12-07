@@ -3199,6 +3199,12 @@ PLANNED_WIDTH = 0.94
 # A block shorter than this many minutes gets no inline label -- there is no room for text
 # that isn't clipped, and the tooltip carries it instead.
 LABEL_MIN_MINUTES = 25
+# A block shorter than THIS many minutes gets only its one-line label -- a second line fits
+# inside it on paper, but reads as a sliver rather than a line. Tuned by eye rather than
+# computed from pixel height, because the chart's overall height is clamped to 420-1150px
+# (see fig_week_calendar's `layout` below) so px-per-minute isn't constant -- a pixel
+# threshold would drift week to week; a duration cutoff, like LABEL_MIN_MINUTES, won't.
+LABEL_TWO_LINE_MINUTES = 45
 
 
 def _truncate(text, max_chars):
@@ -3210,11 +3216,19 @@ def _truncate(text, max_chars):
     return text[:max(max_chars - 1, 1)].rstrip() + "…"
 
 
-def _calendar_label(row, max_chars):
-    """What a tracked block says on its face: the description if there is one, else what the
-    entry was filed under."""
-    text = str(row.get("description") or "").strip() or str(row.get("project") or "").strip()
-    return _truncate(text or str(row.get("major_task") or "").strip(), max_chars)
+def _calendar_label(row, max_chars, drawn_minutes):
+    """What a tracked block says on its face: the project it's filed under leads, with its
+    description joining as a second line once the block is drawn tall enough to carry one
+    without reading as a sliver. A block with no project falls back to the description alone
+    (today's behaviour for those), and one with neither falls back to its major task."""
+    project = str(row.get("project") or "").strip()
+    description = str(row.get("description") or "").strip()
+    if not project:
+        return _truncate(description or str(row.get("major_task") or "").strip(), max_chars)
+    label = _truncate(project, max_chars)
+    if description and drawn_minutes >= LABEL_TWO_LINE_MINUTES:
+        label += "<br>" + _truncate(description, max_chars)
+    return label
 
 
 def _selection_outline(kinds_ids, selected, base_color, base_width):
@@ -3355,7 +3369,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             # Two lanes already halve the width; past that there is no room for text that
             # would not be clipped, so the label drops out and the tooltip carries it.
             max_chars = int(26 / max(int(row["lanes"]), 1))
-            label = (_calendar_label(row, max_chars)
+            label = (_calendar_label(row, max_chars, drawn)
                      if drawn >= LABEL_MIN_MINUTES and row["lanes"] <= 2 else "")
             # The still-running block is italic rather than a different colour: colour here
             # already means "what this is filed under", and a second meaning for it is
