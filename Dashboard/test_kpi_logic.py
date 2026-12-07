@@ -1,7 +1,8 @@
 """Unit tests for the pure, Streamlit-free decision logic in kpi_data.py, kpi_activity.py and
 kpi_charts.py (also Streamlit-free -- it only takes already-filtered data and builds Plotly
 figures, so its own non-rendering logic, like fig_cv_skill_matrix's eras union, is just as
-testable here).
+testable here), plus the handful of helpers in kpi_gains_editor.py that decide WHAT an editor
+writes before any widget is involved (_parent_carryover, _save_delivered).
 
 Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
 and checks every page still runs, but says nothing about whether any particular number or
@@ -27,6 +28,7 @@ from datetime import datetime, timedelta
 import kpi_activity as ka
 import kpi_charts as kc
 import kpi_data as kd
+import kpi_gains_editor as kge
 
 
 def check(name, got, want):
@@ -1156,6 +1158,178 @@ def test_cv_html_to_pdf_wiring():
     return results
 
 
+
+# --- kpi_gains_editor: what an EVOLVED parent hands down to the child that replaced it ------
+# The "Copy the parent's facts into this row" button (render_reuse_editor) is a one-off
+# snapshot, so everything it decides happens in these two pure helpers -- the widgets only
+# display the result. Two parent shapes matter, and the second is the common one:
+#   - a parent the gains store TRACKS -> its own Reuse row supplies both project lists;
+#   - a parent with no row at all (variant-highlighter-skill) -> only its live tools.xlsx /
+#     ratings Delivered facts, since there is no Reuse row to read lists from.
+# Delivered comes from the live table either way: it is a tools.xlsx column, never a gains
+# one (see kd.TOOL_STATUS_OPTIONS).
+
+def test_parent_carryover():
+    results = []
+
+    overview = pd.DataFrame([
+        {"ID": "SP01", "Project": "Tracked Parent"},
+        {"ID": "SP02", "Project": "Poor Parent"},
+    ])
+    reuse = pd.DataFrame([
+        # A lineage parent sits in the same "Came from" cell as the project ids, exactly as
+        # _save_reuse writes it -- it must NOT be carried down as a grandparent.
+        {"ID": "SP01", "Came from: user projects": "GEN_001, GEN_002, ghost-grandparent",
+         "User projects served: list": "GEN_003"},
+        {"ID": "SP02", "Came from: user projects": "", "User projects served: list": ""},
+    ])
+    tools_df = pd.DataFrame({
+        "Name": ["ghost-untracked-tool", "Tracked Parent"],
+        "Delivered": [True, False],
+        "Delivered to": ["Intake Team -- Example Contact", ""],
+    })
+    goals_df = pd.DataFrame({
+        "Project": ["Poor Parent"], "Delivered": [False], "Delivered to": [""],
+    })
+
+    def carry(tokens):
+        return kge._parent_carryover(tokens, overview, reuse, tools_df, goals_df)
+
+    tracked = carry(["SP01"])
+    results.append(check(
+        "_parent_carryover: a tracked parent hands down its own user projects, both sides",
+        (tracked["projects"], tracked["serves"]), (["GEN_001", "GEN_002"], ["GEN_003"])))
+    results.append(check(
+        "_parent_carryover: a lineage grandparent in the same cell is NOT carried down",
+        "ghost-grandparent" in tracked["projects"], False))
+
+    untracked = carry(["ghost-untracked-tool"])
+    results.append(check(
+        "_parent_carryover: an untracked parent still hands down its live Delivered facts",
+        (untracked["delivered"], untracked["delivered_to"]),
+        (True, "Intake Team -- Example Contact")))
+    results.append(check(
+        "_parent_carryover: an untracked parent has no Reuse row, so no lists to hand down",
+        (untracked["projects"], untracked["serves"]), ([], [])))
+    results.append(check(
+        "_parent_carryover: an untracked parent is named by its own token",
+        untracked["names"], ["ghost-untracked-tool"]))
+
+    results.append(check(
+        "_parent_carryover: a tracked parent's name comes from Overview, not the id",
+        tracked["names"], ["Tracked Parent"]))
+
+    nothing = carry(["SP02"])
+    results.append(check(
+        "_parent_carryover: a parent with nothing recorded hands down nothing",
+        (nothing["projects"], nothing["serves"], nothing["delivered"]), ([], [], False)))
+    results.append(check(
+        "_parent_carryover: a token neither table knows hands down nothing either",
+        carry(["ghost-nowhere"])["delivered"], False))
+
+    both = carry(["SP01", "ghost-untracked-tool"])
+    results.append(check(
+        "_parent_carryover: several parents merge, and the Delivered fact comes from whichever has it",
+        (both["projects"], both["delivered_to"]),
+        (["GEN_001", "GEN_002"], "Intake Team -- Example Contact")))
+
+    # A parent whose "Delivered to" is filled but whose Delivered box was never ticked still
+    # counts as delivered -- the text says so outright.
+    delivered_to_only = pd.DataFrame({
+        "Name": ["ghost-told-not-ticked"], "Delivered": [False], "Delivered to": ["Some Group"],
+    })
+    results.append(check(
+        "_parent_carryover: a 'Delivered to' with the box unticked still counts as Delivered",
+        kge._parent_carryover(["ghost-told-not-ticked"], overview, reuse,
+                               delivered_to_only, goals_df)["delivered"], True))
+
+    return results
+
+
+# --- kpi_gains_editor._save_delivered: the Delivered half of that copy, written on save ----
+# Delivered lives in tools.xlsx / Special_Projects_Ratings.xlsx, not the gains store, so this
+# is the one place an editor on a card writes a LIVE tracker file. Non-destructive by design:
+# Delivered is only ever set True, and the parent's "Delivered to" only fills a cell that is
+# still blank -- a child handed off to someone of its own keeps its own text.
+
+def test_save_delivered():
+    results = []
+
+    tools_df = pd.DataFrame({
+        "Name": ["Child Tool", "Child With Own Owner"],
+        "Delivered": [False, False],
+        "Delivered to": ["", "Its Own Group"],
+    })
+    goals_df = pd.DataFrame({
+        "Project": ["Child Project"], "Delivered": [False], "Delivered to": [""],
+    })
+
+    captured = {}
+    old_save_tools, old_save_goals = kd.save_tools, kd.save_goals
+    old_session_state = getattr(kge.st, "session_state", None)
+    kd.save_tools = lambda df: captured.__setitem__("tools", df)
+    kd.save_goals = lambda df: captured.__setitem__("goals", df)
+    kge.st.session_state = {}  # no ScriptRunContext here; only the grid-key pop touches it
+    try:
+        written = kge._save_delivered("Child Tool", "Parent Group", tools_df, goals_df)
+        tools_out = captured.get("tools")
+        results.append(check("_save_delivered: a tool's row is written to tools.xlsx",
+                             written, "tools.xlsx"))
+        results.append(check(
+            "_save_delivered: the child's Delivered box is ticked and a blank 'Delivered to' filled",
+            tools_out.loc[tools_out["Name"] == "Child Tool",
+                          ["Delivered", "Delivered to"]].to_dict("records"),
+            [{"Delivered": True, "Delivered to": "Parent Group"}]))
+        results.append(check(
+            "_save_delivered: no other row is touched",
+            tools_out.loc[tools_out["Name"] == "Child With Own Owner", "Delivered"].tolist(),
+            [False]))
+
+        captured.clear()
+        kge._save_delivered("Child With Own Owner", "Parent Group", tools_df, goals_df)
+        tools_out = captured["tools"]
+        results.append(check(
+            "_save_delivered: a child's OWN 'Delivered to' is never overwritten by the parent's",
+            tools_out.loc[tools_out["Name"] == "Child With Own Owner",
+                          ["Delivered", "Delivered to"]].to_dict("records"),
+            [{"Delivered": True, "Delivered to": "Its Own Group"}]))
+
+        captured.clear()
+        written = kge._save_delivered("Child Project", "Parent Group", tools_df, goals_df)
+        results.append(check(
+            "_save_delivered: a Special Project's row is written to the ratings sheet instead",
+            (written, "tools" in captured), ("Special_Projects_Ratings.xlsx", False)))
+        goals_out = captured["goals"]
+        results.append(check(
+            "_save_delivered: the Special Project's own row is the one ticked",
+            goals_out.loc[goals_out["Project"] == "Child Project",
+                          ["Delivered", "Delivered to"]].to_dict("records"),
+            [{"Delivered": True, "Delivered to": "Parent Group"}]))
+
+        captured.clear()
+        results.append(check(
+            "_save_delivered: a name neither table knows writes nothing and says so",
+            (kge._save_delivered("ghost-child", "Parent Group", tools_df, goals_df),
+             dict(captured)), (None, {})))
+
+        # The caller only ever passes the parent's text; a parent with no "Delivered to" at
+        # all must still tick the box without writing an empty string over anything.
+        captured.clear()
+        kge._save_delivered("Child With Own Owner", "", tools_df, goals_df)
+        tools_out = captured["tools"]
+        results.append(check(
+            "_save_delivered: an empty 'Delivered to' leaves the existing text alone",
+            tools_out.loc[tools_out["Name"] == "Child With Own Owner",
+                          ["Delivered", "Delivered to"]].to_dict("records"),
+            [{"Delivered": True, "Delivered to": "Its Own Group"}]))
+    finally:
+        kd.save_tools, kd.save_goals = old_save_tools, old_save_goals
+        if old_session_state is not None:
+            kge.st.session_state = old_session_state
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -1175,6 +1349,8 @@ def main():
     all_results += test_load_expected_gains_delivered_is_independent_of_retirement()
     all_results += test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview()
     all_results += test_delivered_still_in_use()
+    all_results += test_parent_carryover()
+    all_results += test_save_delivered()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()
