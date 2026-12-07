@@ -2718,7 +2718,22 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         if node_id in dev_by_id:
             row = dev_by_id[node_id]
             kind = "Special Project" if row["Category"] == "Special Project" else "Tool / AI Skill"
-            return kind, row["state"]
+            # A TRACKED node (its own row in this workbook) still draws HOLLOW when kd's
+            # "retired" column says the LIVE tracker considers it retired (Deprecated,
+            # Active=False, or evolved into something else) -- same treatment an untracked
+            # lineage parent already gets, and for the same reason: its own "state" can read
+            # "In use" purely because something else named it as a parent (_decide_state's
+            # is_parent rule treats spawning a successor as proof of past use, regardless of
+            # current retirement), which reads as actively in use when it no longer is.
+            # "Delivered" is the one exception, EXACTLY the same carve-out `parent_state`
+            # above already makes for an untracked retired parent: it's a simple, independent
+            # fact (a Completed date, or the tool's own Delivered flag) that needs no reuse
+            # inference at all, so it's safe to show filled even retired. See the hover-text
+            # block below for what a hollow TRACKED node says instead of "not tracked in the
+            # gains workbook".
+            retired = row.get("retired", False) and row["state"] != "Delivered"
+            state = None if retired else row["state"]
+            return kind, state
         return parent_info[node_id][1], parent_info[node_id][2]
 
     columns = {}
@@ -2791,14 +2806,21 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         # see this function's own docstring on `parent_status`); this just drops it in rather
         # than assuming it's always a bare "Deprecated"-style word.
         live = (parent_status or {}).get(_norm(node_label(node_id)), "")
-        if tracked:
+        if state:
             detail = f"<br>State: {state_label}"
-        elif state:
-            # Untracked, but filled anyway (see `parent_state` above) -- still say so plainly,
-            # same as a tracked node, and keep whatever else kd knows about it (e.g. an
-            # evolved-into-a-child inference that survives ALONGSIDE being Delivered -- the two
-            # are independent facts, see kd.load_expected_gains' own lineage_parent_status).
-            detail = f"<br>State: {state_label}" + (f"<br>{live}" if live else "")
+            # Untracked but filled anyway (see `parent_state` above) can ALSO carry its own
+            # reason text (e.g. an evolved-into-a-child inference alongside being Delivered --
+            # the two are independent facts, see kd.load_expected_gains' own
+            # lineage_parent_status) -- a tracked node's own State line already says enough.
+            if not tracked and live:
+                detail += f"<br>{live}"
+        elif tracked:
+            # Retired (kd's "retired" column) -- hollow like an untracked parent, but this one
+            # DOES have its own row, so say why rather than "not tracked" (see kd's
+            # "retired_reason", node_kind_state's own comment on why this can happen even
+            # though the node is tracked).
+            retired_reason = dev_by_id[node_id].get("retired_reason", "")
+            detail = f"<br>{retired_reason}" if retired_reason else ""
         else:
             detail = f"<br>{live}" if live else "<br>Not tracked in the gains workbook"
         hover = f"<b>{node_label(node_id)}</b><br>{kind}{detail}"

@@ -311,8 +311,25 @@ def _reuse_coverage(reuse, developments):
 
 # --- What delivers what ------------------------------------------------------------------
 st.subheader("What delivers what", anchor="gains-matrix")
+# Retired/dormant (Deprecated, Active=False, or evolved into something else -- kd.retired,
+# see load_expected_gains' own docstring) are kept OUT of the live grid below by default, same
+# as the Tools page's own "🗃️ Retired" section -- a development that evolved into another
+# should read through its successor instead, not sit here forever just because it still has a
+# (empty) gains-store row. Still on the record, one click away, never deleted.
+#
+# Only the plain "Deprecated" tag (kd.only_deprecated) gets its OWN section below, though --
+# an "Evolved to other tool" development's successor already carries its story (no second
+# record needed), and neither that nor a bare Active=False/evolved-inferred row has anywhere
+# else on this page to point to, so giving them a section would just be empty accounting.
+# They're still excluded from the live grid/editor above like any other retired development --
+# this only decides which retired ones ALSO get a dedicated view of their own.
+developments_shown = developments[~developments["retired"]]
+developments_hidden = developments[developments["retired"] & developments["only_deprecated"]]
+gains_long_shown = gains_long[gains_long["ID"].isin(developments_shown["ID"])]
+gains_long_hidden = gains_long[gains_long["ID"].isin(developments_hidden["ID"])]
+
 st.plotly_chart(
-    kc.fig_gains_matrix(gains_long, developments, STATE_COLORS, gain_columns, gain_groups, GROUP_COLORS),
+    kc.fig_gains_matrix(gains_long_shown, developments_shown, STATE_COLORS, gain_columns, gain_groups, GROUP_COLORS),
     width="stretch",
 )
 st.caption(_insight_caption(gain_summary))
@@ -325,13 +342,20 @@ with st.expander("ℹ️ How these numbers are calculated"):
         f"- The coloured header strip groups the {len(gain_columns)} gains into their 4 themes.\n"
         "- **Totals** sit on both margins -- gain types per development down the right, "
         f"developments per gain along the bottom. Hover a column total for its Delivered / "
-        f"{IN_USE_LABEL} / Potential split."
+        f"{IN_USE_LABEL} / Potential split.\n"
+        "- Retired/dormant developments (Deprecated, marked inactive, or evolved into "
+        "something else) are left out of this grid and its totals -- the plain-Deprecated "
+        "ones get their own section below, 🗃️ Retired / dormant; an evolved-into-something-"
+        "else development has no view here at all, live or retired -- its successor already "
+        "carries the story."
     )
 
 if not READONLY:
     # Directly under the chart it feeds, not in a settings corner: ticking a box here is the
     # same action as adding a dot up there, and the two being adjacent is what makes that
     # obvious without explaining it.
+    state_by_id = dict(zip(developments["ID"], developments["state"]))
+    still_in_use_ids = set(developments.loc[developments["delivered_still_in_use"], "ID"])
     with st.expander("✏️ Edit what delivers what"):
         st.caption("Tick a box and that development claims that gain. **State** is derived "
                    "from live Special Projects / Tools status and can't be set here -- mark a "
@@ -342,16 +366,46 @@ if not READONLY:
             st.error("Couldn't open gains.xlsx to edit — it's open in Excel (or locked by "
                      "OneDrive). Close it and refresh.")
         else:
-            state_by_id = dict(zip(developments["ID"], developments["state"]))
-            still_in_use_ids = set(
-                developments.loc[developments["delivered_still_in_use"], "ID"])
-            kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id, still_in_use_ids)
+            kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id, still_in_use_ids,
+                                     row_ids=set(developments_shown["ID"]))
             st.divider()
             st.markdown("**Add a development**")
             st.caption("Anything on the Tools or Special Projects pages with no row here "
                        "doesn't appear on this page at all. These are the ones missing:")
             kge.render_add_development(
                 kcache.load_gains_sheets(), sorted(unmatched_tools + unmatched_projects))
+
+# Both retired/dormant views sit together, after the live chart/editor pair above rather than
+# interleaved with them -- a reader works through "what's live" first, then "what's retired" as
+# its own, self-contained pair (view, then edit).
+if len(developments_hidden):
+    with st.expander(f"🗃️ Retired / dormant developments ({len(developments_hidden)})",
+                      expanded=False):
+        st.caption("Tagged Deprecated on the Tools / Special Projects page -- left out of the "
+                   "live grid above, same as the Tools page's own Retired section, but still "
+                   "here for the record. A development marked Active=False, tagged 'Evolved "
+                   "to other tool', or only inferred retired from the Reuse sheet's lineage "
+                   "is ALSO left out of the grid above, but has no section of its own here -- "
+                   "an evolved one's successor already carries its story. An '(output)' "
+                   "parent is never treated as retired at all -- only one that was actually "
+                   "replaced.")
+        st.plotly_chart(
+            kc.fig_gains_matrix(gains_long_hidden, developments_hidden, STATE_COLORS,
+                                 gain_columns, gain_groups, GROUP_COLORS),
+            width="stretch",
+        )
+    if not READONLY:
+        with st.expander(f"🗃️ Edit retired / dormant ({len(developments_hidden)})",
+                          expanded=False):
+            try:
+                gains_sheets_retired = kcache.load_gains_sheets()
+            except (FileNotFoundError, PermissionError):
+                st.error("Couldn't open gains.xlsx to edit — it's open in Excel (or locked by "
+                         "OneDrive). Close it and refresh.")
+            else:
+                kge.render_gain_toggles(gains_sheets_retired, gain_columns, state_by_id,
+                                         still_in_use_ids, row_ids=set(developments_hidden["ID"]),
+                                         widget_key_suffix="_retired")
 
 # --- Audience & outputs -------------------------------------------------------------------
 st.subheader("Audience & outputs", anchor="gains-audience")

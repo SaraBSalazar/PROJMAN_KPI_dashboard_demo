@@ -32,6 +32,34 @@ def _clean(value):
     return "" if v in ("", "nan", "None") else v
 
 
+_UNSET = object()  # tells apart "never seeded" from "seeded, and the source is genuinely None"
+
+
+def _clearable_date(container, label, current, key, **kwargs):
+    """A date_input that stays clearable once a date is set -- same Streamlit quirk as Add
+    Data's date_or_none: st.date_input only grows a real × next to the calendar icon when the
+    *Python-side* `value` it's called with is None, so passing the task's actual start/due
+    date there (as render_task_row used to) permanently hides it. `value=None` is passed
+    unconditionally instead, and a real `current` is seeded straight into the widget's own
+    session state -- still shows pre-filled on load, but keeps the × live. Re-seeded only when
+    `current` itself changes (tracked in a shadow "_src" key), so a click on × isn't immediately
+    overwritten back to the old date on the very next rerun it triggers -- and also re-seeded
+    whenever the widget's own key has gone missing from session_state even though `current`
+    hasn't changed: Streamlit drops a widget's session_state entry for any run where that widget
+    isn't instantiated (e.g. switching to another page and back), but "_src" is a plain var, not
+    a widget key, so it survives -- without this extra check the "only reseed if changed" guard
+    would see no change and skip reseeding, leaving the field blank until a full refresh wipes
+    "_src" too."""
+    src_key = f"{key}_src"
+    if key not in st.session_state or st.session_state.get(src_key, _UNSET) != current:
+        if current is not None:
+            st.session_state[key] = current
+        else:
+            st.session_state.pop(key, None)
+        st.session_state[src_key] = current
+    return container.date_input(label, value=None, key=key, **kwargs)
+
+
 def render_card(row):
     st.markdown(f"### {'✅ ' if row.get('_finished') else ''}{row['Project']}")
     st.caption(row["Goal"])
@@ -50,11 +78,19 @@ def render_card(row):
     if status == "Deprecated":
         reason = _clean(row.get("Why deprecated"))
         status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+    elif status == "Evolved to other tool":
+        status_bits.append("🌱 Evolved to other tool")
     delivered_to = _clean(row.get("Delivered to"))
     if delivered_to:
         status_bits.append(f"📦 Delivered to {delivered_to}")
-    elif status == "Delivered":
+    elif bool(row.get("Delivered", False)):
         status_bits.append("📦 Delivered")
+    # "Active" is independent of Status/Delivered (see kd.TOOL_STATUS_OPTIONS' own comment) --
+    # only worth a caption when it's the exception (not active), same as the retirement tag/
+    # Delivered only ever show up here when true.
+    retired = status in kd.TOOL_STATUS_OPTIONS and status != ""
+    if not retired and not bool(row.get("Active", True)):
+        status_bits.append("⏸️ Not active in ADA use")
     if status_bits:
         st.caption(" · ".join(status_bits))
 
@@ -162,18 +198,22 @@ def render_task_row(all_tasks, project_name, task, structure=False):
         # without this the heading kept showing the previous text (or "(untitled task)").
         _rerun()
 
-    start = start_col.date_input(
-        "Planned start", value=start_date, key=f"start_{task['id']}", label_visibility="collapsed",
-        format="DD/MM/YYYY", help="Planned START date (leave empty if not scheduled yet)",
+    start = _clearable_date(
+        start_col, "Planned start", start_date, f"start_{task['id']}", label_visibility="collapsed",
+        format="DD/MM/YYYY",
+        help="Planned START date -- leave empty if not scheduled yet, or click the × next to "
+             "the calendar icon to clear a date already set.",
     )
     if start != start_date:
         task["start"] = start.isoformat() if start else None
         _save_tasks(all_tasks)
         _rerun(charts=True)
 
-    due = date_col.date_input(
-        "Planned finish", value=due_date, key=f"due_{task['id']}", label_visibility="collapsed",
-        format="DD/MM/YYYY", help="Planned FINISH date (leave empty if not scheduled yet)",
+    due = _clearable_date(
+        date_col, "Planned finish", due_date, f"due_{task['id']}", label_visibility="collapsed",
+        format="DD/MM/YYYY",
+        help="Planned FINISH date -- leave empty if not scheduled yet, or click the × next to "
+             "the calendar icon to clear a date already set.",
     )
     if due != due_date:
         task["due"] = due.isoformat() if due else None
@@ -332,21 +372,26 @@ def render_goal_editor(goals_df, row, project_names):
             )
 
             # Status is a SEPARATE axis from "finished"/Completed above, same shape as the
-            # Tools page's own Status: "Deprecated" (superseded, no longer the thing to reach
-            # for -- what it evolved into, if anything, still lives on the Reuse sheet's own
-            # lineage, not here) or "Delivered" (handed off to someone outside this workflow --
-            # who, goes under "Delivered to", which stays editable no matter what Status says).
-            # "Finished"/Completed is what the Gains page actually reads as this project's own
-            # Delivered state (kd._decide_state) -- Status here never feeds that call. The two
-            # axes are independent and every combination is real: a project can be Deprecated
-            # without ever finishing (abandoned/superseded mid-way), finished and only later
-            # marked Deprecated (its result superseded after the fact), or finished with no
-            # Status set at all -- nothing here gates or clears the other.
-            st.caption("Status is separate from \"finished\" above -- Deprecated = superseded, "
-                       "not the thing to reach for anymore; Delivered = handed off to someone "
-                       "outside this workflow, recorded under \"Delivered to\" below, which "
-                       "stays editable no matter what Status says. A project can be Deprecated "
-                       "without ever finishing, or finished and only later marked Deprecated.")
+            # Tools page's own Status: a pure retirement tag -- "Deprecated" (superseded, no
+            # longer the thing to reach for, for whatever reason) or "Evolved to other tool"
+            # (retired specifically because something else took over -- which tool, still lives
+            # on the Reuse sheet's own lineage via the new project's "Grew out of", not here).
+            # Delivered is its own independent flag below, handed off to someone outside this
+            # workflow -- who, goes under "Delivered to", which stays editable no matter what
+            # Status says. "Finished"/Completed is what the Gains page actually reads as this
+            # project's own Delivered state (kd._decide_state) -- Status here never feeds that
+            # call. The axes are all independent and every combination is real: a project can
+            # be Deprecated without ever finishing (abandoned/superseded mid-way), finished and
+            # only later marked Deprecated (its result superseded after the fact), or finished
+            # with no Status set at all -- nothing here gates or clears the other.
+            st.caption("Status is separate from \"finished\" above, and is now a pure retirement "
+                       "tag -- Deprecated = superseded, not the thing to reach for anymore; "
+                       "Evolved to other tool = retired because something else took over (which "
+                       "tool, is recorded on the NEW project/tool's own Reuse & lineage entry, "
+                       "not here). Delivered, below, is independent of this tag entirely -- a "
+                       "project can be handed off externally and *separately* retired "
+                       "internally, or neither, or both. A project can be Deprecated without "
+                       "ever finishing, or finished and only later marked Deprecated.")
             current_status = _clean(row.get("Status"))
             status = st.selectbox(
                 "Status", kd.TOOL_STATUS_OPTIONS,
@@ -358,9 +403,20 @@ def render_goal_editor(goals_df, row, project_names):
                 placeholder="e.g. superseded by X, or no longer needed",
                 disabled=status != "Deprecated",
             )
+            delivered = st.checkbox(
+                "Delivered", value=bool(row.get("Delivered", False)), key=f"gdelivered_{old_name}",
+                help="Handed off to someone outside this workflow -- independent of Status "
+                     "above: a project can be Delivered externally and *separately* retired "
+                     "internally (Deprecated or Evolved to other tool), or neither, or both.",
+            )
             delivered_to = st.text_input(
                 "Delivered to", value=_clean(row.get("Delivered to")), key=f"gdelto_{old_name}",
                 placeholder="who/what group or person it was handed off to",
+            )
+            active = st.checkbox(
+                "Active in ADA use", value=bool(row.get("Active", True)), key=f"gactive_{old_name}",
+                help="Independent of Status above -- a project can be Delivered externally AND "
+                     "still the thing ADA itself keeps reaching for, at the same time.",
             )
 
             st.caption("Star ratings — Development and Impact place the bubble, Visibility sizes it.")
@@ -393,7 +449,9 @@ def render_goal_editor(goals_df, row, project_names):
                     )
                     edited.loc[mask, "Status"] = status
                     edited.loc[mask, "Why deprecated"] = why_deprecated if status == "Deprecated" else ""
+                    edited.loc[mask, "Delivered"] = delivered
                     edited.loc[mask, "Delivered to"] = delivered_to
+                    edited.loc[mask, "Active"] = active
                     for col, value in stars.items():
                         edited.loc[mask, col] = value
                     try:
@@ -593,11 +651,20 @@ else:
                 edit_df, num_rows="dynamic", width="stretch", key="goals_editor",
                 column_config={
                     "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+                    "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
                     "Delivered to": st.column_config.TextColumn("Delivered to"),
                     "Why deprecated": st.column_config.TextColumn("Why deprecated"),
+                    "Active": st.column_config.CheckboxColumn("Active", default=True),
                 },
             )
             if st.button("💾 Save changes to Special_Projects_Ratings.xlsx"):
+                # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet
+                # -- give it one right away, same as every pre-existing project now has (see
+                # pages/9_Data_Health.py's backfill), so this gap can't reopen one project at a time.
+                old_names = set(goals_df["Project"].astype(str).str.strip())
+                new_names = [
+                    n for n in edited["Project"].astype(str).str.strip() if n and n not in old_names
+                ]
                 try:
                     kd.save_goals(edited)
                 except PermissionError:
@@ -605,5 +672,12 @@ else:
                              "locked by OneDrive). Close it and click Save again; your edits are "
                              "still in the table above.")
                 else:
+                    for name in new_names:
+                        try:
+                            kge.add_development(name, "Special Project", "", "", "")
+                        except PermissionError:
+                            st.warning(f"Ratings saved, but couldn't add \"{name}\" to gains.xlsx "
+                                       "-- it's open in Excel (or locked by OneDrive). Add it from "
+                                       "the card's Reuse & lineage section once it's closed.")
                     st.success("Saved. Reloading...")
                     st.rerun()

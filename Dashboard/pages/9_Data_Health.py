@@ -10,6 +10,7 @@ import streamlit as st
 import kpi_cache as kcache
 import kpi_charts as kc
 import kpi_data as kd
+import kpi_gains_editor as kge
 import kpi_style as ks
 from kpi_style import anchor, page_nav
 
@@ -19,6 +20,7 @@ ks.inject(dark=st.context.theme.type == "dark")
 
 if st.query_params.get("readonly") is not None:
     st.session_state["readonly"] = st.query_params.get("readonly") in ("1", "true", "yes", "True")
+READONLY = st.session_state.get("readonly", False)
 
 ks.header("Data Health",
           "Every data-quality flag the other pages compute, gathered in one place — what's "
@@ -160,3 +162,31 @@ else:
         "assign the gain column(s) a group.",
         "Nothing missing or unassigned in the gains workbook.",
     )
+
+    # "rowless" is the COMPLETE list (unmatched_tools/unmatched_projects above already drop
+    # Deprecated/Active=False/evolved ones, since those have nothing left to nag about) -- this
+    # button is for giving EVERY tool/Special Project a row, including those, so each one can
+    # at least hold its own Reuse & lineage data if it's ever worth recording.
+    rowless = list(gains_data["rowless_tools"]) + list(gains_data["rowless_projects"])
+    if rowless and not READONLY:
+        st.caption(f"{len(rowless)} tool{'s' if len(rowless) != 1 else ''}/Special "
+                   f"Project{'s' if len(rowless) != 1 else ''} with no gains-store row at all "
+                   f"(nagged above or not): " + ", ".join(rowless))
+        if st.button("➕ Add a gains-store row for all of these"):
+            failed = []
+            for name in gains_data["rowless_tools"]:
+                try:
+                    kge.add_development(name, "Tools", "", "", "")
+                except PermissionError:
+                    failed.append(name)
+            for name in gains_data["rowless_projects"]:
+                try:
+                    kge.add_development(name, "Special Project", "", "", "")
+                except PermissionError:
+                    failed.append(name)
+            if failed:
+                st.warning("gains.xlsx is open in Excel (or locked by OneDrive) -- couldn't add: "
+                           + ", ".join(failed))
+            else:
+                st.success("Done. Reloading...")
+            st.rerun()

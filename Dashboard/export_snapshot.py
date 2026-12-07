@@ -709,11 +709,12 @@ def tools_panel(tl_palette):
         body.append(note("No tools inventoried yet (or tools.xlsx was locked while exporting)."))
         return panel("tools", "".join(body))
 
-    # A deprecated tool is still on record, but no longer counted as one of "what's built
-    # and in use" -- same split as the live Tools page (3_Tools.py).
-    is_deprecated = tools_df["Status"].astype(str).str.strip() == "Deprecated"
-    active_tools = tools_df[~is_deprecated]
-    deprecated_tools = tools_df[is_deprecated]
+    # A retired tool (Deprecated or Evolved to other tool) is still on record, but no longer
+    # counted as one of "what's built and in use" -- same split as the live Tools page
+    # (3_Tools.py).
+    is_retired = tools_df["Status"].astype(str).str.strip().isin(kd.TOOL_STATUS_OPTIONS[1:])
+    active_tools = tools_df[~is_retired]
+    deprecated_tools = tools_df[is_retired]
 
     n_ai = int(active_tools["Type of tool"].astype(str).str.contains("AI Skill", case=False, na=False).sum())
     body.append(tiles(
@@ -747,13 +748,15 @@ def tools_panel(tl_palette):
     body.append(f'<div class="cards">{"".join(cards)}</div>')
 
     if len(deprecated_tools):
-        body.append(note(f"<strong>Deprecated ({len(deprecated_tools)})</strong> — no longer the thing "
+        body.append(note(f"<strong>Retired ({len(deprecated_tools)})</strong> — no longer the thing "
                          "to reach for, for whatever reason, kept here for the record rather "
                          "than deleted."))
         dep_cards = []
         for _, row in deprecated_tools.iterrows():
-            reason = esc(row["Why deprecated"])
-            reason_html = f'<p class="meta">🗃️ Deprecated — {reason}</p>' if reason else '<p class="meta">🗃️ Deprecated</p>'
+            status_text = str(row["Status"]).strip()
+            label = "🌱 Evolved to other tool" if status_text == "Evolved to other tool" else "🗃️ Deprecated"
+            reason = esc(row["Why deprecated"]) if status_text == "Deprecated" else ""
+            reason_html = f'<p class="meta">{label} — {reason}</p>' if reason else f'<p class="meta">{label}</p>'
             meta = " · ".join(p for p in (
                 esc(row["Type of tool"]),
                 f"built in {esc(row['Built in'])}" if esc(row["Built in"]) else "",

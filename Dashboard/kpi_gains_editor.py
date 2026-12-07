@@ -103,10 +103,32 @@ def _parent_options(overview, tools_df, exclude_id):
 
 def _labels_for(tokens, options):
     """Pre-select the multiselect: the labels whose token is already in the cell. A token with
-    no option (a project id since removed from the tracker, a typo from the Excel days) is
-    carried through as its own label so saving doesn't silently delete it."""
+    no option at all (a project id since removed from the tracker, a typo from the Excel days)
+    is carried through as its own label so saving doesn't silently delete it -- except
+    st.multiselect requires every `default` to be a real option, so that fallback only works
+    for a token nothing below can resolve.
+
+    A lineage-parent token can also be a STALE bare name: _parent_options only offers a tracked
+    development under its id-based option (f"{name} · {id}"), never its bare name, the moment it
+    gains its own gains-store row -- but a child recorded under the OLD "not tracked here" option
+    still has that bare name sitting in its own "Came from" cell (e.g. a tool referenced as a
+    lineage parent long before someone ran "Add a gains-store row for all of these" on it).
+    Resolved here by matching the token's name variants against every development option's own
+    display name, so the pre-selection still lands on the (now id-based) option instead of a
+    bogus label st.multiselect would reject outright. Saving afterwards writes the resolved
+    token back, which is what self-heals the cell -- no direct Data/ edit needed."""
     by_token = {v: k for k, v in options.items()}
-    return [by_token.get(t, t) for t in tokens]
+    by_name_variant = {}
+    for label, token in options.items():
+        if kd._USER_PROJECT_ID_RE.match(str(token)):
+            continue  # a project id has no "name" of its own worth aliasing
+        display_name = label.rsplit("  ·  ", 1)[0]
+        for variant in kd._name_variants(display_name):
+            by_name_variant.setdefault(variant, label)
+    return [
+        by_token.get(t) or by_name_variant.get(kd._norm_name(t)) or t
+        for t in tokens
+    ]
 
 
 def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
@@ -277,7 +299,8 @@ def render_reuse_editor(name, key_prefix, readonly=False):
 
 # --- The Gains page's own grid and tables --------------------------------------------------
 
-def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=frozenset()):
+def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=frozenset(),
+                         row_ids=None, widget_key_suffix=""):
     """Developments x gain types as a checkbox grid, plus the form that adds a development.
 
     This is the editable face of exactly what "What delivers what" draws: tick a box and a dot
@@ -286,8 +309,16 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
 
     `still_in_use_ids` is the set of development ids for which kd._delivered_still_in_use is
     True -- appended as plain text onto the State label (" · still in use"), never a new state
-    or colour of its own; see that function's own docstring for why."""
-    gains = sheets["Gains"]
+    or colour of its own; see that function's own docstring for why.
+
+    `row_ids`, when given, shows only those development ids (the Gains & Outputs page's
+    retired/dormant filter calling this twice -- the live grid, then a separate collapsed
+    "🗃️ Retired / dormant" one) -- saving still writes back against the FULL sheet, matched by
+    ID, so the rows this call doesn't show are never touched. `widget_key_suffix` keeps the
+    two calls' Streamlit widget keys apart."""
+    gains_full = sheets["Gains"]
+    gains = gains_full[gains_full["ID"].isin(row_ids)].reset_index(drop=True) \
+        if row_ids is not None else gains_full
     display = pd.DataFrame({
         "Development": [_clean(v) for v in gains["Project"]],
         "State": [
@@ -300,7 +331,7 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
         display[gain] = [_clean(v).lower() == "x" for v in gains.get(gain, "")]
 
     edited = st.data_editor(
-        display, hide_index=True, width="stretch", key="gain_toggles",
+        display, hide_index=True, width="stretch", key=f"gain_toggles{widget_key_suffix}",
         disabled=["Development", "State"],
         column_config={
             "Development": st.column_config.TextColumn("Development / tool", width="medium"),
@@ -309,10 +340,14 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
             **{g: st.column_config.CheckboxColumn(g, width="small") for g in gain_columns},
         },
     )
-    if st.button("💾 Save gains", key="save_gain_toggles"):
-        out = sheets["Gains"].copy()
+    if st.button("💾 Save gains", key=f"save_gain_toggles{widget_key_suffix}"):
+        out = gains_full.copy()
+        pos_by_id = {dev_id: pos for pos, dev_id in enumerate(out["ID"])}
         for gain in gain_columns:
-            out[gain] = ["x" if bool(v) else "" for v in edited[gain]]
+            col = out[gain].tolist()
+            for i, dev_id in enumerate(gains["ID"]):
+                col[pos_by_id[dev_id]] = "x" if bool(edited[gain].iloc[i]) else ""
+            out[gain] = col
         sheets["Gains"] = out
         try:
             kd.save_gains_sheets(sheets)

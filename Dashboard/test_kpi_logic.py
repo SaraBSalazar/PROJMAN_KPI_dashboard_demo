@@ -62,11 +62,11 @@ def test_decide_state():
     results.append(check("decide_state: is_parent alone -> In use/status",
                           state, ("In use", "status")))
 
-    # Trigger 3: a matched Tool whose live Status isn't Deprecated.
+    # Trigger 3: a matched Tool whose live Status isn't a retirement tag.
     state = kd._decide_state("Tools", "ToolX", "Unclear",
-                              goals_by_name=None, tools_by_name={"toolx": "active"},
+                              goals_by_name=None, tools_by_name={"toolx": ""},
                               served_ids=[], is_parent=False)
-    results.append(check("decide_state: live Tool, not deprecated -> In use/tools",
+    results.append(check("decide_state: live Tool, not retired -> In use/tools",
                           state, ("In use", "tools")))
 
     # Same tool match, but Deprecated: none of the three triggers fire -> Potential.
@@ -76,14 +76,33 @@ def test_decide_state():
     results.append(check("decide_state: deprecated Tool, nothing else -> Potential/tools",
                           state, ("Potential", "tools")))
 
-    # A Tool whose live Status is "Delivered" -- handed off to someone outside this workflow --
-    # reaches Delivered directly through the tools_by_name match, same as a finished Special
-    # Project does through goals_by_name. "Delivered to" (who) plays no part in this decision
-    # at all (see _decide_state's own docstring); only the Status word itself does.
-    state = kd._decide_state("Tools", "DeliveredTool", "Unclear",
-                              goals_by_name=None, tools_by_name={"deliveredtool": "delivered"},
+    # The other retirement tag reads exactly the same way -- "Evolved to other tool" is just
+    # as much a retirement as "Deprecated" for this call.
+    state = kd._decide_state("Tools", "EvolvedTool", "Unclear",
+                              goals_by_name=None, tools_by_name={"evolvedtool": "evolved to other tool"},
                               served_ids=[], is_parent=False)
-    results.append(check("decide_state: live Tool, Delivered -> Delivered/tools",
+    results.append(check("decide_state: evolved-tagged Tool, nothing else -> Potential/tools",
+                          state, ("Potential", "tools")))
+
+    # Delivered is now an independent flag (tools_delivered_by_name), not a Status word -- a
+    # Tool whose own flag is True reaches Delivered directly through the tools_by_name match,
+    # same as a finished Special Project does through goals_by_name. "Delivered to" (who) plays
+    # no part in this decision at all (see _decide_state's own docstring); only the flag does.
+    state = kd._decide_state("Tools", "DeliveredTool", "Unclear",
+                              goals_by_name=None, tools_by_name={"deliveredtool": ""},
+                              served_ids=[], is_parent=False,
+                              tools_delivered_by_name={"deliveredtool": True})
+    results.append(check("decide_state: live Tool, Delivered flag True -> Delivered/tools",
+                          state, ("Delivered", "tools")))
+
+    # Delivered and the retirement tag are independent: a Tool can be BOTH Deprecated
+    # internally AND have its Delivered flag True (handed off externally) at once --
+    # Delivered still wins the return outright, same as it always has.
+    state = kd._decide_state("Tools", "DeliveredAndDeprecated", "Unclear",
+                              goals_by_name=None, tools_by_name={"deliveredanddeprecated": "deprecated"},
+                              served_ids=[], is_parent=False,
+                              tools_delivered_by_name={"deliveredanddeprecated": True})
+    results.append(check("decide_state: Delivered flag True AND Deprecated tag -> Delivered/tools",
                           state, ("Delivered", "tools")))
 
     # Nothing matches any live table, and the Status column doesn't say anything useful
@@ -676,12 +695,13 @@ def test_load_expected_gains_evolved_parent_counts_as_deprecated():
     return results
 
 
-# --- load_expected_gains: "Delivered" (handed off externally) is independent of retirement --
-# a lineage parent can be BOTH evolved-into-a-child (still inferred as retired) AND delivered
-# to someone outside this workflow at the same time -- the same shape as Request Triage Tool
-# (believed to have evolved into Template Library, and separately delivered to its own
-# external recipient). Also covers Special Projects' own Status column now getting the same
-# explicit-Deprecated treatment tools.xlsx's always has. -------------------------------------
+# --- load_expected_gains: the independent Delivered flag (handed off externally) is
+# independent of the retirement tag -- a lineage parent can be BOTH evolved-into-a-child (still
+# inferred as retired) AND delivered to someone outside this workflow at the same time -- the
+# same shape as Request Triage Tool (believed to have evolved into Template Library, and
+# separately delivered to its own external recipient). Also covers Special Projects' own Status
+# column now getting the same explicit-retirement-tag treatment tools.xlsx's always has, and
+# the NEW "Evolved to other tool" tag read directly (not just inferred from lineage). ---------
 
 def test_load_expected_gains_delivered_is_independent_of_retirement():
     results = []
@@ -689,15 +709,18 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
     overview_rows = [
         {"ID": "SP01", "Project": "Child Dev A"},   # came from an evolved + Delivered tool
         {"ID": "SP02", "Project": "Child Dev B"},   # came from a Deprecated Special Project
+        {"ID": "SP03", "Project": "Child Dev C"},   # came from an explicitly Evolved-tagged tool
     ]
     came_from_by_id = {
         "SP01": "ghost-tool-evolved-delivered",
         "SP02": "ghost-sp-deprecated",
+        "SP03": "ghost-tool-tagged-evolved",
     }
     tools_df = pd.DataFrame({
-        "Name": ["ghost-tool-evolved-delivered"],
-        "Status": ["Delivered"],
-        "Delivered to": ["Intake Team -- Example Contact"],
+        "Name": ["ghost-tool-evolved-delivered", "ghost-tool-tagged-evolved"],
+        "Status": ["", "Evolved to other tool"],
+        "Delivered": [True, False],
+        "Delivered to": ["Intake Team -- Example Contact", ""],
     })
     goals_df = pd.DataFrame({
         "Project": ["ghost-sp-deprecated"],
@@ -716,19 +739,20 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
         finally:
             kd.GAINS_PATH = old_path
 
-    # The evolved-into inference survives even though the tool's own Status is "Delivered",
-    # not Deprecated -- "Delivered" never counts as a retirement reason -- and the independent
-    # "Delivered to" fact is appended onto it rather than replacing it.
+    # The evolved-into inference survives even though the tool's own Delivered flag is True,
+    # with Status left blank -- Delivered never counts as a retirement reason -- and the
+    # independent "Delivered to" fact is appended onto it rather than replacing it.
     results.append(check(
         "load_expected_gains: Delivered tool that also evolved keeps the evolved inference",
         result["lineage_parent_status"].get("ghost-tool-evolved-delivered"),
         "Evolved into Child Dev A -- treated as retired · Delivered to Intake Team -- Example Contact"))
 
-    # And it's still flagged as needing a gains row -- unlike a blank Status, an explicit
-    # "Delivered" is a real, active status that does not exempt it from unmatched_tools.
+    # And it's exempt from unmatched_tools despite its Delivered flag -- having evolved into
+    # something else is enough on its own; there's nothing left to track going forward
+    # regardless of what else is independently true about the tool.
     results.append(check(
-        "load_expected_gains: Delivered tool (non-blank Status) still counts as unmatched",
-        "ghost-tool-evolved-delivered" in result["unmatched_tools"], True))
+        "load_expected_gains: Delivered tool that also evolved is exempt from unmatched_tools",
+        "ghost-tool-evolved-delivered" in result["unmatched_tools"], False))
 
     # A Special Project's own explicit Deprecated gets the same lineage_parent_status
     # treatment a Tool's always has, and the same unmatched_projects exemption.
@@ -740,10 +764,22 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
         "load_expected_gains: explicit Deprecated Special Project is exempt from unmatched_projects",
         "ghost-sp-deprecated" in result["unmatched_projects"], False))
 
+    # A tool tagged "Evolved to other tool" directly (the new retirement tag) reads just like
+    # an explicit Deprecated -- its own text, and the same unmatched_tools exemption -- with no
+    # need for the lineage-inference fallback at all (that fallback is only for a parent
+    # nobody tagged by hand).
+    results.append(check(
+        "load_expected_gains: explicit Evolved-to-other-tool tag gets its own lineage_parent_status",
+        result["lineage_parent_status"].get("ghost-tool-tagged-evolved"),
+        "Evolved to another tool -- see the Tools page for why"))
+    results.append(check(
+        "load_expected_gains: explicit Evolved-to-other-tool tag is exempt from unmatched_tools",
+        "ghost-tool-tagged-evolved" in result["unmatched_tools"], False))
+
     # "lineage_parent_state" is what lets the lineage chart FILL an untracked node instead of
-    # leaving it hollow -- only ever for "Delivered" (a plain-enough fact to trust with no
-    # reuse computation at all). "Deprecated" stays hollow, same as always, so it must NOT
-    # appear in this dict.
+    # leaving it hollow -- only ever when the independent Delivered flag is True (a plain-enough
+    # fact to trust with no reuse computation at all). A retirement tag is NOT in here -- that
+    # stays hollow, same as always, so it must NOT appear in this dict.
     results.append(check(
         "load_expected_gains: Delivered tool gets a lineage_parent_state of Delivered",
         result["lineage_parent_state"].get("ghost-tool-evolved-delivered"), "Delivered"))

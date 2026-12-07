@@ -28,27 +28,33 @@ def _clean(value):
 
 
 def render_tool_card(row, faded=False):
-    """`faded=True` (the Deprecated section) grays the whole card out via markdown's :gray[]
-    rather than real CSS opacity -- Streamlit widgets can't be wrapped in an injected <div>
-    across multiple st calls, so this is the robust way to make a card read as secondary."""
+    """`faded=True` (the Deprecated/Evolved section) grays the whole card out via markdown's
+    :gray[] rather than real CSS opacity -- Streamlit widgets can't be wrapped in an injected
+    <div> across multiple st calls, so this is the robust way to make a card read as secondary."""
     status = _clean(row["Status"])
-    deprecated = status == "Deprecated"
+    retired = status in kd.TOOL_STATUS_OPTIONS and status != ""
     name = _clean(row["Name"])
     title = f"### {name}" if not faded else f"### :gray[{name}]"
     st.markdown(title)
-    # "Delivered to" is shown independently of Status -- a tool can be handed off to someone
-    # externally regardless of whether Status itself got set to "Delivered" (it might instead
-    # be blank, or even "Deprecated" if it was also superseded internally; see
-    # kd.TOOL_STATUS_OPTIONS' own comment) -- so this never gates on `status == "Delivered"`.
+    # "Delivered to"/the independent Delivered flag are shown regardless of Status -- a tool
+    # can be handed off to someone externally and *separately* retired internally (or neither,
+    # or both; see kd.TOOL_STATUS_OPTIONS' own comment) -- so neither ever gates on `status`.
     status_bits = []
-    if deprecated:
+    if status == "Deprecated":
         reason = _clean(row["Why deprecated"])
         status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+    elif status == "Evolved to other tool":
+        status_bits.append("🌱 Evolved to other tool")
     delivered_to = _clean(row["Delivered to"])
     if delivered_to:
         status_bits.append(f"📦 Delivered to {delivered_to}")
-    elif status == "Delivered":
+    elif bool(row.get("Delivered", False)):
         status_bits.append("📦 Delivered")
+    # "Active" is independent of Status/Delivered (see TOOL_STATUS_OPTIONS' own comment) --
+    # only worth a caption when it's the exception (not active), same as the retirement tag/
+    # Delivered only ever show up here when true.
+    if not retired and not bool(row.get("Active", True)):
+        status_bits.append("⏸️ Not active in ADA use")
     if status_bits:
         st.caption(" · ".join(status_bits))
 
@@ -129,13 +135,14 @@ def render_tool_editor(tools_df, row):
                      "Excel (tab-separated), or type a row by hand with ' | ' between columns, "
                      "e.g. 'GitHub repo + push | project template + git, on the cluster | No'.",
             )
-            st.caption("Deprecated = still on record, but not the thing to reach for anymore -- "
-                       "it moves to its own (faded) section below instead of the gallery/overview. "
-                       "Delivered = handed off to someone outside this workflow -- who, goes under "
-                       "\"Delivered to\" below, which stays editable no matter what Status says: a "
-                       "tool can be delivered externally and *separately* superseded internally by "
-                       "something else entirely (so it could be \"Delivered to\" X while Status "
-                       "here still reads Deprecated, or blank, or Delivered itself).")
+            st.caption("Status is a pure retirement tag -- Deprecated = still on record, but not "
+                       "the thing to reach for anymore, for whatever reason; Evolved to other "
+                       "tool = retired specifically because something else took over (which "
+                       "tool, is recorded on the NEW tool's own Reuse & lineage entry below, via "
+                       "\"Grew out of\" -- not here). Either tag moves this card to its own "
+                       "(faded) section below instead of the gallery/overview. Delivered, right "
+                       "below, is independent of this tag entirely -- a tool can be handed off "
+                       "externally and *separately* retired internally, or neither, or both.")
             current_status = _clean(row["Status"])
             status = st.selectbox(
                 "Status", kd.TOOL_STATUS_OPTIONS,
@@ -147,9 +154,20 @@ def render_tool_editor(tools_df, row):
                 placeholder="e.g. integrated into Template Library, or no longer needed",
                 disabled=status != "Deprecated",
             )
+            delivered = st.checkbox(
+                "Delivered", value=bool(row.get("Delivered", False)), key=f"tdelivered_{key}",
+                help="Handed off to someone outside this workflow -- independent of Status "
+                     "above: a tool can be Delivered externally and *separately* retired "
+                     "internally (Deprecated or Evolved to other tool), or neither, or both.",
+            )
             delivered_to = st.text_input(
                 "Delivered to", value=_clean(row["Delivered to"]), key=f"tdelto_{key}",
                 placeholder="who/what group or person it was handed off to, e.g. Intake Team -- Example Contact",
+            )
+            active = st.checkbox(
+                "Active in ADA use", value=bool(row.get("Active", True)), key=f"tactive_{key}",
+                help="Independent of Status above -- a tool can be Delivered externally AND "
+                     "still the thing ADA itself keeps reaching for, at the same time.",
             )
 
             if st.form_submit_button("💾 Save tool"):
@@ -168,7 +186,9 @@ def render_tool_editor(tools_df, row):
                                        ("Limitations", limitations), ("Future gain", future_gain),
                                        ("Status", status),
                                        ("Why deprecated", why_deprecated if status == "Deprecated" else ""),
+                                       ("Delivered", delivered),
                                        ("Delivered to", delivered_to),
+                                       ("Active", active),
                                        ("Steps", steps)):
                         edited.loc[mask, col] = value
                     try:
@@ -201,14 +221,15 @@ except PermissionError:
 if not len(tools_df):
     st.info("tools.xlsx has no rows yet — add your first tool below.")
 else:
-    is_deprecated = tools_df["Status"].astype(str).str.strip() == "Deprecated"
-    active_tools = tools_df[~is_deprecated]
-    deprecated_tools = tools_df[is_deprecated]
+    is_retired = tools_df["Status"].astype(str).str.strip().isin(kd.TOOL_STATUS_OPTIONS[1:])
+    active_tools = tools_df[~is_retired]
+    retired_tools = tools_df[is_retired]
 
     # --- Overview: headline numbers + breakdown charts --------------------------------------
-    # Deprecated tools are still on record (full table, editable), but a retired tool isn't
-    # part of "what's built and in use" -- the overview/gallery count and chart only active
-    # ones, the same way a closed project drops out of the turnaround page's live figures.
+    # Retired tools (Deprecated or Evolved to other tool) are still on record (full table,
+    # editable), but a retired tool isn't part of "what's built and in use" -- the overview/
+    # gallery count and chart only active ones, the same way a closed project drops out of the
+    # turnaround page's live figures.
     anchor("tools-overview")
     types = active_tools["Type of tool"].astype(str).str.strip()
     n_ai_skills = int(types.str.contains("AI Skill", case=False, na=False).sum())
@@ -216,7 +237,7 @@ else:
     latest_period = max((v for v in built_vals if v), default="")
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Tools built", len(active_tools),
-              delta=f"{len(deprecated_tools)} deprecated" if len(deprecated_tools) else None,
+              delta=f"{len(retired_tools)} retired" if len(retired_tools) else None,
               delta_color="off")
     m2.metric("AI Skills", n_ai_skills)
     m3.metric("Tool types", int(types.replace("", pd.NA).nunique(dropna=True)))
@@ -262,13 +283,13 @@ else:
                     render_tool_editor(tools_df, row)
                     kge.render_reuse_editor(_clean(row["Name"]), f"tool{i}", READONLY)
 
-    # --- Deprecated: same full card, just faded, and out of the counts/charts above ---------
-    if len(deprecated_tools):
-        with st.expander(f"🗃️ Deprecated ({len(deprecated_tools)})", expanded=False):
+    # --- Retired: same full card, just faded, and out of the counts/charts above ------------
+    if len(retired_tools):
+        with st.expander(f"🗃️ Retired ({len(retired_tools)})", expanded=False):
             st.caption("No longer the thing to reach for, for whatever reason — kept here "
                        "for the record rather than deleted.")
             dep_cols = st.columns(2)
-            for i, (_, row) in enumerate(deprecated_tools.iterrows()):
+            for i, (_, row) in enumerate(retired_tools.iterrows()):
                 with dep_cols[i % 2]:
                     with st.container(border=True):
                         render_tool_card(row, faded=True)
@@ -288,16 +309,32 @@ else:
             "Name": st.column_config.TextColumn("Name", required=True),
             "Description": st.column_config.TextColumn("Description", width="large"),
             "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+            "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
             "Delivered to": st.column_config.TextColumn("Delivered to"),
             "Why deprecated": st.column_config.TextColumn("Why deprecated"),
+            "Active": st.column_config.CheckboxColumn("Active", default=True),
         },
     )
     if st.button("💾 Save changes to tools.xlsx"):
+        # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet -- give
+        # it one right away, same as every pre-existing tool now has (see pages/9_Data_Health.py's
+        # backfill), so this gap can't reopen one new tool at a time.
+        old_names = set(tools_df["Name"].astype(str).str.strip())
+        new_names = [
+            n for n in edited["Name"].astype(str).str.strip() if n and n not in old_names
+        ]
         try:
             kd.save_tools(edited)
         except PermissionError:
             st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
                      "Close it and click Save again; your edits are still in the table above.")
         else:
+            for name in new_names:
+                try:
+                    kge.add_development(name, "Tools", "", "", "")
+                except PermissionError:
+                    st.warning(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
+                               "it's open in Excel (or locked by OneDrive). Add it from the "
+                               "card's Reuse & lineage section once it's closed.")
             st.success("Saved. Reloading...")
             st.rerun()

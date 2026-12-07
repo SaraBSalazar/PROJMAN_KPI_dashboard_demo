@@ -73,11 +73,18 @@ def date_or_none(container, label, current, key):
     on every rerun this page's own cache sees as changed, so a date edited directly in Excel
     while this form sits open must win here too, instead of the widget silently going on
     showing whatever was on screen when the key was first created -- which Save would then
-    write straight back out, quietly undoing the Excel edit."""
+    write straight back out, quietly undoing the Excel edit.
+
+    Also re-seeded whenever the widget's own key has gone missing from session_state even
+    though `current` hasn't changed: Streamlit drops a widget's session_state entry for any
+    run where that widget isn't instantiated (e.g. navigating to another page and back), but
+    the shadow "_src" key is a plain var, not a widget key, so it survives -- without this
+    extra check the "only reseed if current changed" guard would see no change and skip
+    reseeding, leaving the field blank until a full browser refresh wipes "_src" too."""
     state_key = f"{key}_date"
     src_key = f"{state_key}_src"
     current_date = current.date() if pd.notna(current) else None
-    if st.session_state.get(src_key, _UNSET) != current_date:
+    if state_key not in st.session_state or st.session_state.get(src_key, _UNSET) != current_date:
         if current_date is not None:
             st.session_state[state_key] = current_date
         else:
