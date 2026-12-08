@@ -1435,7 +1435,10 @@ GAIN_ADA_OUTPUT_LEVELS = frozenset({"Internal ADA", "Internal Worker"})
 # reaches NEW people) is recognized ahead of time should one ever be added as its own column.
 GAIN_GROUPS = {
     "Faster project completion": "Efficiency",
-    "Internal management": "Efficiency",
+    "Project Management": "Efficiency",
+    "Internal management": "Efficiency",  # the column's old name, before its rename -- kept
+    # so an older copy of the workbook still groups correctly, same reason "Training &
+    # capability building" stays below after ITS own split/rename.
     "Training & capability building": "Capability",  # the column's old name; kept so an
     # older copy of the workbook still groups correctly.
     "User capacitation": "Capability",   # the live column: handing users a tool/dashboard that
