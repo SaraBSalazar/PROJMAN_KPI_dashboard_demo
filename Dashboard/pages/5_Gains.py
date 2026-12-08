@@ -101,16 +101,6 @@ _live_devs = developments[~developments["retired"]]
 n_delivered = int((_live_devs["state"] == "Delivered").sum())
 n_in_use = int((_live_devs["state"] == "In use").sum())
 n_potential = int((_live_devs["state"] == "Potential").sum())
-n_gain_types = len(gain_summary)
-# Discounts the same two populations reuse_coverage discounts (retired, constant-use): a
-# gain type only ever "x"-marked by a retired or constant-use development doesn't count as
-# touched here. The "of {n_gain_types}" total itself is unaffected -- it's a count of gain
-# CATEGORIES (Gains-sheet columns), not developments, so there's nothing development-shaped
-# to discount from it.
-_discounted_ids = set(developments.loc[developments["retired"] | developments["constant_use"], "ID"])
-_countable_gains_long = gains_long[~gains_long["ID"].isin(_discounted_ids)]
-_touched_gains = set(_countable_gains_long.loc[_countable_gains_long["active"], "Gain"])
-n_untouched = int((~gain_summary["Gain"].isin(_touched_gains)).sum())
 # "Built out of real user projects": x = how many (non-retired) developments have a typed
 # Came-from count at all, y = how many DISTINCT real user projects that actually names --
 # only the rows that list ids (not just a bare number) can contribute to y, same split
@@ -126,6 +116,14 @@ n_projects_benefited = len({p for ids in _reuse_nr["serves_project_ids"] for p i
 n_external = int(developments["External users"].sum())
 n_market = int(developments["Market-equivalent value"].sum())
 n_constant_use = int(developments["constant_use"].sum())
+# Same shape as audience_coverage's own "{n_flagged} of {n_total} developments carry at least
+# one flag" below -- a development-axis count over the SAME _live_devs population, not a
+# gain-type/column count (this used to read "X of {n_gain_types}", which looked like a
+# matrix-gap count but was actually counting Gains-sheet COLUMNS -- confusing enough that
+# it's worth keeping the two "X of N developments" cards on this page directly comparable
+# instead).
+_marked_ids = set(gains_long["ID"])
+n_gainless = int((~_live_devs["ID"].isin(_marked_ids)).sum())
 
 # Every tile below gets a `help` tooltip (the small "?" circle next to its label) spelling
 # out exactly what it counts and, where two tiles could otherwise look like they disagree,
@@ -166,19 +164,16 @@ r2[1].metric("Projects that benefited from tools", n_projects_benefited,
 r2[2].metric("Constant use (Project Management)", n_constant_use,
               help="Developments used daily / by everyone rather than tied to a countable "
                    "project -- counted in 'Developments' above (still real, active work), "
-                   "but excluded from the three Reuse-shaped counts here and from 'Gains "
-                   "with nothing delivered yet' below, since neither question is answerable "
-                   "for something uncountable by design.")
+                   "but excluded from the three Reuse-shaped counts here, since that "
+                   "question isn't answerable for something uncountable by design.")
 
 # Gaps & potential: what's still unaccounted for, and the audience/value upside.
 r3 = st.columns(3)
-r3[0].metric("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}",
-              help=f"{n_gain_types} is the number of GAIN TYPES on the Gains sheet (e.g. "
-                   f"Training, Publication, Automation) -- a column count, unrelated to how "
-                   f"many developments there are. A gain type counts as 'touched' only from "
-                   f"a Delivered/In-use development that is NOT retired and NOT constant-use "
-                   f"(see the Constant use tile) -- so this can read higher than a plain "
-                   f"'gain_summary' active-row count would.")
+r3[0].metric("Developments with nothing delivered yet", f"{n_gainless} of {n_dev}",
+              help="Of the same Developments count as the tile at the very top: how many "
+                   "have NOT a single gain column marked 'x' yet -- same shape as 'Audience "
+                   "& outputs' below ('X of N developments carry at least one flag'), just "
+                   "the inverse question for gains instead of audience.")
 # Not "with external users" -- the workbook's x marks a development that COULD reach past the
 # institution, which is a potential, not a count of users who already exist out there (same
 # rename as kc._AUDIENCE_FLAG_LABELS applies to the audience chart's own row, so they agree).

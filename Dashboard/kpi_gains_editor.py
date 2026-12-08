@@ -544,8 +544,19 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
     for gain in gain_columns:
         display[gain] = [_clean(v).lower() == "x" for v in gains.get(gain, "")]
 
+    # st.data_editor's own edited-cell tracking is keyed by ROW POSITION, not by development
+    # ID. `row_ids` is decided fresh from LIVE retirement status every rerun (kd.retired), so
+    # if a development gets retired or added elsewhere (another tab, another card) between a
+    # tick landing here and "Save" being clicked, the row set shown under this same widget key
+    # shifts -- and Streamlit silently reapplies the stale positional tick to whatever
+    # development now sits at that position, not the one actually ticked. Folding the row
+    # set's own identity into the key forces a brand-new widget (dropping any stale unsaved
+    # ticks, never misattributing them to someone else's row) the moment that set changes --
+    # same family of fix as render_reuse_editor's per-development key above.
+    row_sig = "-".join(gains["ID"].astype(str))
     edited = st.data_editor(
-        display, hide_index=True, width="stretch", key=f"gain_toggles{widget_key_suffix}",
+        display, hide_index=True, width="stretch",
+        key=f"gain_toggles{widget_key_suffix}_{row_sig}",
         disabled=["Development", "State"],
         column_config={
             "Development": st.column_config.TextColumn("Development / tool", width="medium"),
