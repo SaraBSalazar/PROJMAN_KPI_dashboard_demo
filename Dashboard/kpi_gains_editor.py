@@ -131,6 +131,17 @@ def _labels_for(tokens, options):
     ]
 
 
+def _own_default(widget_key, tokens, options):
+    """`default=` for one of the two multiselects the copy button can seed -- the row's own
+    saved tokens, unless that widget already holds a session_state value of its own.
+
+    Streamlit ignores `default` entirely for a widget whose key is already in session_state
+    (and logs a warning for every run that passes both), and session_state is what the copy
+    button writes -- so once it has, the row's own tokens are already folded into that value
+    and passing them again says nothing. See render_reuse_editor's prefill block."""
+    return None if widget_key in st.session_state else _labels_for(tokens, options)
+
+
 def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
                 output_tokens=()):
     """Write one Reuse row back. Both lists go into the SAME "Came from" cell -- user project
@@ -189,33 +200,48 @@ def _live_facts(name, tools_df, goals_df):
     return False, ""
 
 
-def _parent_carryover(parent_tokens, overview, tools_df, goals_df):
+def _parent_carryover(parent_tokens, overview, reuse_sheet, tools_df, goals_df):
     """What a set of EVOLVED lineage parents has to hand down to the child that replaced them,
-    as {"delivered", "delivered_to", "names"} -- ONLY the Delivered fact. The "Built out of"/
-    "Benefits" lists are deliberately NOT carried: a child that isn't itself retired is its
-    own tool going forward, tracking its own real user projects from here on, not a count
-    inherited from something it no longer is. What the parent evolved INTO is already drawn by
-    the Lineage tree / `lineage_parent_status`'s "Evolved into X" text -- this function adds
-    only the one fact that lives nowhere else and a human would otherwise have to go copy by
-    hand: whether the parent was handed off externally before it was replaced.
+    as {"projects", "serves", "delivered", "delivered_to", "names"} -- MERGED with whatever the
+    child already has (the caller adds these to the child's own current picks, never replacing
+    them), since the same real user project can legitimately sit on both rows.
 
-    Both parent shapes work: a TRACKED parent (token is its gains-store id, e.g. SP01) is
-    resolved to its live name via Overview; an UNTRACKED one (token is a bare name, e.g.
-    variant-highlighter-skill) already IS a live name. Either way Delivered is read from the LIVE
-    table (tools.xlsx / ratings), never the gains store -- it is independent of Status and of
-    anything in gains.xlsx (see kd.TOOL_STATUS_OPTIONS). This is a plain snapshot of what the
-    parents read right now -- nothing links the rows afterwards, and re-clicking is what
-    refreshes it."""
-    names = []
+    Two source shapes, deliberately both supported (a parent is usually the second kind):
+
+      - a parent this store TRACKS (token is its id, e.g. SP01) -- its own Reuse row supplies
+        the "Built out of" and "Benefits" lists, user-project ids only; a lineage parent named
+        in the same cell is its own grandparent story and is NOT carried down a second level.
+      - a parent with NO row here (token is a bare name, e.g. variant-highlighter-skill) -- no
+        Reuse row exists to read lists from, so it contributes only what it does have: its
+        live Delivered / "Delivered to" facts. Whatever a parent hasn't got simply isn't
+        copied; it never blanks anything on the child.
+
+    Delivered is read from the LIVE table for both shapes, by name, for the same reason: it is
+    a tools.xlsx / ratings column, independent of Status and of anything in the gains store
+    (see kd.TOOL_STATUS_OPTIONS). This is a plain snapshot of what the parents read right now
+    -- nothing links the rows afterwards, and re-clicking is what refreshes it."""
+    projects, serves, names = [], [], []
     delivered, delivered_to = False, ""
     for token in parent_tokens:
         tracked = overview.loc[overview["ID"] == token]
-        name = _clean(tracked.iloc[0]["Project"]) if len(tracked) else token
+        if len(tracked):
+            name = _clean(tracked.iloc[0]["Project"])
+            parent_reuse = reuse_sheet.loc[reuse_sheet["ID"] == token]
+            if len(parent_reuse):
+                parent_reuse = parent_reuse.iloc[0]
+                projects += [t for t in _split_tokens(parent_reuse["Came from: user projects"])
+                             if kd._USER_PROJECT_ID_RE.match(t)]
+                serves += [t for t in _split_tokens(parent_reuse["User projects served: list"])
+                           if kd._USER_PROJECT_ID_RE.match(t)]
+        else:
+            name = token  # untracked: the live tracker is the only thing that knows it
         names.append(name)
         parent_delivered, parent_delivered_to = _live_facts(name, tools_df, goals_df)
         delivered = delivered or parent_delivered or bool(parent_delivered_to)
         delivered_to = delivered_to or parent_delivered_to
     return {
+        "projects": list(dict.fromkeys(projects)),
+        "serves": list(dict.fromkeys(serves)),
         "delivered": delivered,
         "delivered_to": delivered_to,
         "names": list(dict.fromkeys(names)),
@@ -340,18 +366,42 @@ def render_reuse_editor(name, key_prefix, readonly=False):
         from_parents = list(parent_relations)
         already_output = [t for t, rel in parent_relations.items() if rel == kd.LINEAGE_OUTPUT]
 
-        # Delivered is the one fact the copy button below can carry down from an evolved
-        # parent (see _parent_carryover's own docstring for why the project lists aren't).
-        # It can't go straight into a checkbox's `value=` -- the checkbox only exists once the
-        # button has been clicked at least once -- so it waits here in session_state instead,
-        # set by the `if copy_clicked:` block further down and read back above the checkbox.
-        carry_key = f"_reuse_carry_{wkey}"
+        # --- "Copy the parent's facts" (the button itself lives inside the form, below) ----
+        # Streamlit refuses any write to a widget's own session_state key once that widget has
+        # been instantiated in the same run, so the button cannot fill the multiselects it sits
+        # among. It parks what it found in `prefill_key` and reruns instead; this block, which
+        # runs BEFORE the widgets are created, is where the parked values land in them. The
+        # Delivered half can't go into a multiselect at all (it isn't in the gains store), so
+        # it waits in `carry_key` instead and is applied automatically on Save -- no separate
+        # confirmation step, since Delivered here just means "copy what the parent already
+        # had," not a judgment call about THIS development.
+        prefill_key, carry_key = f"_reuse_prefill_{wkey}", f"_reuse_carry_{wkey}"
+        pending = st.session_state.pop(prefill_key, None)
+        if pending:
+            for widget_key, own, ids in (
+                (f"rf_{wkey}", from_projects, pending["projects"]),
+                (f"rs_{wkey}", serves, pending["serves"]),
+            ):
+                # Added to what's already there, never replacing it: the child's own facts
+                # stay, the parent's are folded in alongside them. "Already there" is the
+                # widget's committed value when it has one -- but a widget inside a form only
+                # commits on submit, so until the first save it has none, and the row's own
+                # saved tokens (the same list `default=` below is built from) are what must be
+                # kept. Setting the key at all makes Streamlit ignore that `default`, so
+                # getting this wrong would silently DROP whatever the row already had.
+                base = st.session_state.get(widget_key)
+                if base is None:
+                    base = _labels_for(own, project_opts)
+                labels = [l for l in _labels_for(ids, project_opts) if l in project_opts]
+                st.session_state[widget_key] = list(dict.fromkeys(list(base) + labels))
+            st.caption(pending["note"])
 
         with st.form(f"reuse_{wkey}"):
             st.caption(f"Recorded against **{dev_id}** in the gains store.")
             picked_from = st.multiselect(
                 "Built out of — user projects", list(project_opts),
-                default=_labels_for(from_projects, project_opts), key=f"rf_{wkey}",
+                default=_own_default(f"rf_{wkey}", from_projects, project_opts),
+                key=f"rf_{wkey}",
                 help="The user projects whose work this was built out of. Each one also counts "
                      "toward 'built out of real user projects' on the Gains page.",
             )
@@ -373,27 +423,19 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                      "picked here that isn't picked above is ignored.",
             )
             copy_clicked = st.form_submit_button(
-                "⤵️ Check if an evolved parent was Delivered")
-            st.caption("Looks at whichever parent is picked above under \"Grew out of\" (and "
-                       "not ticked as an output) and offers to mark THIS one Delivered too if "
-                       "that parent was — a one-off check, not a live link, so re-click it if "
-                       "the parent's status changes later. The Lineage tree already shows what "
-                       "a retired parent evolved into; this only adds the one fact that lives "
-                       "nowhere else.")
+                "⤵️ Copy the parent's facts into this row")
+            st.caption("Merges what the parent this one EVOLVED from was built out of and "
+                       "benefits into the lists here (added to what's already picked, never "
+                       "replacing it), and copies its Delivered status — and who to, if it "
+                       "said — straight onto this row once you save, no extra confirmation. A "
+                       "one-off snapshot, not a live link, so re-click it if the parent "
+                       "changes later. A parent ticked as an output just above is skipped: it "
+                       "carries on itself, so its facts stay its own.")
             carry = st.session_state.get(carry_key)
-            carry_delivered = False
-            if carry:
-                carry_delivered = st.checkbox(
-                    f"Also mark this **Delivered** — {carry['label']}",
-                    value=True, key=f"rd_{wkey}",
-                    help="Saving below ticks the Delivered box on this development's own row "
-                         "in tools.xlsx / Special_Projects_Ratings.xlsx. Its \"Delivered to\" "
-                         "is only filled in if it is still blank — if this one was handed off "
-                         "to someone of its own, that text stays as it is.",
-                )
             picked_serves = st.multiselect(
                 "Benefits — user projects that build on it", list(project_opts),
-                default=_labels_for(serves, project_opts), key=f"rs_{wkey}",
+                default=_own_default(f"rs_{wkey}", serves, project_opts),
+                key=f"rs_{wkey}",
                 help="Listing even one here is enough to move this development out of "
                      "'Potential' on the Gains page.",
             )
@@ -407,22 +449,34 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                 evolved = [parent_opts.get(p, p) for p in picked_parents
                            if p not in picked_outputs]
                 if not evolved:
-                    st.warning("Nothing to check — pick a parent under \"Grew out of\" first, "
-                               "and leave it unticked as an output.")
+                    st.warning("Nothing to copy from — pick a parent under \"Grew out of\" "
+                               "first, and leave it unticked as an output.")
                 else:
-                    facts = _parent_carryover(evolved, overview, tools_df, goals_df)
+                    facts = _parent_carryover(evolved, overview, sheets["Reuse"],
+                                              tools_df, goals_df)
                     from_whom = ", ".join(facts["names"])
-                    if not facts["delivered"]:
-                        st.info(f"**{from_whom}** isn't marked Delivered, so there's nothing "
-                                "to carry over.")
+                    found = []
+                    if facts["projects"]:
+                        found.append(f"{len(facts['projects'])} built-out-of project(s)")
+                    if facts["serves"]:
+                        found.append(f"{len(facts['serves'])} benefiting project(s)")
+                    if facts["delivered"]:
+                        found.append("Delivered")
+                    if not found:
+                        st.info(f"**{from_whom}** has nothing recorded to carry over yet — no "
+                                "user projects on either side, and not marked Delivered.")
                         st.session_state.pop(carry_key, None)
                     else:
-                        delivered_label = (f"delivered to {facts['delivered_to']}"
-                                           if facts["delivered_to"] else "delivered")
-                        st.session_state[carry_key] = {
-                            "label": f"{delivered_label}, inherited from {from_whom}",
-                            "delivered_to": facts["delivered_to"],
+                        st.session_state[prefill_key] = {
+                            "projects": facts["projects"], "serves": facts["serves"],
+                            "note": f"Copied from **{from_whom}**: {', '.join(found)}. "
+                                    "Review the lists below, then save.",
                         }
+                        if facts["delivered"]:
+                            st.session_state[carry_key] = {"delivered_to": facts["delivered_to"],
+                                                            "from_whom": from_whom}
+                        else:
+                            st.session_state.pop(carry_key, None)
                     st.rerun()
             if saved:
                 try:
@@ -438,17 +492,19 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                     st.error(_LOCKED_MSG)
                 else:
                     note = ""
-                    if carry and carry_delivered:
+                    if carry:
                         try:
                             written = _save_delivered(name, carry["delivered_to"],
                                                       tools_df, goals_df)
                         except PermissionError:
-                            note = (" Couldn't mark it Delivered, though — tools.xlsx / "
+                            note = (" Couldn't copy over Delivered, though — tools.xlsx / "
                                     "Special_Projects_Ratings.xlsx is open in Excel (or locked "
-                                    "by OneDrive). Close it and tick the box on its own card.")
+                                    "by OneDrive). Close it and click \"Copy the parent's "
+                                    "facts\" again.")
                         else:
-                            note = (f" Marked Delivered in {written}." if written else
-                                    f" Couldn't mark it Delivered — \"{name}\" has no row "
+                            note = (f" Marked Delivered in {written}, from {carry['from_whom']}."
+                                    if written else
+                                    f" Couldn't copy over Delivered — \"{name}\" has no row "
                                     "in tools.xlsx or Special_Projects_Ratings.xlsx.")
                     st.session_state.pop(carry_key, None)
                     st.success(f"Saved to gains.xlsx.{note} Reloading...")
