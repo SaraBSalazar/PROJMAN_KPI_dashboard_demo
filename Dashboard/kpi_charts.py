@@ -2438,6 +2438,13 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
     tick_range = list(range(-max_n, max_n + 1, tick_step))
     if tick_range[-1] != max_n:
         tick_range.append(max_n)
+    # Where the rightmost tick/bar-tip actually sits, as a fraction of the full (padded) axis
+    # domain -- `pad` is blank space INSIDE the plot box, so anchoring the legend at the paper
+    # edge (x=1) would strand it past that blank strip, reading as floating away from the bars
+    # instead of beside them. legend_x starts right after the real last tick instead -- for a
+    # small max_n (today's data) pad eats a big share of the domain and legend_x lands well
+    # short of 1; for a big max_n it approaches the 1.02-past-the-edge spot used elsewhere.
+    legend_x = (1 - pad / (2 * (max_n + pad))) + 0.02
 
     fig.add_vline(x=0, line_color=TL_BASELINE, line_width=1)
     fig.update_xaxes(
@@ -2453,7 +2460,7 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
         **base_layout("Reuse: built from & benefits", width=1050, subtitle=subtitle,
                       height=max(302, 112 + 34 * len(df)) if subtitle
                       else max(280, 90 + 34 * len(df))),
-        margin=dict(l=10, r=30, t=92 if subtitle else 70, b=60), bargap=0.35,
+        margin=dict(l=10, r=80, t=92 if subtitle else 70, b=60), bargap=0.35,
         # "overlay", not the "group" default: with up to 6 traces (3 states x 2 sides) but
         # only one state's left+right pair ever having real data for a given row, "group"
         # offsets each trace within the row band by its slot among ALL traces, not among the
@@ -2461,7 +2468,11 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
         # development land on different sub-lines. Left and right never overlap in x (one side
         # is strictly negative, the other strictly positive), so "overlay" is safe here.
         barmode="overlay",
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
+        # Vertical, anchored just past the rightmost tick (legend_x, computed above) at
+        # y=1/yanchor="top" so it starts level with the first bar row -- the same "beside the
+        # plot" pattern as fig_category_share_trend, not a horizontal legend at y>1 which
+        # plants it in the header row next to the subtitle instead of next to the bars.
+        legend=dict(x=legend_x, y=1, xanchor="left", yanchor="top"),
     )
     return fig
 

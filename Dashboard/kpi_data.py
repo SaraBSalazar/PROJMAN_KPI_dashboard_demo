@@ -2466,6 +2466,152 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     }
 
 
+def _vb(n, singular, plural):
+    """Number agreement for the derived captions below -- they are assembled from live counts,
+    so a count that happens to be 1 ("1 of the 16 developments are drawn") would otherwise read
+    as a typo in exactly the situation a reader is most likely to notice it."""
+    return singular if n == 1 else plural
+
+
+def _names(rows, limit=4):
+    """A readable inline list of development names, capped -- a coverage caption naming 3
+    developments is useful, one naming 14 is a wall of text where the NUMBER was the point."""
+    names = list(rows["Project"])
+    if len(names) > limit:
+        return ", ".join(names[:limit]) + f", +{len(names) - limit} more"
+    return ", ".join(names)
+
+
+def audience_coverage(developments):
+    """(subtitle, detail) for the audience chart: a short line that goes INSIDE the figure,
+    and the markdown behind its "How these numbers are calculated" expander.
+
+    The numbers belong in the figure because they are what the chart is showing -- how much
+    of the "What delivers what" set it speaks for. It never speaks for all of it: a
+    development with no audience flag is drawn as nothing, not as an empty row, so without
+    the count a reader has no way to know anyone is missing. The prose stays folded away."""
+    n_total = len(developments)
+    has_flag = developments[GAIN_AUDIENCE_FLAGS].any(axis=1)
+    is_ada = developments["Output level"].isin(GAIN_ADA_OUTPUT_LEVELS)
+    ada_only = developments[~has_flag & is_ada]
+    nowhere = developments[~has_flag & ~is_ada]
+    n_flagged = int(has_flag.sum())
+
+    bits = [f"{n_flagged} of {n_total} developments carry at least one flag"]
+    if len(ada_only):
+        bits.append(f"{len(ada_only)} appear only as ADA / Personal")
+    if len(nowhere):
+        bits.append(f"{len(nowhere)} in no row at all")
+    subtitle = "  ·  ".join(bits)
+
+    in_use_label = GAIN_STATE_LABELS["In use"]
+    detail = [
+        f"- **The 5 flag rows** are the `x` columns on the gains workbook's Overview sheet. "
+        f"**{n_flagged} of the {n_total} developments** carry at least one.",
+        "- **ADA / Personal** (orange marker) is a different column -- `Output level` = "
+        "Internal ADA or Internal Worker -- and a different question: not *is there an "
+        "internal user* but *is this for ADA or personal/internal use rather than for "
+        "anyone it would call a user at all*. Pinned first because that contrast is the "
+        "point, not its size.",
+        "- **Potential external reach** is a *potential* -- the development could reach past "
+        "the institution -- not a count of external users it already has.",
+        f"- Bar colour is the usual Delivered / {in_use_label} / Potential split, so colour "
+        "always means maturity, on every chart on this page.",
+    ]
+    if len(ada_only):
+        detail.append(f"- **{len(ada_only)}** {_vb(len(ada_only), 'carries', 'carry')} no "
+                      f"flag and so {_vb(len(ada_only), 'appears', 'appear')} only in the "
+                      f"ADA / Personal row -- no outside audience claimed yet "
+                      f"({_names(ada_only)}).")
+    if len(nowhere):
+        # The one case the chart genuinely cannot show -- no flag AND no ADA output level
+        # means no row anywhere -- so this line is the only place it can be said at all.
+        detail.append(
+            f"- **{len(nowhere)}** {_vb(len(nowhere), 'has', 'have')} neither a flag nor an "
+            f"ADA/Personal output level, so {_vb(len(nowhere), 'it', 'they')} "
+            f"**{_vb(len(nowhere), 'appears', 'appear')} in no row of this chart at all** and "
+            f"nothing on record says who {_vb(len(nowhere), 'it is', 'they are')} for "
+            f"({_names(nowhere)}).")
+    return subtitle, "\n".join(detail)
+
+
+def reuse_coverage(reuse, developments):
+    """(subtitle, detail) for the reuse butterfly, same split as audience_coverage.
+
+    The population counted here is `developments` MINUS anything retired (Deprecated/
+    Evolved to other tool/Active=False -- developments["retired"]) and MINUS constant-use
+    rows (developments["constant_use"]): a retired development has nothing further to
+    reuse/be reused, and a constant-use one benefits everyone by design rather than a
+    countable set of projects, so neither belongs in a "how much of our countable work is
+    covered" denominator. This is scoped to THIS function's own numbers only -- it does not
+    touch `state`/`active`, fig_reuse_both_directions' drawn bars (still plotted from the
+    full, unfiltered `reuse`), or the "Built out of real user projects" tile at the top of
+    the page (n_built_out there is intentionally left as-is, counting every typed
+    `came_from_n`, retired or constant-use included).
+
+    fig_reuse_both_directions drops any row that is empty on both sides (an all-zero row is
+    noise), so the chart draws a subset while looking like it draws everything. The
+    subtitle's numbers add up to this discounted development count, not the raw one."""
+    countable = developments[~(developments["retired"] | developments["constant_use"])]
+    countable_ids = set(countable["ID"])
+    n_total = len(countable)
+    reuse_c = reuse[reuse["ID"].isin(countable_ids)]
+    left_n = reuse_c["came_from_projects"].map(len)
+    right_n = reuse_c["serves_project_ids"].map(len)
+    n_built = int((left_n > 0).sum())
+    n_benefits = int((right_n > 0).sum())
+    n_both = int(((left_n > 0) & (right_n > 0)).sum())
+    drawn_ids = set(reuse_c.loc[(left_n + right_n) > 0, "ID"])
+    n_drawn = len(drawn_ids)
+    counted_only = reuse_c.loc[(reuse_c["came_from_n"].notna()) & (left_n + right_n == 0)]
+    counted_ids = set(counted_only["ID"])
+    # Counted off the DEVELOPMENTS, not the Reuse sheet: a development with no Reuse row at
+    # all (only reachable by hand-editing the workbook -- the editors write the three sheets
+    # together) has nothing recorded just as much as one with a row of empty cells.
+    absent = countable[~countable["ID"].isin(drawn_ids | counted_ids)]
+
+    bits = [f"{n_drawn} of {n_total} developments drawn"]
+    if len(counted_ids):
+        bits.append(f"{len(counted_ids)} counted but not listed")
+    if len(absent):
+        bits.append(f"{len(absent)} nothing recorded")
+    subtitle = "  ·  ".join(bits)
+
+    benefits_txt = (f"**{n_benefits}** have a project benefiting from them"
+                    if n_benefits else "**none** yet has a project recorded as benefiting from it")
+    detail = [
+        "- **Left of zero** = user projects the development was *built out of* (`Came "
+        "from`); **right** = user projects that *benefit* from it (`User projects served`). "
+        "A lineage parent named in the same cell is another development, not a user "
+        "project, so it is excluded here -- it belongs to the Lineage tree below.",
+        f"- **{n_drawn} of the {n_total} developments** are drawn: **{n_built}** built out "
+        f"of real user projects, {benefits_txt}"
+        + (f", **{n_both}** both" if n_both else "") + ".",
+        "- Retired developments (Deprecated / Evolved to other tool / Active=False) and "
+        "constant-use ones are left out of this count entirely -- they're covered on their "
+        "own, in the Retired / dormant section and the Constant use tile above.",
+    ]
+    if len(counted_ids):
+        n = len(counted_ids)
+        names = ", ".join(counted_only["Development / tool"])
+        detail.append(
+            f"- **{n}** more {_vb(n, 'records', 'record')} a *number* under **Came from (n)** "
+            f"without listing which projects, so {_vb(n, 'it counts', 'they count')} toward "
+            f"the **Built out of real user projects** tile at the top of this page but "
+            f"{_vb(n, 'has', 'have')} no id to draw a bar from -- which is why that tile "
+            f"reads higher than this chart. Type the ids on the development's own card and "
+            f"{_vb(n, 'it joins', 'they join')} the chart ({names}).")
+    if len(absent):
+        detail.append(f"- Nothing at all is recorded in either direction for the remaining "
+                      f"**{len(absent)}**.")
+    if not int(right_n.sum()):
+        detail.append("- The right-hand *benefits* side is empty because nothing is listed "
+                      "under **User projects served** on the Reuse sheet yet -- not broken, "
+                      "just unfilled. The axis stays two-sided so that reads as half a "
+                      "picture waiting, rather than as a one-sided chart.")
+    return subtitle, "\n".join(detail)
+
+
 # --- Beyond-projects cards (per period, dashboard-only state like the task checklists) ----
 BEYOND_PATH = DATA_DIR / "beyond_projects.json"
 
