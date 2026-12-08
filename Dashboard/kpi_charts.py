@@ -2046,8 +2046,13 @@ def _state_stack_traces(fig, df, label_col, state_colors, group_colors=None):
                       autorange="reversed")
     fig.update_layout(
         barmode="stack", bargap=0.3,
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
-        margin=dict(l=10, r=60, t=70, b=40),
+        # Vertical, beside the plot area -- not a horizontal legend at paper y>1, which plants
+        # it in the header row right next to the title/subtitle. Same fix already applied to
+        # the Reuse chart (fig_reuse_both_directions, see its own comment): that header-row
+        # spot visibly collides with the subtitle once it runs long (e.g. "13 of 16
+        # developments carry at least one flag  ·  3 appear only as ADA / Personal").
+        legend=dict(x=1.02, y=1, xanchor="left", yanchor="top"),
+        margin=dict(l=10, r=150, t=70, b=40),
     )
 
 

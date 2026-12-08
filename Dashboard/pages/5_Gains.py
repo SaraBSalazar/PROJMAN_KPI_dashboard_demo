@@ -87,30 +87,107 @@ IN_USE_LABEL = kd.GAIN_STATE_LABELS["In use"]
 
 # --- Overview: headline numbers + the Delivered/In use/Potential rule, in plain language ----
 anchor("gains-overview")
-n_dev = len(developments)
-n_delivered = int((developments["state"] == "Delivered").sum())
-n_in_use = int((developments["state"] == "In use").sum())
-n_potential = int((developments["state"] == "Potential").sum())
+# "Developments" excludes anything retired (Deprecated / Evolved to other tool / Active=False
+# -- developments["retired"], same signal the "Retired / dormant" section elsewhere on this
+# page already hides behind) -- a retired development isn't part of the live count any more.
+# Constant-use ones stay counted here (unlike the three discounted metrics below): a
+# constant-use development is still a real, active one, just not tied to a countable project.
+n_dev = int((~developments["retired"]).sum())
+# Same non-retired population as n_dev above, so the three ladder counts actually sum to
+# it -- a retired development still carries a last-known state, but it's no longer "live"
+# the way n_dev isn't, so counting it here while excluding it from n_dev would leave the
+# four numbers in row 1 silently not adding up.
+_live_devs = developments[~developments["retired"]]
+n_delivered = int((_live_devs["state"] == "Delivered").sum())
+n_in_use = int((_live_devs["state"] == "In use").sum())
+n_potential = int((_live_devs["state"] == "Potential").sum())
 n_gain_types = len(gain_summary)
-n_untouched = int((gain_summary["n_active"] == 0).sum())
-n_built_out = int(reuse["came_from_n"].notna().sum())
+# Discounts the same two populations reuse_coverage discounts (retired, constant-use): a
+# gain type only ever "x"-marked by a retired or constant-use development doesn't count as
+# touched here. The "of {n_gain_types}" total itself is unaffected -- it's a count of gain
+# CATEGORIES (Gains-sheet columns), not developments, so there's nothing development-shaped
+# to discount from it.
+_discounted_ids = set(developments.loc[developments["retired"] | developments["constant_use"], "ID"])
+_countable_gains_long = gains_long[~gains_long["ID"].isin(_discounted_ids)]
+_touched_gains = set(_countable_gains_long.loc[_countable_gains_long["active"], "Gain"])
+n_untouched = int((~gain_summary["Gain"].isin(_touched_gains)).sum())
+# "Built out of real user projects": x = how many (non-retired) developments have a typed
+# Came-from count at all, y = how many DISTINCT real user projects that actually names --
+# only the rows that list ids (not just a bare number) can contribute to y, same split
+# _reuse_coverage's own "counted but not listed" bucket already draws.
+_non_retired_ids = set(developments.loc[~developments["retired"], "ID"])
+_reuse_nr = reuse[reuse["ID"].isin(_non_retired_ids)]
+n_built_out = int(_reuse_nr["came_from_n"].notna().sum())
+n_built_from_projects = len({p for ids in _reuse_nr["came_from_projects"] for p in ids})
+# New: real user projects (not developments/tools) that have something recorded as
+# benefiting from them -- the PROJECT-side count, vs. n_benefits in the Reuse chart below
+# which counts developments, not projects.
+n_projects_benefited = len({p for ids in _reuse_nr["serves_project_ids"] for p in ids})
 n_external = int(developments["External users"].sum())
 n_market = int(developments["Market-equivalent value"].sum())
+n_constant_use = int(developments["constant_use"].sum())
 
+# Every tile below gets a `help` tooltip (the small "?" circle next to its label) spelling
+# out exactly what it counts and, where two tiles could otherwise look like they disagree,
+# how they differ -- so that's answered on the page itself, not only in chat.
 r1 = st.columns(4)
-r1[0].metric("Developments", n_dev)
-r1[1].metric("Delivered", n_delivered)
-r1[2].metric(IN_USE_LABEL, n_in_use)
-r1[3].metric("Still potential", n_potential)
+r1[0].metric("Developments", n_dev,
+              help="All Tools & Special Projects in the gains workbook EXCEPT retired ones "
+                   "(Deprecated / Evolved to other tool / Active=False). Delivered + In use "
+                   "+ Still potential (right) are counted over this exact same set, so the "
+                   "four always add up.")
+r1[1].metric("Delivered to be used by users", n_delivered,
+              help="Of the Developments count (left): finished and handed off, gains banked. "
+                   "See 'How Delivered/In use/Potential are decided' below for the full rule.")
+r1[2].metric(IN_USE_LABEL, n_in_use,
+              help="Of the Developments count (left): not finished, but demonstrably used "
+                   "already (serves a real project, spawned another development, or is a "
+                   "live, non-retired tool).")
+r1[3].metric("Still potential", n_potential,
+              help="Of the Developments count (left): none of the above yet -- the gains "
+                   "are real but still ahead of it.")
 
-r2 = st.columns(4)
-r2[0].metric("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}")
-r2[1].metric("Built out of real user projects", n_built_out)
+# Reuse group: how work gets built from / benefits real user projects, and the one
+# use-pattern (constant use) that sits outside that countable picture entirely.
+r2 = st.columns(3)
+r2[0].metric("Built out of real user projects", n_built_out,
+              help=f"Tools & Special Projects with something recorded under 'Came from' -- "
+                   f"from a total of {n_built_from_projects} distinct real user projects "
+                   f"those actually name (a development recording only a bare NUMBER under "
+                   f"'Came from (n)', with no ids typed, counts toward the tile but not "
+                   f"toward that project total -- see the Reuse chart's own 'counted but not "
+                   f"listed' note below). Retired (Deprecated/Evolved to other tool/"
+                   f"Active=False) developments excluded from both numbers.")
+r2[1].metric("Projects that benefited from tools", n_projects_benefited,
+              help="Distinct real user projects with something recorded under 'User "
+                   "projects served' -- the PROJECT side of the same picture (vs. the tile "
+                   "to its left, which counts developments/tools). Retired developments "
+                   "excluded.")
+r2[2].metric("Constant use (Project Management)", n_constant_use,
+              help="Developments used daily / by everyone rather than tied to a countable "
+                   "project -- counted in 'Developments' above (still real, active work), "
+                   "but excluded from the three Reuse-shaped counts here and from 'Gains "
+                   "with nothing delivered yet' below, since neither question is answerable "
+                   "for something uncountable by design.")
+
+# Gaps & potential: what's still unaccounted for, and the audience/value upside.
+r3 = st.columns(3)
+r3[0].metric("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}",
+              help=f"{n_gain_types} is the number of GAIN TYPES on the Gains sheet (e.g. "
+                   f"Training, Publication, Automation) -- a column count, unrelated to how "
+                   f"many developments there are. A gain type counts as 'touched' only from "
+                   f"a Delivered/In-use development that is NOT retired and NOT constant-use "
+                   f"(see the Constant use tile) -- so this can read higher than a plain "
+                   f"'gain_summary' active-row count would.")
 # Not "with external users" -- the workbook's x marks a development that COULD reach past the
 # institution, which is a potential, not a count of users who already exist out there (same
 # rename as kc._AUDIENCE_FLAG_LABELS applies to the audience chart's own row, so they agree).
-r2[2].metric("With potential external reach", n_external)
-r2[3].metric("With a market equivalent", n_market)
+r3[1].metric("With potential external reach", n_external,
+              help="Of ALL developments, retired included -- a potential, not a current "
+                   "count, so it is not discounted the way the tiles above it are.")
+r3[2].metric("With a market equivalent", n_market,
+              help="Of ALL developments, retired included, same reasoning as the tile to "
+                   "its left.")
 
 with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are decided"):
     st.markdown(
@@ -237,33 +314,37 @@ def _audience_coverage(developments):
 def _reuse_coverage(reuse, developments):
     """(subtitle, detail) for the reuse butterfly, same split as _audience_coverage.
 
+    The population counted here is `developments` MINUS anything retired (Deprecated/
+    Evolved to other tool/Active=False -- developments["retired"]) and MINUS constant-use
+    rows (developments["constant_use"]): a retired development has nothing further to
+    reuse/be reused, and a constant-use one benefits everyone by design rather than a
+    countable set of projects, so neither belongs in a "how much of our countable work is
+    covered" denominator. This is scoped to THIS function's own numbers only -- it does not
+    touch `state`/`active`, fig_reuse_both_directions' drawn bars (still plotted from the
+    full, unfiltered `reuse`), or the "Built out of real user projects" tile at the top of
+    the page (n_built_out there is intentionally left as-is, counting every typed
+    `came_from_n`, retired or constant-use included).
+
     fig_reuse_both_directions drops any row that is empty on both sides (an all-zero row is
     noise), so the chart draws a subset while looking like it draws everything. The
-    subtitle's numbers add up to the development count, which is also what reconciles this
-    chart with the larger "Built out of real user projects" tile at the top of the page:
-    that tile counts came_from_n, which falls back to the "Came from (n)" cell's TYPED
-    number for a row recording HOW MANY user projects fed a development without listing
-    WHICH. Those rows are real -- so the tile is right to count them -- and undrawable, so
-    the chart can't."""
-    n_total = len(developments)
-    left_n = reuse["came_from_projects"].map(len)
-    right_n = reuse["serves_project_ids"].map(len)
+    subtitle's numbers add up to this discounted development count, not the raw one."""
+    countable = developments[~(developments["retired"] | developments["constant_use"])]
+    countable_ids = set(countable["ID"])
+    n_total = len(countable)
+    reuse_c = reuse[reuse["ID"].isin(countable_ids)]
+    left_n = reuse_c["came_from_projects"].map(len)
+    right_n = reuse_c["serves_project_ids"].map(len)
     n_built = int((left_n > 0).sum())
     n_benefits = int((right_n > 0).sum())
     n_both = int(((left_n > 0) & (right_n > 0)).sum())
-    drawn_ids = set(reuse.loc[(left_n + right_n) > 0, "ID"])
+    drawn_ids = set(reuse_c.loc[(left_n + right_n) > 0, "ID"])
     n_drawn = len(drawn_ids)
-    counted_only = reuse.loc[(reuse["came_from_n"].notna()) & (left_n + right_n == 0)]
+    counted_only = reuse_c.loc[(reuse_c["came_from_n"].notna()) & (left_n + right_n == 0)]
     counted_ids = set(counted_only["ID"])
     # Counted off the DEVELOPMENTS, not the Reuse sheet: a development with no Reuse row at
     # all (only reachable by hand-editing the workbook -- the editors write the three sheets
-    # together) has nothing recorded just as much as one with a row of empty cells, and
-    # developments["constant_use"] is already the right signal for either shape -- it's the
-    # Reuse sheet's own flag (what the "Constant use" checkbox actually writes) for every
-    # development that has a Reuse row, falling back to Overview's "Use pattern" only for the
-    # hand-edited edge case that has none at all (see the merge in kd.load_expected_gains).
-    absent = developments[~developments["ID"].isin(drawn_ids | counted_ids)]
-    absent_constant = int(absent["constant_use"].sum())
+    # together) has nothing recorded just as much as one with a row of empty cells.
+    absent = countable[~countable["ID"].isin(drawn_ids | counted_ids)]
 
     bits = [f"{n_drawn} of {n_total} developments drawn"]
     if len(counted_ids):
@@ -282,6 +363,9 @@ def _reuse_coverage(reuse, developments):
         f"- **{n_drawn} of the {n_total} developments** are drawn: **{n_built}** built out "
         f"of real user projects, {benefits_txt}"
         + (f", **{n_both}** both" if n_both else "") + ".",
+        "- Retired developments (Deprecated / Evolved to other tool / Active=False) and "
+        "constant-use ones are left out of this count entirely -- they're covered on their "
+        "own, in the Retired / dormant section and the Constant use tile above.",
     ]
     if len(counted_ids):
         n = len(counted_ids)
@@ -294,13 +378,8 @@ def _reuse_coverage(reuse, developments):
             f"reads higher than this chart. Type the ids on the development's own card and "
             f"{_vb(n, 'it joins', 'they join')} the chart ({names}).")
     if len(absent):
-        tail = (f" -- {absent_constant} of those {_vb(absent_constant, 'is', 'are')} "
-                f"constant-use (used daily / by everyone rather than tied to a countable "
-                f"number of projects, which the workbook leaves uncounted on purpose), "
-                f"leaving **{len(absent) - absent_constant}** genuinely unrecorded so far"
-                if absent_constant else "")
         detail.append(f"- Nothing at all is recorded in either direction for the remaining "
-                      f"**{len(absent)}**{tail}.")
+                      f"**{len(absent)}**.")
     if not int(right_n.sum()):
         detail.append("- The right-hand *benefits* side is empty because nothing is listed "
                       "under **User projects served** on the Reuse sheet yet -- not broken, "
@@ -411,9 +490,12 @@ if len(developments_hidden):
 st.subheader("Audience & outputs", anchor="gains-audience")
 # The coverage counts ride inside the figure, under its title, rather than in a caption
 # below it: they are what the chart is showing, so they belong where it is being read.
-_aud_subtitle, _aud_detail = _audience_coverage(developments)
+# Retired developments (same `_live_devs` population as the row-1 ladder above) are left out
+# here too -- a Deprecated/Evolved/Active=False development claiming an audience flag is a
+# stale fact, not a live one, same reasoning as every other discount on this page today.
+_aud_subtitle, _aud_detail = _audience_coverage(_live_devs)
 st.plotly_chart(
-    kc.fig_audience_outputs(developments, STATE_COLORS, ADA_COLOR, subtitle=_aud_subtitle),
+    kc.fig_audience_outputs(_live_devs, STATE_COLORS, ADA_COLOR, subtitle=_aud_subtitle),
     width="stretch",
 )
 with st.expander("ℹ️ How these numbers are calculated"):
