@@ -117,13 +117,22 @@ n_external = int(developments["External users"].sum())
 n_market = int(developments["Market-equivalent value"].sum())
 n_constant_use = int(developments["constant_use"].sum())
 # Same shape as audience_coverage's own "{n_flagged} of {n_total} developments carry at least
-# one flag" below -- a development-axis count over the SAME _live_devs population, not a
-# gain-type/column count (this used to read "X of {n_gain_types}", which looked like a
-# matrix-gap count but was actually counting Gains-sheet COLUMNS -- confusing enough that
-# it's worth keeping the two "X of N developments" cards on this page directly comparable
-# instead).
+# one flag" below -- a development-axis count, not a gain-type/column count (this used to read
+# "X of {n_gain_types}", which looked like a matrix-gap count but was actually counting
+# Gains-sheet COLUMNS -- confusing enough that it's worth keeping the two "X of N
+# developments" cards on this page directly comparable instead). Framed positively (what HAS
+# a deliverable, not what's missing one). The DENOMINATOR is the full "Developments"
+# population -- an ADA/Project-organization-only development is still a real, live
+# development, so it still belongs in the total. The NUMERATOR excludes it from counting as
+# having a deliverable even if it happens to carry a gain tick -- that flag means
+# internal/ADA output, not a deliverable to anyone else. This is deliberately the one "X of N"
+# card on the page whose numerator and denominator are NOT drawn from the identical
+# population -- see this card's own help text for why.
 _marked_ids = set(gains_long["ID"])
-n_gainless = int((~_live_devs["ID"].isin(_marked_ids)).sum())
+n_deliverable_pop = len(_live_devs)
+_non_ada_live = _live_devs[~_live_devs[kd.GAIN_ADA_FLAG_COL]]
+n_with_deliverable = int(_non_ada_live["ID"].isin(_marked_ids).sum())
+n_ada_live = n_deliverable_pop - len(_non_ada_live)
 
 # Every tile below gets a `help` tooltip (the small "?" circle next to its label) spelling
 # out exactly what it counts and, where two tiles could otherwise look like they disagree,
@@ -169,11 +178,16 @@ r2[2].metric("Constant use (Project Management)", n_constant_use,
 
 # Gaps & potential: what's still unaccounted for, and the audience/value upside.
 r3 = st.columns(3)
-r3[0].metric("Developments with nothing delivered yet", f"{n_gainless} of {n_dev}",
-              help="Of the same Developments count as the tile at the very top: how many "
-                   "have NOT a single gain column marked 'x' yet -- same shape as 'Audience "
-                   "& outputs' below ('X of N developments carry at least one flag'), just "
-                   "the inverse question for gains instead of audience.")
+r3[0].metric("Developments with deliverables", f"{n_with_deliverable} of {n_deliverable_pop}",
+              help=f"How many have at least one gain column marked 'x' -- same shape as "
+                   f"'Audience & outputs' below ('X of N developments carry at least one "
+                   f"flag'), same question for gains instead of audience. The 'of N' is the "
+                   f"same Developments count as the tile at the very top -- but a development "
+                   f"ticked 'ADA or Project organization only' never counts toward the LEFT "
+                   f"number, even if it carries a gain tick: that's internal/ADA output, not "
+                   f"a deliverable to anyone else. So this is the one card on the page where "
+                   f"the two numbers are NOT the same population -- {n_ada_live} ADA-only "
+                   f"development(s) today, hence {n_with_deliverable} of {n_deliverable_pop}.")
 # Not "with external users" -- the workbook's x marks a development that COULD reach past the
 # institution, which is a potential, not a count of users who already exist out there (same
 # rename as kc._AUDIENCE_FLAG_LABELS applies to the audience chart's own row, so they agree).
@@ -355,6 +369,35 @@ st.plotly_chart(
 )
 with st.expander("ℹ️ How these numbers are calculated"):
     st.markdown(_aud_detail)
+
+if not READONLY:
+    with st.expander("✏️ Edit audience & outputs"):
+        st.caption("Tick a box to flag that audience, including **ADA or Project "
+                   "organization only** (its own independent tick, pinned first in the chart "
+                   "below) -- **Output level** is a separate dropdown, untouched by it. "
+                   "Retired/dormant developments are edited in their own section below, same "
+                   "split as the gains grid above.")
+        try:
+            audience_sheets = kcache.load_gains_sheets()
+        except (FileNotFoundError, PermissionError):
+            st.error("Couldn't open gains.xlsx to edit — it's open in Excel (or locked by "
+                     "OneDrive). Close it and refresh.")
+        else:
+            kge.render_audience_editor(audience_sheets, row_ids=set(developments_shown["ID"]))
+
+    if len(developments_hidden):
+        with st.expander(
+                f"🗃️ Edit retired / dormant audience & outputs ({len(developments_hidden)})",
+                expanded=False):
+            try:
+                audience_sheets_retired = kcache.load_gains_sheets()
+            except (FileNotFoundError, PermissionError):
+                st.error("Couldn't open gains.xlsx to edit — it's open in Excel (or locked by "
+                         "OneDrive). Close it and refresh.")
+            else:
+                kge.render_audience_editor(audience_sheets_retired,
+                                            row_ids=set(developments_hidden["ID"]),
+                                            widget_key_suffix="_retired")
 
 # --- Value potential: its own full-width section ------------------------------------------
 # Used to sit squeezed into the narrow right column beside the audience chart, under a bare

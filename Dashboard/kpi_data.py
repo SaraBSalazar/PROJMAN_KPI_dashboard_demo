@@ -133,7 +133,7 @@ GAIN_GROUP_COLORS_DARK = {
 # without wrapping or overflowing (checked by rendering, not just by eye).
 GAIN_STATE_LABELS = {"Delivered": "Delivered", "In use": "In use & developing", "Potential": "Potential"}
 
-# Gains & Outputs page: the "ADA / Personal" audience row (fig_audience_outputs) -- the
+# Gains & Outputs page: the "ADA or Project organization only" audience row (fig_audience_outputs) -- the
 # inward-facing counterpart to Internal/External users, built from Output level rather than a
 # boolean flag. TL_PALETTE[1]/_DARK[1], named rather than inlined so the one spot that needs an
 # "audience" hue distinct from both the state ramp and the group colors above has a single
@@ -1393,6 +1393,7 @@ GAINS_OVERVIEW_COLS = [
     "ID", "Category", "Goal", "Project", "Status", "Output level", "Expected gains",
     "Internal users", "External users", "Facility use / collaboration",
     "Publication potential", "Market-equivalent value", "Use pattern",
+    "ADA or Project organization only",
 ]
 GAINS_REUSE_COLS = [
     "ID", "Development / tool", "Came from (n)", "Came from: user projects",
@@ -1408,9 +1409,18 @@ GAIN_AUDIENCE_FLAGS = [
     "Internal users", "External users", "Facility use / collaboration",
     "Publication potential", "Market-equivalent value",
 ]
-# "Output level" values that mean the development was built for ADA or personal/internal use
-# rather than for anyone it would call a "user" -- the audience dimension the 5 flags above
-# never ask about. Drawn as fig_audience_outputs' own pinned first row.
+# The "ADA or Project organization only" flag -- a 6th x/blank Overview column, same shape as
+# the 5 above, but kept OUT of GAIN_AUDIENCE_FLAGS on purpose: it's drawn as
+# fig_audience_outputs' own pinned first row (an independent audience dimension the 5 flags
+# above never ask about: not "is there a user" but "is this for ADA/personal use or the
+# project's own organization, rather than for anyone it would call a user at all"), not folded
+# into the has-any-flag / "nowhere" split audience_coverage computes from the 5. Used to be
+# computed from "Output level" (Internal ADA / Internal Worker) rather than its own tickable
+# column -- GAIN_ADA_OUTPUT_LEVELS below is kept only as the one-time migration default for a
+# workbook that predates this column (see the ensure-column helper in
+# load_gains_sheets/load_expected_gains); once the column exists, Output level and this flag
+# are independent facts, and ticking one no longer touches the other.
+GAIN_ADA_FLAG_COL = "ADA or Project organization only"
 GAIN_ADA_OUTPUT_LEVELS = frozenset({"Internal ADA", "Internal Worker"})
 
 # The Gains sheet groups its gain columns under merged headers (row 2, not read as data since
@@ -1634,6 +1644,19 @@ def _is_parent(dev_id, project_name, led_to_by_name):
     return any(led_to_by_name.get(v) for v in _name_variants(project_name))
 
 
+def _ensure_ada_flag_column(overview):
+    """Add GAIN_ADA_FLAG_COL to an Overview DataFrame that predates it, seeded from the old
+    Output-level-based rule (GAIN_ADA_OUTPUT_LEVELS) so a workbook that has never seen this
+    column doesn't silently lose every development that used to read as "ADA or Project
+    organization only" the moment this code ships. A ONE-TIME default only -- once the column
+    exists (even all-blank, if someone unticks everything), it's left exactly as found; this
+    never overwrites a real tick with the Output-level guess."""
+    if GAIN_ADA_FLAG_COL not in overview.columns:
+        is_ada = overview.get("Output level", "").astype(str).str.strip().isin(GAIN_ADA_OUTPUT_LEVELS)
+        overview[GAIN_ADA_FLAG_COL] = ["x" if v else "" for v in is_ada]
+    return overview
+
+
 def _read_gains_sheet(sheet_name, valid_ids):
     """Read one sub-sheet of the live gains.xlsx, then keep only rows whose ID is a real
     development ID from Overview -- a cheap guard against a stray row typed under the data,
@@ -1713,6 +1736,8 @@ def load_gains_sheets():
     sheets = pd.read_excel(GAINS_PATH, sheet_name=None)
     for df in sheets.values():
         df.columns = [str(c).strip() for c in df.columns]
+    if "Overview" in sheets:
+        sheets["Overview"] = _ensure_ada_flag_column(sheets["Overview"])
     return sheets
 
 
@@ -1963,9 +1988,10 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     overview = pd.read_excel(GAINS_PATH, sheet_name="Overview")
     overview.columns = [str(c).strip() for c in overview.columns]
     overview = overview[overview["ID"].astype(str).str.strip() != ""].reset_index(drop=True)
+    overview = _ensure_ada_flag_column(overview)
     for col in ["ID", "Category", "Goal", "Project", "Status", "Output level", "Expected gains"]:
         overview[col] = overview[col].astype(str).str.strip()
-    for col in GAIN_AUDIENCE_FLAGS:
+    for col in GAIN_AUDIENCE_FLAGS + [GAIN_ADA_FLAG_COL]:
         overview[col] = overview[col].astype(str).str.strip().str.lower() == "x"
     # Fallback only -- nothing revisits "Use pattern" after add_development's one-time default,
     # so this is stale the moment a development has its own Reuse row; see the merge right
@@ -2495,14 +2521,14 @@ def audience_coverage(developments):
     the count a reader has no way to know anyone is missing. The prose stays folded away."""
     n_total = len(developments)
     has_flag = developments[GAIN_AUDIENCE_FLAGS].any(axis=1)
-    is_ada = developments["Output level"].isin(GAIN_ADA_OUTPUT_LEVELS)
+    is_ada = developments[GAIN_ADA_FLAG_COL]
     ada_only = developments[~has_flag & is_ada]
     nowhere = developments[~has_flag & ~is_ada]
     n_flagged = int(has_flag.sum())
 
     bits = [f"{n_flagged} of {n_total} developments carry at least one flag"]
     if len(ada_only):
-        bits.append(f"{len(ada_only)} appear only as ADA / Personal")
+        bits.append(f"{len(ada_only)} appear only as ADA or Project organization only")
     if len(nowhere):
         bits.append(f"{len(nowhere)} in no row at all")
     subtitle = "  ·  ".join(bits)
@@ -2511,11 +2537,11 @@ def audience_coverage(developments):
     detail = [
         f"- **The 5 flag rows** are the `x` columns on the gains workbook's Overview sheet. "
         f"**{n_flagged} of the {n_total} developments** carry at least one.",
-        "- **ADA / Personal** (orange marker) is a different column -- `Output level` = "
-        "Internal ADA or Internal Worker -- and a different question: not *is there an "
-        "internal user* but *is this for ADA or personal/internal use rather than for "
-        "anyone it would call a user at all*. Pinned first because that contrast is the "
-        "point, not its size.",
+        "- **ADA or Project organization only** (orange marker) is its own tickable column, "
+        "independent of the 5 flags above and of `Output level` -- a different question: not "
+        "*is there an internal user* but *is this for ADA or personal/internal use or the "
+        "project's own organization, rather than for anyone it would call a user at all*. "
+        "Pinned first because that contrast is the point, not its size.",
         "- **Potential external reach** is a *potential* -- the development could reach past "
         "the institution -- not a count of external users it already has.",
         f"- Bar colour is the usual Delivered / {in_use_label} / Potential split, so colour "
@@ -2524,14 +2550,15 @@ def audience_coverage(developments):
     if len(ada_only):
         detail.append(f"- **{len(ada_only)}** {_vb(len(ada_only), 'carries', 'carry')} no "
                       f"flag and so {_vb(len(ada_only), 'appears', 'appear')} only in the "
-                      f"ADA / Personal row -- no outside audience claimed yet "
+                      f"ADA or Project organization only row -- no outside audience claimed yet "
                       f"({_names(ada_only)}).")
     if len(nowhere):
-        # The one case the chart genuinely cannot show -- no flag AND no ADA output level
-        # means no row anywhere -- so this line is the only place it can be said at all.
+        # The one case the chart genuinely cannot show -- no flag AND no ADA/Project
+        # organization tick means no row anywhere -- so this line is the only place it can be
+        # said at all.
         detail.append(
             f"- **{len(nowhere)}** {_vb(len(nowhere), 'has', 'have')} neither a flag nor an "
-            f"ADA/Personal output level, so {_vb(len(nowhere), 'it', 'they')} "
+            f"ADA or Project organization only tick, so {_vb(len(nowhere), 'it', 'they')} "
             f"**{_vb(len(nowhere), 'appears', 'appear')} in no row of this chart at all** and "
             f"nothing on record says who {_vb(len(nowhere), 'it is', 'they are')} for "
             f"({_names(nowhere)}).")

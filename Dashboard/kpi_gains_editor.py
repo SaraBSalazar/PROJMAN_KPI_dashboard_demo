@@ -12,6 +12,9 @@ these are the controls that write it:
                              control rather than two: they are one cell on the Reuse sheet.
   - render_gain_toggles   -- the Gains page's own grid: developments down, gain types across,
                              a checkbox per cell. Also where a new development gets its row.
+  - render_audience_editor -- the Overview sheet's 5 audience flags + Output level, same grid
+                             shape as render_gain_toggles but one row per development with no
+                             gain-type axis.
   - render_value_editor   -- the Value sheet's market-equivalent prices as an editable table.
 
 They all write through kd.save_gains_sheets, which rewrites the whole file: the sheets
@@ -574,6 +577,70 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
                 col[pos_by_id[dev_id]] = "x" if bool(edited[gain].iloc[i]) else ""
             out[gain] = col
         sheets["Gains"] = out
+        try:
+            kd.save_gains_sheets(sheets)
+        except PermissionError:
+            st.error(_LOCKED_MSG)
+        else:
+            st.success("Saved to gains.xlsx. Reloading...")
+            st.rerun()
+
+
+def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
+    """The Overview sheet's 5 audience flags (Internal/External users, Facility use /
+    collaboration, Publication potential, Market-equivalent value) + the independent "ADA or
+    Project organization only" flag + Output level, as one editable grid -- same shape and
+    row-identity-keying as render_gain_toggles, just over Overview instead of Gains, and with
+    no gain-type axis (one row per development).
+
+    "ADA or Project organization only" is its own tickable column (kd.GAIN_ADA_FLAG_COL),
+    pinned first to match fig_audience_outputs' own pinned row -- independent of Output level,
+    which keeps its separate dropdown here untouched.
+
+    `row_ids`/`widget_key_suffix` work exactly as they do there: `row_ids` shows only those
+    development ids (the Gains & Outputs page's retired/dormant split calling this twice), and
+    saving still writes back against the FULL Overview sheet, matched by ID -- rows this call
+    doesn't show are never touched. `widget_key_suffix` keeps the two calls' widget keys apart.
+    """
+    overview_full = sheets["Overview"]
+    overview = overview_full[overview_full["ID"].isin(row_ids)].reset_index(drop=True) \
+        if row_ids is not None else overview_full
+    output_levels = sorted({_clean(o) for o in overview_full["Output level"] if _clean(o)})
+    flags = [kd.GAIN_ADA_FLAG_COL] + kd.GAIN_AUDIENCE_FLAGS
+    display = pd.DataFrame({"Development": [_clean(v) for v in overview["Project"]]})
+    for flag in flags:
+        display[flag] = [_clean(v).lower() == "x" for v in overview.get(flag, "")]
+    display["Output level"] = [_clean(v) for v in overview["Output level"]]
+
+    # Same row-identity-keying fix as render_gain_toggles' own key: st.data_editor tracks
+    # edits by row POSITION, not ID, so a key that stays put while the shown row set shifts
+    # (a development retired/added elsewhere between a tick landing and Save) would silently
+    # misattribute the stale edit to whatever now sits at that position.
+    row_sig = "-".join(overview["ID"].astype(str))
+    edited = st.data_editor(
+        display, hide_index=True, width="stretch",
+        key=f"audience_toggles{widget_key_suffix}_{row_sig}",
+        disabled=["Development"],
+        column_config={
+            "Development": st.column_config.TextColumn("Development / tool", width="medium"),
+            **{f: st.column_config.CheckboxColumn(f, width="small") for f in flags},
+            "Output level": st.column_config.SelectboxColumn(
+                "Output level", options=output_levels, width="small"),
+        },
+    )
+    if st.button("💾 Save audience & outputs", key=f"save_audience_toggles{widget_key_suffix}"):
+        out = overview_full.copy()
+        pos_by_id = {dev_id: pos for pos, dev_id in enumerate(out["ID"])}
+        for flag in flags:
+            col = out[flag].astype(object).tolist()
+            for i, dev_id in enumerate(overview["ID"]):
+                col[pos_by_id[dev_id]] = "x" if bool(edited[flag].iloc[i]) else ""
+            out[flag] = col
+        output_col = out["Output level"].astype(object).tolist()
+        for i, dev_id in enumerate(overview["ID"]):
+            output_col[pos_by_id[dev_id]] = _clean(edited["Output level"].iloc[i])
+        out["Output level"] = output_col
+        sheets["Overview"] = out
         try:
             kd.save_gains_sheets(sheets)
         except PermissionError:

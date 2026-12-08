@@ -9,7 +9,7 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from kpi_data import (
-    BASELINE, FINISHED_COLOR, GAIN_ADA_OUTPUT_LEVELS, GAIN_AUDIENCE_FLAGS, GAIN_GROUPS,
+    BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_GROUPS,
     GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK,
     MIN_DRAWN_MINUTES, MUTED,
     pack_lanes,
@@ -2050,7 +2050,7 @@ def _state_stack_traces(fig, df, label_col, state_colors, group_colors=None):
         # it in the header row right next to the title/subtitle. Same fix already applied to
         # the Reuse chart (fig_reuse_both_directions, see its own comment): that header-row
         # spot visibly collides with the subtitle once it runs long (e.g. "13 of 16
-        # developments carry at least one flag  ·  3 appear only as ADA / Personal").
+        # developments carry at least one flag  ·  3 appear only as ADA or Project organization only").
         legend=dict(x=1.02, y=1, xanchor="left", yanchor="top"),
         margin=dict(l=10, r=150, t=70, b=40),
     )
@@ -2260,13 +2260,14 @@ _AUDIENCE_FLAG_LABELS = {
 def fig_audience_outputs(developments, state_colors, ada_color, subtitle=None):
     """The 5 boolean audience/output flags (Internal users, External users, Facility use /
     collaboration, Publication potential, Market-equivalent value) PLUS one more row built
-    from a different column -- "ADA / Personal", `Output level` in {Internal ADA, Internal
-    Worker} -- the audience dimension those 5 flags never actually asked about: not "is there
-    an internal user" but "is this output for ADA or personal/internal use rather than for
-    anyone it would call a 'user' at all." Same Delivered/In use/Potential split as every other chart on this
+    from its own independent tickable column -- `kd.GAIN_ADA_FLAG_COL`, "ADA or Project
+    organization only" -- the audience dimension those 5 flags never actually asked about: not
+    "is there an internal user" but "is this output for ADA or personal/internal use or the
+    project's own organization, rather than for anyone it would call a 'user' at all." Same
+    Delivered/In use/Potential split as every other chart on this
     page; `state_colors` is the page's theme-matched kd.GAIN_STATE_COLORS / _DARK dict.
 
-    ADA / Personal is always pinned to the FIRST row, not sorted in by its count like the
+    ADA or Project organization only is always pinned to the FIRST row, not sorted in by its count like the
     other 5 -- the point it makes (inward-facing, as against the Internal/External USERS rows
     right below it) is about what kind of audience it is, not how big it is, and a future count
     change shuffling it mid-pack would bury that contrast. Its bars still split Delivered/In
@@ -2290,8 +2291,7 @@ def fig_audience_outputs(developments, state_colors, ada_color, subtitle=None):
             potential_projects=list(potential_rows["Project"]),
         )
 
-    ada_mask = developments["Output level"].isin(GAIN_ADA_OUTPUT_LEVELS)
-    rows = [_row("ADA / Personal", developments[ada_mask])]
+    rows = [_row("ADA or Project organization only", developments[developments[GAIN_ADA_FLAG_COL]])]
     for col in GAIN_AUDIENCE_FLAGS:
         rows.append(_row(_AUDIENCE_FLAG_LABELS.get(col, col), developments[developments[col]]))
     ada_row, rest = rows[:1], rows[1:]
@@ -2309,12 +2309,13 @@ def fig_audience_outputs(developments, state_colors, ada_color, subtitle=None):
 
     _state_stack_traces(fig, df, "Flag", state_colors)
 
-    # Override just the ADA/Personal tick label with a colour chip + bold text; every other
-    # label is handed back exactly as _state_stack_traces already wrapped it, so this changes
-    # nothing about how they render.
+    # Override just the "ADA or Project organization only" tick label with a colour chip +
+    # bold text; every other label is handed back exactly as _state_stack_traces already
+    # wrapped it, so this changes nothing about how they render.
     wrapped = [_wrap_label(v, 20) for v in df["Flag"]]
     ticktext = [
-        f'<span style="color:{ada_color}">■</span> <b>{w}</b>' if flag == "ADA / Personal" else w
+        f'<span style="color:{ada_color}">■</span> <b>{w}</b>'
+        if flag == "ADA or Project organization only" else w
         for flag, w in zip(df["Flag"], wrapped)
     ]
     fig.update_yaxes(tickmode="array", tickvals=wrapped, ticktext=ticktext)
