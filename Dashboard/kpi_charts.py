@@ -3235,15 +3235,57 @@ LANE_GAP = 0.04
 # The planned wash sits a touch wider than the tracked blocks, so a tracked stretch always
 # reads as sitting ON a calendar event rather than beside it.
 PLANNED_WIDTH = 0.94
-# A block shorter than this many minutes gets no inline label -- there is no room for text
-# that isn't clipped, and the tooltip carries it instead.
-LABEL_MIN_MINUTES = 25
-# A block shorter than THIS many minutes gets only its one-line label -- a second line fits
-# inside it on paper, but reads as a sliver rather than a line. Tuned by eye rather than
-# computed from pixel height, because the chart's overall height is clamped to 420-1150px
-# (see fig_week_calendar's `layout` below) so px-per-minute isn't constant -- a pixel
-# threshold would drift week to week; a duration cutoff, like LABEL_MIN_MINUTES, won't.
-LABEL_TWO_LINE_MINUTES = 45
+# Pixels per hour shown, and the clamp around it. These describe the PLOT AREA, not the whole
+# figure: the chart's own top/bottom margins (title block + day headers above, legend below)
+# are added on afterwards. Keeping the two separate is not cosmetic -- the label thresholds
+# below are derived from pixels per MINUTE, and measuring that against the full figure height
+# counts ~170px of margin as if blocks were drawn in it, which inflates the real figure by
+# ~1.3x and makes every cutoff that much too permissive (a label gets promised, then Plotly's
+# own uniformtext hides it for not fitting -- exactly the failure the thresholds exist to
+# prevent). Raising the per-hour rate alone would also do nothing for a week running past
+# midnight, which already pinned the old ceiling -- so the clamp moves with it.
+PX_PER_HOUR = 60
+MIN_PLOT_HEIGHT = 480
+MAX_PLOT_HEIGHT = 1400
+# What fig_week_calendar reserves above and below the plot area. Hoisted out of the
+# update_layout call at the bottom so the pixels-per-minute maths can subtract them; the two
+# must stay in step, which is why they are named here rather than written twice.
+MARGIN_TOP = 110
+MARGIN_BOTTOM = 60
+# A block shorter than this draws no inline label -- there is no room for text that isn't
+# clipped, and the tooltip carries it instead. fig_week_calendar computes the actual cutoff,
+# in minutes, from the pixels-per-minute this specific chart ends up with.
+# LABEL_PX_NEEDED is the floor below which Plotly's own uniformtext(mode="hide") drops a 10px
+# insidetext label. It is CALIBRATED against this chart rather than reasoned about: a sweep of
+# candidate values, each rendered to SVG via kaleido over real weeks, counting labels this
+# code asked for against <text class="bartext"> nodes Plotly actually drew. 19 is the smallest
+# value at which those two numbers agree -- nothing is promised and then silently eaten. Note
+# it does NOT match the 17px an isolated one-bar test gives: under uniformtext every inside
+# label in the figure shares one font size, so a block's label can be dropped over a DIFFERENT
+# block's text, and only a whole-figure measurement catches that.
+# LABEL_MIN_MINUTES_FLOOR is a backstop so the computed cutoff never promises a label at a
+# duration uniformtext would eat anyway.
+LABEL_PX_NEEDED = 19
+LABEL_MIN_MINUTES_FLOOR = 10
+# How many characters a FULL-width lane's label may carry (halved for two lanes, and so on).
+# This is a width guard, and under uniformtext it is not a per-block one: Plotly sizes every
+# inside label in the figure to ONE shared font size, so a single over-long label does not
+# merely overflow its own block -- it drags that shared size down until labels that would
+# otherwise have fitted are hidden too. Kept deliberately below what a full lane could hold,
+# because the browser width is unknowable here (the chart is drawn width="stretch") and a
+# truncated label that shows beats a complete one the renderer drops.
+LABEL_MAX_CHARS = 20
+# A second line (the description, under the project) needs the first line's own px plus
+# another text row -- no second helping of padding, since that's only paid once per block.
+# Calibrated the same way: 12px for the extra row, rather than a repeat of the first line's
+# own budget, is the smallest that keeps promised and drawn labels in step.
+LABEL_EXTRA_LINE_PX = 12
+# The planned layer needs its own, stricter version of the same cutoff. Its blocks are layout
+# shapes, and a shape's label is outside uniformtext's reach -- so where a tracked block that
+# cleared LABEL_PX_NEEDED but still didn't fit had its label quietly hidden, a planned one
+# would just draw it spilling over the edges. Nothing backstops this number, so it has to be
+# the real height: ~12px for a 10px line plus the label's 3px padding top and bottom.
+PLANNED_LABEL_PX_NEEDED = 18
 
 
 def _truncate(text, max_chars):
@@ -3255,17 +3297,18 @@ def _truncate(text, max_chars):
     return text[:max(max_chars - 1, 1)].rstrip() + "…"
 
 
-def _calendar_label(row, max_chars, drawn_minutes):
+def _calendar_label(row, max_chars, drawn_minutes, two_line_minutes):
     """What a tracked block says on its face: the project it's filed under leads, with its
     description joining as a second line once the block is drawn tall enough to carry one
-    without reading as a sliver. A block with no project falls back to the description alone
-    (today's behaviour for those), and one with neither falls back to its major task."""
+    without reading as a sliver (the hover always has the description regardless, for a
+    block too short for even that). A block with no project falls back to the description
+    alone, and one with neither falls back to its major task."""
     project = str(row.get("project") or "").strip()
     description = str(row.get("description") or "").strip()
     if not project:
         return _truncate(description or str(row.get("major_task") or "").strip(), max_chars)
     label = _truncate(project, max_chars)
-    if description and drawn_minutes >= LABEL_TWO_LINE_MINUTES:
+    if description and drawn_minutes >= two_line_minutes:
         label += "<br>" + _truncate(description, max_chars)
     return label
 
@@ -3282,7 +3325,7 @@ def _selection_outline(kinds_ids, selected, base_color, base_width):
     return colors, widths
 
 
-def _add_planned_layer(fig, planned, selected=None):
+def _add_planned_layer(fig, planned, px_per_min=1.0, width_factor=1.0):
     """Calendar events as a wash behind the tracked blocks -- what the week was *supposed*
     to be, with what it actually was drawn on top.
 
@@ -3293,45 +3336,77 @@ def _add_planned_layer(fig, planned, selected=None):
     Overlapping events are lane-packed exactly like tracked stretches, by the same function.
     A double-booked hour is common in a real calendar -- a group meeting and a photo call at
     once -- and stacking two washes leaves the lower one's title painted over by the upper
-    one's block. An event that overlaps nothing still gets the whole column."""
+    one's block. An event that overlaps nothing still gets the whole column.
+
+    Drawn as layout SHAPES rather than as a bar trace, and that is the whole point: a shape is
+    not a data point, so it cannot be hovered, clicked, selected, dimmed, or reported back to
+    Streamlit. A trace cannot be made click-proof -- in a Plotly cartesian chart hover and
+    click are the same mechanism (both resolve "which point is under the cursor" on the plot's
+    drag layer, not on the drawn element), and go.Bar has no flag to opt out of selection, so
+    anything hoverable here would also be clickable. With on_select="rerun" that made every
+    stray click on the wash dim the whole chart and cost a server round-trip, while the wash
+    deliberately overhangs the tracked blocks (PLANNED_WIDTH > COLUMN_WIDTH) and so sat in the
+    way of the small blocks the click was actually aimed at.
+
+    The cost, accepted knowingly: no hover on a calendar event. Its title is still printed on
+    the block, and the "Track something from the calendar" table on the page carries every
+    event's full title, span and hours.
+
+    Positioning mirrors what go.Bar did with base/offset/width: a bar spans
+    [x + offset, x + offset + width], so that arithmetic is just done here instead. Square
+    corners rather than the bar's cornerradius=3 -- a shape has no corner radius, and faking
+    one with an SVG arc would need a radius in data units, which on an axis where x counts
+    days and y counts minutes cannot be round in both directions at once.
+
+    `width_factor` is how much wider a column is here than in a seven-day week (1.0 for the
+    week itself, 7.0 for a single day), and only scales the label truncation below -- the same
+    adjustment the tracked blocks' own cap gets, so the two layers truncate alike in whichever
+    view is on screen.
+    """
     if not planned:
         return
     packed = pack_lanes(pd.DataFrame(planned))
-    lane_width = PLANNED_WIDTH / packed["lanes"].clip(lower=1)
     wash, edge = _rgba(TL_INK_SECONDARY, 0.13), _rgba(TL_INK_SECONDARY, 0.40)
-    # customdata is what a click comes back as: ("planned", the event's own occurrence key --
-    # kpi_calendar.occurrence_key, uid paired with its local start). The event rather than the
-    # block, because an event past midnight is two blocks and clicking either must offer the
-    # whole meeting; its name rather than its position in the event list, because that list is
-    # rebuilt on every rerun and a position means nothing against a different build of it.
-    keys = [("planned", str(row["event_key"])) for _, row in packed.iterrows()]
-    line_colors, line_widths = _selection_outline(keys, selected, edge, 1)
-    fig.add_trace(go.Bar(
-        customdata=[list(k) for k in keys],
-        x=packed["day"],
-        base=packed["start_min"],
-        y=(packed["end_min"] - packed["start_min"]).clip(lower=MIN_DRAWN_MINUTES),
-        offset=-PLANNED_WIDTH / 2 + packed["lane"] * lane_width,
-        width=(lane_width - LANE_GAP).clip(lower=0.04),
-        name="Planned (calendar)", legendgroup="__planned__",
-        marker=dict(color=wash, cornerradius=3,
-                    line=dict(color=line_colors, width=line_widths)),
-        # Truncated to what the lane can hold, the same way a tracked block's label is. Left
-        # full, a half-width lane fits no title at all and uniformtext hides both of them --
-        # which is how a double-booked hour ends up with two anonymous grey boxes.
-        text=[_truncate(row["title"], int(26 / max(int(row["lanes"]), 1)))
-              if row["end_min"] - row["start_min"] >= LABEL_MIN_MINUTES else ""
-              for _, row in packed.iterrows()],
-        textposition="inside", insidetextanchor="start",
-        insidetextfont=dict(size=10, color=TL_INK_SECONDARY),
-        hovertext=[f"<b>{row['title']}</b><br>calendar · {format_hm(row['hours'])}"
-                   for _, row in packed.iterrows()],
-        hoverinfo="text",
-    ))
+    label_min_minutes = max(LABEL_MIN_MINUTES_FLOOR,
+                            math.ceil(PLANNED_LABEL_PX_NEEDED / max(px_per_min, 1e-9)))
+    for i, (_, row) in enumerate(packed.iterrows()):
+        lanes = max(int(row["lanes"]), 1)
+        lane_width = PLANNED_WIDTH / lanes
+        x0 = row["day"] - PLANNED_WIDTH / 2 + row["lane"] * lane_width
+        y0 = row["start_min"]
+        fig.add_shape(
+            # "between" (not "below") puts the wash above the hour gridlines but still under
+            # the tracked bars -- "below" is beneath the grid too, which left a 15:00 line
+            # drawn straight across a 14:00-16:00 meeting that the old bar trace had covered.
+            type="rect", xref="x", yref="y", layer="between",
+            x0=x0, x1=x0 + max(lane_width - LANE_GAP, 0.04),
+            y0=y0, y1=y0 + max(row["end_min"] - row["start_min"], MIN_DRAWN_MINUTES),
+            fillcolor=wash, line=dict(color=edge, width=1),
+            # Truncated to what the lane can hold, the same way a tracked block's label is.
+            # Left full, a half-width lane fits no title at all -- which is how a double-booked
+            # hour ends up with two boxes of overspilling text. The trace version could lean on
+            # uniformtext(mode="hide") to drop a label that still didn't fit; a shape label is
+            # outside that, so label_min_minutes and this truncation are the whole guard now.
+            label=dict(
+                text=(_truncate(row["title"], int(26 * width_factor / lanes))
+                      if row["end_min"] - row["start_min"] >= label_min_minutes else ""),
+                font=dict(size=10, color=TL_INK_SECONDARY),
+                # Matches where the bar put it: pinned to the block's start (the top, on this
+                # downward axis) and centred across the lane, not ragged against its left edge.
+                textposition="top center", padding=3),
+            # One legend swatch for the layer, not one per event. Plotly draws a shape's legend
+            # item from the shape itself, so the first one carries the name and the rest join
+            # its legendgroup silently -- and toggling it still hides every planned block.
+            # legendrank below the traces' default 1000 keeps this swatch first, where being
+            # the first trace added used to put it.
+            name="Planned (calendar)", legendgroup="__planned__", showlegend=(i == 0),
+            legendrank=500,
+        )
 
 
 def fig_week_calendar(segments, week_start, color_by="category", colors=None,
-                      now=None, title=None, height=None, planned=None, selected=None):
+                      now=None, title=None, height=None, planned=None, selected=None,
+                      days=None):
     """The week as a calendar grid: one column per day, time of day down the side, one
     rounded block per tracked stretch, colored by `color_by` ("category" or "project").
 
@@ -3348,9 +3423,18 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     happen, and this is what did". They are never part of `colors`: planned time is not
     another category to compare against the real ones.
 
-    `selected` is a ("tracked", entry id) or ("planned", occurrence key) pair -- whatever was
-    last clicked. That block gets a ring instead of its hairline, so the edit panel under the
-    chart is visibly attached to a block rather than floating free of it.
+    `days` picks which of the week's columns are drawn, as weekday numbers (0 = Monday).
+    The default is the whole week; passing a single day is the page's day view. It is a
+    PARAMETER rather than a second figure function on purpose -- the two views are the same
+    chart over a different column set, and forking it would mean every future label, height
+    or hover fix had to be made twice. `segments` and `planned` are still the whole week's:
+    the filtering happens here, so the day totals, the subtitle and the now-line all agree
+    with what is actually on screen. Expected to be contiguous (a whole week or one day);
+    a gapped subset draws the days in between as empty columns rather than closing up.
+
+    `selected` is a ("tracked", entry id) pair -- the block last clicked, which can only ever
+    be a tracked one. That block gets a ring instead of its hairline, so the edit panel under
+    the chart is visibly attached to a block rather than floating free of it.
 
     `height` defaults to roughly a fixed number of pixels per hour SHOWN, so an hour is the
     same height whether the week spans a working day or (because something ran past midnight)
@@ -3362,27 +3446,35 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     under it."""
     colors = colors or {}
     week_start = pd.Timestamp(week_start).normalize()
-    day_totals = [0.0] * 7
+    days = sorted({int(d) for d in (range(7) if days is None else days) if 0 <= int(d) <= 6})
+    days = days or list(range(7))
+    if len(days) < 7:
+        # Filtered here rather than at the call site so everything downstream -- the totals,
+        # the subtitle counts, the time window the height is derived from -- describes the
+        # columns actually drawn, instead of a week the viewer can only see one day of.
+        if len(segments):
+            segments = segments[segments["day"].astype(int).isin(days)]
+        if planned:
+            planned = [b for b in planned if int(b["day"]) in days]
+    day_totals = {d: 0.0 for d in days}
     if len(segments):
         for day, hours in segments.groupby("day")["hours"].sum().items():
-            if 0 <= int(day) <= 6:
+            if int(day) in day_totals:
                 day_totals[int(day)] = float(hours)
-    week_total = sum(day_totals)
+    shown_total = sum(day_totals.values())
 
     title = title or f"Week of {format_week_label(week_start, week_start + pd.Timedelta(6, 'D'))}"
     fig = go.Figure()
 
     if not len(segments) and not planned:
         fig.update_layout(**base_layout(title, width=None, height=360,
-                                        subtitle="Nothing tracked this week yet"),
+                                        subtitle="Nothing tracked this day yet"
+                                        if len(days) == 1 else "Nothing tracked this week yet"),
                           margin=dict(l=60, r=20, t=70, b=30))
         fig.update_xaxes(visible=False)
         fig.update_yaxes(visible=False)
         _empty(fig, "Start the timer, or add an entry by hand, and it shows up here")
         return fig
-
-    # Added before the tracked traces so it sits underneath them.
-    _add_planned_layer(fig, planned, selected)
 
     seg = segments.copy()
     group_order = []
@@ -3400,6 +3492,45 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         group_order = list(
             seg.groupby("_group")["hours"].sum().sort_values(ascending=False).index)
 
+    # Computed here, ahead of the labels and the planned layer below, because both need it:
+    # the visible time window decides the chart's height, and the height is what the label
+    # cutoff is derived from (see LABEL_PX_NEEDED above).
+    edges = ([(seg["start_min"].min(), (seg["start_min"] + seg["_draw_min"]).max())]
+             if len(seg) else [])
+    edges += ([(min(b["start_min"] for b in planned), max(b["end_min"] for b in planned))]
+             if planned else [])
+    starts, ends = min(e[0] for e in edges), max(e[1] for e in edges)
+    lo = max(0, math.floor(starts / 60) * 60 - 30)
+    hi = min(1440, math.ceil(ends / 60) * 60 + 30)
+    if hi - lo < 360:  # never zoom tighter than a 6-hour window -- a two-entry day otherwise
+        hi = min(1440, lo + 360)  # renders as two enormous slabs with no sense of a day
+        lo = max(0, hi - 360)
+
+    # The plot area is sized first and the margins added on, rather than the other way round:
+    # blocks are drawn in the plot area alone, so that is what "60px per hour" has to mean and
+    # what the label cutoffs below have to measure against. An explicit `height` is a whole-
+    # figure number (that is what Plotly takes), so the margins come back off it here.
+    plot_height = (height - MARGIN_TOP - MARGIN_BOTTOM if height else
+                   min(max((hi - lo) / 60 * PX_PER_HOUR, MIN_PLOT_HEIGHT), MAX_PLOT_HEIGHT))
+    plot_height = max(plot_height, 1)
+    chart_height = int(plot_height + MARGIN_TOP + MARGIN_BOTTOM)
+    px_per_min = plot_height / max(hi - lo, 1)
+    label_min_minutes = max(LABEL_MIN_MINUTES_FLOOR, math.ceil(LABEL_PX_NEEDED / px_per_min))
+    label_two_line_minutes = max(
+        label_min_minutes, math.ceil((LABEL_PX_NEEDED + LABEL_EXTRA_LINE_PX) / px_per_min))
+
+    # Shapes with layer="between", so they sit above the gridlines but underneath the tracked
+    # traces however they are ordered -- and, being shapes rather than points, take no part in
+    # click selection.
+    _add_planned_layer(fig, planned, px_per_min, 7 / len(days))
+
+    # LABEL_MAX_CHARS is calibrated against a seven-column week. Showing fewer columns gives
+    # every block proportionally more width -- a single day is roughly seven times the room --
+    # so the cap scales with the column count rather than staying at a width guard that is no
+    # longer the binding one. For the full week this is 7/7, i.e. exactly the number it has
+    # always been, so the week view's labels are untouched by it.
+    column_chars = LABEL_MAX_CHARS * 7 / len(days)
+
     for group in group_order:
         sub = seg[seg["_group"] == group]
         fill = colors.get(group) or TL_INK_MUTED
@@ -3409,9 +3540,9 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             drawn = row["_draw_min"]
             # Two lanes already halve the width; past that there is no room for text that
             # would not be clipped, so the label drops out and the tooltip carries it.
-            max_chars = int(26 / max(int(row["lanes"]), 1))
-            label = (_calendar_label(row, max_chars, drawn)
-                     if drawn >= LABEL_MIN_MINUTES and row["lanes"] <= 2 else "")
+            max_chars = int(column_chars / max(int(row["lanes"]), 1))
+            label = (_calendar_label(row, max_chars, drawn, label_two_line_minutes)
+                     if drawn >= label_min_minutes and row["lanes"] <= 2 else "")
             # The still-running block is italic rather than a different colour: colour here
             # already means "what this is filed under", and a second meaning for it is
             # exactly what makes a chart unreadable.
@@ -3437,6 +3568,16 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
         keys = [("tracked", str(row["id"])) for _, row in sub.iterrows()]
         line_colors, line_widths = _selection_outline(keys, selected, TL_SURFACE, 1.5)
+        # Plotly dims the unpicked blocks the instant a click lands, client-side -- then the
+        # rerun sends a fresh figure, and with nothing here to say what is selected the dim
+        # vanishes just as the panel opens. Saying it in the figure keeps it: the hit trace
+        # gets its own point index, every other trace gets an EMPTY list, which is what tells
+        # Plotly "nothing in this one is selected" (leaving it unset means no selection
+        # styling at all, i.e. the blocks pop back to full strength). Styling is left to
+        # Plotly's own default so the state the rerun lands in looks like the one the click
+        # produced, rather than a second, slightly different dim.
+        hits = ([i for i, k in enumerate(keys) if tuple(selected) == tuple(k)]
+                if selected is not None else None)
         fig.add_trace(go.Bar(
             x=sub["day"], base=sub["start_min"], y=sub["_draw_min"],
             offset=sub["_offset"], width=sub["_width"],
@@ -3448,21 +3589,16 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             # that hairline for a ring, which is the one case it carries meaning.
             marker=dict(color=fill, cornerradius=3,
                         line=dict(color=line_colors, width=line_widths)),
+            selectedpoints=hits,
             text=labels, textposition="inside", insidetextanchor="start",
             insidetextfont=dict(size=10, color=ink),
+            # Pinned horizontal. Left to itself Plotly turns a label on its side when it would
+            # fit better that way, which on a tall block in a narrow day column is most of
+            # them -- and a calendar you have to tilt your head to read is worse than one that
+            # says less. Width is handled by truncating to LABEL_MAX_CHARS instead.
+            textangle=0,
             hovertext=hovers, hoverinfo="text",
         ))
-
-    edges = ([(seg["start_min"].min(), (seg["start_min"] + seg["_draw_min"]).max())]
-             if len(seg) else [])
-    edges += ([(min(b["start_min"] for b in planned), max(b["end_min"] for b in planned))]
-             if planned else [])
-    starts, ends = min(e[0] for e in edges), max(e[1] for e in edges)
-    lo = max(0, math.floor(starts / 60) * 60 - 30)
-    hi = min(1440, math.ceil(ends / 60) * 60 + 30)
-    if hi - lo < 360:  # never zoom tighter than a 6-hour window -- a two-entry day otherwise
-        hi = min(1440, lo + 360)  # renders as two enormous slabs with no sense of a day
-        lo = max(0, hi - 360)
 
     tickvals = list(range(int(math.ceil(lo / 60) * 60), int(hi) + 1, 60))
     fig.update_yaxes(
@@ -3473,24 +3609,24 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         tickfont=dict(size=11, color=TL_INK_MUTED),
     )
     fig.update_xaxes(
-        range=[-0.5, 6.5], tickvals=list(range(7)),
+        range=[days[0] - 0.5, days[-1] + 0.5], tickvals=days,
         ticktext=[f"<b>{DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}</b>"
                   f"<br><span style='font-size:11px'>"
                   f"{format_hm(day_totals[d]) if day_totals[d] else '—'}</span>"
-                  for d in range(7)],
+                  for d in days],
         side="top", showgrid=False, zeroline=False,
         tickfont=dict(size=12, color=TL_INK_SECONDARY),
     )
     # Day separators: a linear axis can only put gridlines on its ticks, which are the column
     # centres -- the lines belong between the columns, so they are drawn as shapes.
-    for x in [d + 0.5 for d in range(6)]:
+    for x in [d + 0.5 for d in days[:-1]]:
         fig.add_shape(type="line", x0=x, x1=x, y0=lo, y1=hi, layer="below",
                       line=dict(color=TL_GRID, width=1))
 
     if now is not None:
         now = pd.Timestamp(now)
         day = int((now.normalize() - week_start).days)
-        if 0 <= day <= 6:
+        if day in days:
             now_min = now.hour * 60 + now.minute + now.second / 60
             if lo <= now_min <= hi:
                 # Deliberately ink, not a status colour: "now" is a reference mark, and
@@ -3505,9 +3641,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                                    xanchor="left", yanchor="top",
                                    font=dict(size=10, color=TL_INK_SECONDARY))
 
-    layout = base_layout(title, width=None,
-                         height=height or int(min(max((hi - lo) / 60 * 46, 420), 1150)),
-                         subtitle=f"{format_hm(week_total)} tracked · "
+    layout = base_layout(title, width=None, height=chart_height,
+                         subtitle=f"{format_hm(shown_total)} tracked · "
                                   f"{len(segments['id'].unique()) if len(segments) else 0} entries"
                                   + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
                                      if planned else ""))
@@ -3523,7 +3658,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     fig.update_layout(
         **layout,
         barmode="overlay", bargap=0,
-        margin=dict(l=60, r=20, t=110, b=60),
+        margin=dict(l=60, r=20, t=MARGIN_TOP, b=MARGIN_BOTTOM),
         # Every inside label is drawn at one size, and one that still doesn't fit its block is
         # HIDDEN rather than shrunk to illegibility or clipped. This is the "measure first"
         # half of the label rule: the tooltip carries what the block has no room to say.
@@ -3539,8 +3674,12 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
 
 def calendar_selection(event):
-    """The ("tracked", id) / ("planned", occurrence key) pair behind a click on
-    fig_week_calendar, or None when nothing is selected.
+    """The ("tracked", entry id) pair behind a click on fig_week_calendar, or None when
+    nothing is selected.
+
+    Only tracked blocks can be selected: they are the only traces, and the only thing
+    carrying customdata. The planned layer is drawn as layout shapes, which are not data
+    points and so report no clicks at all (see _add_planned_layer).
 
     Streamlit hands plotly selections back as either an attribute object or a plain dict
     depending on how the chart was rendered, and a point carries `customdata` only when the
@@ -3561,8 +3700,7 @@ def calendar_selection(event):
     data = first.get("customdata") if isinstance(first, dict) else getattr(first, "customdata", None)
     if not data or len(data) < 2:
         return None
-    kind = str(data[0])
-    if kind in ("planned", "tracked"):
+    if str(data[0]) == "tracked":
         ident = str(data[1])
-        return (kind, ident) if ident else None
+        return ("tracked", ident) if ident else None
     return None

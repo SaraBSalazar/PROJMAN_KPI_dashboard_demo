@@ -294,64 +294,24 @@ def _nudge(time_key, date_key, minutes):
     st.session_state[time_key] = moved.time()
 
 
-def render_block_editor(selected, events):
+def render_block_editor(selected):
     """The panel under the calendar for whichever block was last clicked.
 
-    A tracked block opens as itself -- times, tags, description -- with ±15-minute nudges on
-    each end, which is what dragging an edge would have been for. A calendar block can't be
-    edited (the dashboard only ever reads a calendar), so it opens as an offer to track the
-    meeting instead, prefilled with its own times.
+    Only a tracked block can be clicked at all -- the grey calendar wash is drawn as layout
+    shapes, which carry no click (see kpi_charts._add_planned_layer) -- so this only ever
+    opens a tracked stretch: times, tags, description, with ±15-minute nudges on each end,
+    which is what dragging an edge would have been for. Turning a calendar event into tracked
+    time lives in the "Track something from the calendar" table further down the page.
 
-    Both kinds are looked up by NAME, never by position: a calendar event by its occurrence
-    key (kcal.occurrence_key), a tracked stretch by its entry id. `events` is rebuilt from
-    scratch on every rerun -- a week change or a calendar refetch between the click and this
-    run gives it different contents -- and a name that isn't in the list any more means the
-    selection is stale, which closes the panel rather than opening it on whatever happens to
-    be there instead."""
-    kind, ident = selected
+    The block is looked up by NAME, never by position -- a tracked stretch by its entry id.
+    An id that isn't in the week any more means the selection is stale, which closes the panel
+    rather than opening it on whatever happens to be there instead."""
+    _kind, ident = selected
     if not isinstance(ident, str) or not ident:
         # A selection left in session_state by an older build of this page (it used to hold a
         # position in the event list, an int). Nothing can be resolved from it, and guessing
         # is exactly the failure this lookup-by-name exists to prevent.
         _clear_selection()
-        return
-
-    # --- a calendar event -------------------------------------------------------------------
-    if kind == "planned":
-        event = next((e for e in events if e.get("key") == ident), None)
-        if event is None:
-            _clear_selection()
-            return
-        already = kcal.tracked_overlap(event, entries)
-        with st.container(border=True):
-            head, close = st.columns([6, 1])
-            head.markdown(f"#### 📅 {html.escape(event['title'])}")
-            head.caption(f"{event['from']:%A %d %B, %H:%M}–{event['to']:%H:%M} · "
-                         f"{kd.format_hm(event['hours'])} in the calendar"
-                         + (f" · **{kd.format_hm(already)} already tracked**" if already > 0.05 else ""))
-            if close.button("✕", key=f"tt_sel_close_planned_{ident}", help="Close this panel"):
-                _clear_selection()
-                st.rerun()
-            st.caption("Calendar events are drawn for comparison and count toward nothing. "
-                       "This is where one becomes real tracked time — and it's still an "
-                       "ordinary entry afterwards, editable and deletable like any other.")
-            t1, t2, t3 = st.columns(3)
-            p = t1.selectbox("Project", project_options(), index=None, accept_new_options=True,
-                             key=f"tt_sel_project_{ident}", format_func=pin_label,
-                             placeholder="pick or type")
-            c = t2.selectbox("Category", options["categories"], index=None, accept_new_options=True,
-                             key=f"tt_sel_category_{ident}", placeholder="pick or type")
-            t = t3.selectbox("Major task", options["major_tasks"], index=None,
-                             accept_new_options=True, key=f"tt_sel_task_{ident}", placeholder="pick or type")
-            if st.button("➕ Track this meeting", key=f"tt_sel_track_{ident}", type="primary"):
-                _clear_selection()
-                st.session_state.pop("tt_paused", None)
-                save_entries(
-                    kd.add_entry(entries, event["from"], event["to"],
-                                 description=event["title"].replace("\n", " "),
-                                 project=p, category=c, major_task=t),
-                    f"Tracked “{event['title'][:40]}”. Its times are the calendar's — "
-                    "change them below if it ran over.")
         return
 
     # --- a tracked stretch --------------------------------------------------------------------
@@ -764,15 +724,44 @@ tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"])
 
 # --- View 1: the calendar -------------------------------------------------------------------
 with tab_cal:
-    c_opt1, c_opt2 = st.columns([2, 2])
-    color_by_label = c_opt1.radio("Colour blocks by", ["Category", "Project"], horizontal=True,
+    c_opt1, c_opt2, c_opt3 = st.columns([1.4, 2, 2])
+    view_label = c_opt1.radio("Show", ["Week", "Day"], horizontal=True, key="tt_cal_view",
+                              help="The same calendar over one column instead of seven — a "
+                                   "single day gets the full width, so a block too narrow to "
+                                   "label in the week view can carry one here.")
+    color_by_label = c_opt2.radio("Colour blocks by", ["Category", "Project"], horizontal=True,
                                   key="tt_color_by",
                                   help="Category uses the same colours as every chart on the "
                                        "Overview page, so a week reads the same way here as it does there.")
-    show_planned = bool(planned_blocks) and c_opt2.toggle(
+    show_planned = bool(planned_blocks) and c_opt3.toggle(
         "Show what the calendar planned", value=True, key="tt_show_planned",
         help="Your work calendar's events, drawn as a grey wash behind the tracked blocks.")
     color_by = LEVELS[color_by_label]
+
+    # The day picker holds a WEEKDAY NUMBER rather than a date or a label: the week nav above
+    # can move the week under it at any time, and a number stays meaningful when it does (the
+    # same weekday of whichever week is shown), where a stored date or a "Mon 8" label would
+    # not. Defaults to today when the week on screen is the one today is in.
+    if "tt_cal_day" not in st.session_state:
+        st.session_state["tt_cal_day"] = (NOW.weekday()
+                                          if week_start == kd.week_start_of(NOW) else 0)
+    week_view = view_label == "Week"
+    if week_view:
+        view_days = list(range(7))
+    else:
+        st.radio(
+            "Day", list(range(7)), horizontal=True, key="tt_cal_day",
+            label_visibility="collapsed",
+            format_func=lambda d: f"{kc.DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}")
+        view_days = [int(st.session_state["tt_cal_day"])]
+
+    # Same reason changing week closes the edit panel (see the week nav above): a panel for a
+    # block that is no longer drawn is a panel floating free of the calendar it belongs to.
+    # Changing day is that same move inside one week, so it gets the same treatment. Safe to
+    # clear here -- the panel builds its own widgets further down this run, not before it.
+    if st.session_state.setdefault("tt_days_of_selection", view_days) != view_days:
+        st.session_state["tt_days_of_selection"] = view_days
+        _clear_selection()
 
     if cal_error and cal_settings["url"]:
         st.warning(f"Calendar: {cal_error}", icon="📅")
@@ -793,20 +782,48 @@ with tab_cal:
     # of. Snapshotting the chart's own `now` instead, and only moving it on something that
     # already means "show me something current", keeps the figure a click lands on identical
     # to the one this run reads back.
-    if st.session_state.get("tt_chart_week") != week_start:
+    # Keyed on the shown COLUMNS as well as the week: a day view is a different figure for
+    # the same week, so a day change that left `now` where it was would hand the next run a
+    # chart whose id no longer matches the one the click landed on -- and the click then
+    # reads back as no selection at all, which is the very thing this snapshot prevents.
+    chart_key = (week_start, tuple(view_days))
+    if st.session_state.get("tt_chart_week") != chart_key:
         st.session_state["tt_chart_now"] = NOW
-        st.session_state["tt_chart_week"] = week_start
+        st.session_state["tt_chart_week"] = chart_key
     chart_now = st.session_state["tt_chart_now"]
     chart_segments = kd.entry_segments(entries, week_start, now=chart_now)
 
     # The chart reports clicks back (on_select="rerun"); kc.calendar_selection turns a
-    # clicked point into ("tracked", entry id) or ("planned", occurrence key) via the customdata
-    # each bar carries. The pick is then kept in session_state rather than read fresh from
-    # the chart every time, so the panel below survives its own buttons' reruns.
+    # clicked point into ("tracked", entry id) via the customdata each tracked bar carries.
+    # Only tracked blocks report anything -- the grey calendar wash is layout shapes, not
+    # points. The pick is then kept in session_state rather than read fresh from the chart
+    # every time, so the panel below survives its own buttons' reruns.
+    #
+    # Read BEFORE the chart is drawn, which is what makes a click cost ONE page run instead
+    # of two. A click already spends a rerun getting here; reading it only after the figure
+    # has been built means the figure that run draws still shows the OLD selection, so the
+    # ring and the dim need a second rerun to appear -- two round-trips and two re-renders
+    # of the whole page for one click, which is the lag. st.session_state holds the widget's
+    # value under its key, and at this point in the run that is still the chart as it was
+    # when the click landed, so the pick is available before the new figure is built.
+    #
+    # The post-chart block below is kept as a fallback rather than deleted: the widget's own
+    # id is hashed from the WHOLE figure (see above), so if a build of Streamlit ever stops
+    # carrying the value across to the key this early, the click still lands -- it just costs
+    # the second rerun again, which is what it has always cost. Whichever path fires first
+    # wins; the equality guard stops the other from firing after it.
+    if not READONLY:
+        early = kc.calendar_selection(st.session_state.get("tt_calendar"))
+        if early is not None and early != st.session_state.get("tt_selected"):
+            _clear_selection()
+            st.session_state["tt_selected"] = early
+
+    chart_title = (f"Week of {week_label}" if week_view else
+                   f"{(week_start + pd.Timedelta(view_days[0], 'D')):%A %d %B %Y}")
     chart_event = st.plotly_chart(
         kc.fig_week_calendar(chart_segments, week_start, color_by=color_by,
                              colors=colors_for(color_by), now=chart_now,
-                             title=f"Week of {week_label}",
+                             title=chart_title, days=view_days,
                              planned=planned_blocks if show_planned else None,
                              selected=st.session_state.get("tt_selected")),
         width="stretch", key="tt_calendar",
@@ -823,19 +840,31 @@ with tab_cal:
             st.rerun()
 
     st.caption("One block per stretch of work, placed at the hour it happened. **Click one to "
-               "edit it.** Overlapping stretches sit side by side; a stretch running past "
-               "midnight is drawn in both days. Hover for the description, how it's filed, and "
-               "the exact span. Day totals are in the column headers.")
+               "edit it** — only the tracked (colored) blocks are clickable. Overlapping "
+               "stretches sit side by side; a stretch running past midnight is drawn in both "
+               "days. Hover for the description, how it's filed, and the exact span. Day totals "
+               "are in the column headers."
+               + ("" if week_view else " Everything below the chart still covers the whole "
+                                       "week — only the calendar is showing one day."))
 
     if not READONLY and st.session_state.get("tt_selected"):
-        render_block_editor(st.session_state["tt_selected"], planned_events)
+        render_block_editor(st.session_state["tt_selected"])
 
     if show_planned:
-        share = f" — {tracked_hours / planned_hours:.0%} of it" if planned_hours else ""
-        st.caption(f"Grey blocks are calendar events: **{kd.format_hm(planned_hours)}** planned "
-                   f"this week against **{kd.format_hm(tracked_hours)}** tracked{share}. "
-                   "They're drawn for comparison only — nothing from the calendar counts as "
-                   "tracked time until you add it below."
+        # Scoped to the columns on screen, so the sentence under the chart counts the blocks
+        # the chart actually drew rather than six days the day view is not showing.
+        shown_planned = (planned_hours if week_view else
+                         sum(b["hours"] for b in planned_blocks if b["day"] in view_days))
+        shown_tracked = (tracked_hours if week_view else
+                         (float(segments[segments["day"].isin(view_days)]["hours"].sum())
+                          if len(segments) else 0.0))
+        span_word = "this week" if week_view else "that day"
+        share = f" — {shown_tracked / shown_planned:.0%} of it" if shown_planned else ""
+        st.caption(f"Grey blocks are calendar events: **{kd.format_hm(shown_planned)}** planned "
+                   f"{span_word} against **{kd.format_hm(shown_tracked)}** tracked{share}. "
+                   "They're drawn for comparison only — not clickable, and no tooltip, so they "
+                   "can't steal a click meant for the block underneath. Each one carries its "
+                   "title; to turn one into real tracked time, use the table below."
                    + (f"  \nAll-day events this week (not drawn, they aren't blocks of work): "
                       f"*{', '.join(all_day_titles)}*." if all_day_titles else ""))
 
