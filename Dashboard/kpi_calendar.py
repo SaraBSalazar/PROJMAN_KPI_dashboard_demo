@@ -334,6 +334,21 @@ def _instances(event, window_start, window_end):
     return [(occ, occ + duration) for occ in occurrences if occ not in excluded]
 
 
+def occurrence_key(uid, local_start):
+    """One calendar occurrence's stable name: its UID paired with the local start it was
+    expanded to.
+
+    The UID alone will not do. A recurring event hands the SAME uid to every instance
+    events_in_week expands it into, so a daily meeting produces five identically-uid'd
+    entries in one week. Pairing it with the occurrence's own start is the convention this
+    module already follows for recurrence overrides (the `overrides` set below), so the two
+    stay readable as the same idea.
+
+    Collapsed to a string because it travels through a Plotly point's customdata, which only
+    carries JSON."""
+    return f"{uid}@{local_start.isoformat()}"
+
+
 def events_in_week(ics_text, week_start, settings=None):
     """The calendar's timed events for the Monday-start week, as dicts with `title`, `from`,
     `to` (naive local) and `hours`, earliest first -- plus, separately, the titles of any
@@ -374,6 +389,7 @@ def events_in_week(ics_text, week_start, settings=None):
                 continue
             timed.append({
                 "uid": event["uid"], "title": event["title"] or "(no title)",
+                "key": occurrence_key(event["uid"], local_start),
                 "from": local_start, "to": local_end,
                 "hours": (local_end - local_start).total_seconds() / 3600,
             })
@@ -394,14 +410,20 @@ def planned_blocks(events, week_start):
     """Calendar events cut into one drawable block per day, the same shape
     kpi_data.entry_segments produces for tracked time -- so the week grid can draw both
     against one pair of axes. Returns a list of dicts with day / start_min / end_min /
-    title / hours / event_index.
+    title / hours / event_key.
 
-    `event_index` points back into `events`, because one event past midnight becomes two
-    blocks and clicking either of them has to offer the WHOLE meeting to track, not the
-    half that happens to be on the day that was clicked."""
+    `event_key` names the whole EVENT the block came from (see occurrence_key), because one
+    event past midnight becomes two blocks and clicking either of them has to offer the
+    WHOLE meeting to track, not the half that happens to be on the day that was clicked.
+
+    It is the occurrence's own name rather than its position in `events`, because the two
+    halves of a click -- the chart a click lands on, and the run that reads the click back --
+    are built from separately recomputed event lists: a week change or a calendar refetch
+    between them renumbers every position, and the panel would then open on a different
+    meeting than the one clicked."""
     week_start = datetime.combine(_as_date(week_start), time.min)
     blocks = []
-    for index, event in enumerate(events):
+    for event in events:
         start, end = event["from"], max(event["to"], event["from"])
         day = datetime.combine(start.date(), time.min)
         while day < end and day < week_start + timedelta(7):
@@ -410,7 +432,7 @@ def planned_blocks(events, week_start):
             if hi > lo:
                 blocks.append({
                     "day": (day - week_start).days, "title": event["title"],
-                    "event_index": index,
+                    "event_key": event.get("key") or occurrence_key(event["uid"], start),
                     "start_min": (lo - day).total_seconds() / 60,
                     "end_min": (hi - day).total_seconds() / 60,
                     "hours": (hi - lo).total_seconds() / 3600,

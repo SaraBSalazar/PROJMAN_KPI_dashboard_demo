@@ -225,6 +225,21 @@ def running_clock(started_iso, idle_minutes=None):
         st.markdown(f'<div class="{cls}">{label} · idle {im}:{isec:02d}</div>',
                     unsafe_allow_html=True)
 
+        # Fire a full-app rerun on the RETURN edge (flagged -> not flagged), not the departure
+        # edge -- the page's own caption promises "you are asked when you come back, not
+        # interrupted while you're away", and by the time you're back ka.away_periods already
+        # has the open idle span to report (the watcher keeps extending it on every poll). The
+        # latch is keyed to this entry's own start time so it can't fire from a stale flag left
+        # over by a previous, already-finished timer. st.rerun() inside a fragment defaults to
+        # scope="fragment", which would just rerun this clock and never surface the away panel
+        # -- scope="app" is required. Without the latch this would fire every second for the
+        # whole away window instead of once on return.
+        latch_key = f"tt_away_latch_{started_iso}"
+        if flagged:
+            st.session_state[latch_key] = True
+        elif st.session_state.pop(latch_key, False):
+            st.rerun(scope="app")
+
 
 def save_entries(frame, success, remember=True):
     """Write the tracker store and rerun, or explain why it couldn't be written."""
@@ -285,15 +300,28 @@ def render_block_editor(selected, events):
     A tracked block opens as itself -- times, tags, description -- with ±15-minute nudges on
     each end, which is what dragging an edge would have been for. A calendar block can't be
     edited (the dashboard only ever reads a calendar), so it opens as an offer to track the
-    meeting instead, prefilled with its own times."""
+    meeting instead, prefilled with its own times.
+
+    Both kinds are looked up by NAME, never by position: a calendar event by its occurrence
+    key (kcal.occurrence_key), a tracked stretch by its entry id. `events` is rebuilt from
+    scratch on every rerun -- a week change or a calendar refetch between the click and this
+    run gives it different contents -- and a name that isn't in the list any more means the
+    selection is stale, which closes the panel rather than opening it on whatever happens to
+    be there instead."""
     kind, ident = selected
+    if not isinstance(ident, str) or not ident:
+        # A selection left in session_state by an older build of this page (it used to hold a
+        # position in the event list, an int). Nothing can be resolved from it, and guessing
+        # is exactly the failure this lookup-by-name exists to prevent.
+        _clear_selection()
+        return
 
     # --- a calendar event -------------------------------------------------------------------
     if kind == "planned":
-        if not (0 <= ident < len(events)):
+        event = next((e for e in events if e.get("key") == ident), None)
+        if event is None:
             _clear_selection()
             return
-        event = events[ident]
         already = kcal.tracked_overlap(event, entries)
         with st.container(border=True):
             head, close = st.columns([6, 1])
@@ -470,8 +498,18 @@ if away:
             "From": p["from"].strftime("%a %H:%M"), "To": p["to"].strftime("%a %H:%M"),
             "How long": kd.format_hm(p["minutes"] / 60),
         } for p in away])
+        # `away` is recomputed from the live clock (NOW) on every rerun, so an in-progress span's
+        # `to` keeps extending under a constant key, and ka.away_periods' own merge can
+        # reshape the row set outright if the idle-minutes threshold changes mid-session (the
+        # "⚙ Away detection" setting below reruns on every edit). st.data_editor tracks edits by
+        # row POSITION, so a reshape between a "Cut" tick and one of the three buttons below
+        # would silently misattribute the tick to the wrong period. Periods carry no id, so the
+        # signature is built from each one's own kind/from/to instead -- same fix as
+        # kpi_gains_editor.py's row-identity keys and the three editors above.
+        away_sig = "-".join(f"{p['kind']}:{p['from'].isoformat()}:{p['to'].isoformat()}" for p in away)
+        away_key = f"tt_away_{away_sig}"
         picked_rows = st.data_editor(
-            away_rows, hide_index=True, width="stretch", num_rows="fixed", key="tt_away",
+            away_rows, hide_index=True, width="stretch", num_rows="fixed", key=away_key,
             disabled=["What happened", "From", "To", "How long"],
             column_config={"Cut": st.column_config.CheckboxColumn(
                 "Cut", default=False, width="small", help="Tick to take this time off the entry.")},
@@ -495,17 +533,17 @@ if away:
                      disabled=not picked,
                      help="The timer carries on from the moment you came back."):
             ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop("tt_away", None)
+            st.session_state.pop(away_key, None)
             save_entries(kd.split_entry(entries, running["id"], stretches, keep_running=True),
                          f"Away time cut — {kd.format_hm(kept)} kept, still tracking.")
         if a2.button("✂ Cut it and stop", key="tt_away_cut_stop", disabled=not picked):
             ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop("tt_away", None)
+            st.session_state.pop(away_key, None)
             save_entries(kd.split_entry(entries, running["id"], stretches, keep_running=False),
                          f"Away time cut — {kd.format_hm(kept)} kept, timer stopped.")
         if a3.button("✓ Keep it all", key="tt_away_keep"):
             ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop("tt_away", None)
+            st.session_state.pop(away_key, None)
             st.session_state["tt_flash"] = "Kept as tracked."
             st.rerun()
 
@@ -660,6 +698,16 @@ nav[3].date_input("Week", key=PICK, format="DD/MM/YYYY", label_visibility="colla
 
 week_start = kd.week_start_of(st.session_state[PICK])
 week_end = week_start + pd.Timedelta(7, "D")
+
+# A clicked block belongs to the week it was clicked in, so changing week closes its panel --
+# by ANY route: the arrows, Today, or typing a date. Nothing is resolved across weeks any
+# more (a calendar event is found by name and a tracked entry by id, so neither can open on
+# the wrong thing), but a panel from a week that is no longer on screen is still a panel
+# floating free of the calendar above it, which is what this clears.
+if st.session_state.setdefault("tt_week_of_selection", week_start) != week_start:
+    st.session_state["tt_week_of_selection"] = week_start
+    _clear_selection()
+
 week_label = kd.format_week_label(week_start, week_start + pd.Timedelta(6, "D"))
 nav[4].markdown(f"**Week of {week_label}**"
                 + ("  ·  this week" if week_start == kd.week_start_of(NOW) else ""))
@@ -752,7 +800,7 @@ with tab_cal:
     chart_segments = kd.entry_segments(entries, week_start, now=chart_now)
 
     # The chart reports clicks back (on_select="rerun"); kc.calendar_selection turns a
-    # clicked point into ("tracked", entry id) or ("planned", event index) via the customdata
+    # clicked point into ("tracked", entry id) or ("planned", occurrence key) via the customdata
     # each bar carries. The pick is then kept in session_state rather than read fresh from
     # the chart every time, so the panel below survives its own buttons' reruns.
     chart_event = st.plotly_chart(
@@ -808,9 +856,20 @@ with tab_cal:
             "Hours": kd.format_hm(e["hours"]),
             "Project": [], "Category": [], "Major task": [],
         } for e in planned_events])
+        # Keyed only on week_start would miss a row-set change from the calendar's own 10-minute
+        # cache TTL or the "🔄 Refresh now" button above -- either can reshape `planned_events`
+        # without the week changing, and st.data_editor tracks edits by row POSITION, so a tick
+        # made just before a refetch lands could otherwise be misattributed to the wrong event.
+        # The signature is each event's own occurrence key (kcal.occurrence_key, uid paired with
+        # its local start), not its bare uid: a recurring event hands the SAME uid to all of its
+        # expanded occurrences, so a week of daily meetings signs as the same string however its
+        # rows are reordered. Folding that in forces a fresh widget the moment the fetched event
+        # list changes shape -- same fix as the entries editor above and kpi_gains_editor.py's
+        # row-identity keys.
+        events_sig = "-".join(str(e.get("key", "")) for e in planned_events)
+        events_key = f"tt_events_{week_start.date()}_{events_sig}"
         picked_events = st.data_editor(
-            event_rows, hide_index=True, width="stretch", num_rows="fixed",
-            key=f"tt_events_{week_start.date()}",
+            event_rows, hide_index=True, width="stretch", num_rows="fixed", key=events_key,
             disabled=["✓", "Event", "When", "Hours"],
             column_config={
                 "Track": st.column_config.CheckboxColumn("Track", default=False, width="small"),
@@ -838,7 +897,11 @@ with tab_cal:
             if not added:
                 st.info("Nothing ticked — nothing added.")
             else:
-                st.session_state.pop(f"tt_events_{week_start.date()}", None)
+                # The grid's own key, so the ticks actually go: adding entries changes the ✓
+                # column but not the row set, so the signature -- and with it the widget --
+                # survives the rerun, and ticks left behind would be added a second time by a
+                # second click. Same reason away_key/editor_key are hoisted rather than respelt.
+                st.session_state.pop(events_key, None)
                 save_entries(updated, f"Added {added} entr{'y' if added == 1 else 'ies'} from the "
                                       "calendar. Edit their times in the table below if they ran over.")
 
@@ -965,7 +1028,17 @@ computer only, and never in the project folder.
                        "forgot to track — nothing is written until you save. An End earlier than the "
                        "Start is read as crossing midnight. Tick 🗑 to remove a row on save. The timer "
                        "that's running now isn't listed: stop it first.")
-            editor_key = f"tt_editor_{week_start.date()}"
+            # st.data_editor tracks edits by row POSITION, not row identity. `editable`'s row
+            # set is recomputed fresh from `entries` every rerun, so any OTHER control on this
+            # page that mutates entries (Pause/Stop/Discard, the calendar block editor, an away
+            # cut, the calendar-event "Add" button below) can reshape it between a tick landing
+            # here and this grid's own Save -- under a key that only changed with the week, that
+            # would silently misattribute the stale positional edit to whatever row now sits
+            # there. Folding the shown rows' own ids into the key forces a brand-new widget the
+            # moment the row set shifts, same fix as kpi_gains_editor.py's render_gain_toggles /
+            # render_audience_editor.
+            row_sig = "-".join(str(i) for i in orig_ids)
+            editor_key = f"tt_editor_{week_start.date()}_{row_sig}"
             edited = st.data_editor(
                 editor_df, num_rows="fixed", width="stretch", key=editor_key,
                 column_config={
@@ -1174,8 +1247,21 @@ with tab_break:
                               else "; ".join(p["descriptions"])),
                 } for p in proposals])
 
+                # proposals has no single id column -- each is uniquely keyed by the rollup
+                # tuple timelog_push_preview matches on. Its rows are rebuilt from `entries`
+                # every rerun and sorted by -hours, so any other control on this page that
+                # mutates entries can reorder/add/remove rows between a tick landing here and
+                # "Write the ticked rows" -- and since this grid writes straight into
+                # track_time.csv, a stale positional misattribution here is a wrong number on
+                # every page that reads it, not just a local redo. Folding the rollup identity
+                # into the key forces a fresh widget the moment the proposal set changes shape --
+                # same fix as the entries and calendar-event editors above.
+                push_sig = "-".join(
+                    "|".join(str(p.get(f, "")) for f in ("project", "category", "major_task"))
+                    for p in proposals)
                 edited_preview = st.data_editor(
-                    preview, num_rows="fixed", width="stretch", hide_index=True, key=f"tt_push_{week_start.date()}",
+                    preview, num_rows="fixed", width="stretch", hide_index=True,
+                    key=f"tt_push_{week_start.date()}_{push_sig}",
                     disabled=["Status", "Project", "Category", "Major task", "Tracked",
                               "Which days", "In the log now"],
                     column_config={
@@ -1229,7 +1315,7 @@ with tab_break:
                             st.error("Couldn't save — track_time.csv is open in Excel or another "
                                      "program. Close it and click the button again.")
                         else:
-                            st.session_state.pop(f"tt_push_{week_start.date()}", None)
+                            st.session_state.pop(f"tt_push_{week_start.date()}_{push_sig}", None)
                             st.session_state["tt_flash"] = (
                                 f"Time log updated — {n_new} row(s) added, {n_up} updated. "
                                 "They're on the Overview page's Week tab now.")

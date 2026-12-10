@@ -3299,10 +3299,12 @@ def _add_planned_layer(fig, planned, selected=None):
     packed = pack_lanes(pd.DataFrame(planned))
     lane_width = PLANNED_WIDTH / packed["lanes"].clip(lower=1)
     wash, edge = _rgba(TL_INK_SECONDARY, 0.13), _rgba(TL_INK_SECONDARY, 0.40)
-    # customdata is what a click comes back as: ("planned", index into the event list). The
-    # index rather than the block, because an event past midnight is two blocks and clicking
-    # either must offer the whole meeting.
-    keys = [("planned", int(row["event_index"])) for _, row in packed.iterrows()]
+    # customdata is what a click comes back as: ("planned", the event's own occurrence key --
+    # kpi_calendar.occurrence_key, uid paired with its local start). The event rather than the
+    # block, because an event past midnight is two blocks and clicking either must offer the
+    # whole meeting; its name rather than its position in the event list, because that list is
+    # rebuilt on every rerun and a position means nothing against a different build of it.
+    keys = [("planned", str(row["event_key"])) for _, row in packed.iterrows()]
     line_colors, line_widths = _selection_outline(keys, selected, edge, 1)
     fig.add_trace(go.Bar(
         customdata=[list(k) for k in keys],
@@ -3346,7 +3348,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     happen, and this is what did". They are never part of `colors`: planned time is not
     another category to compare against the real ones.
 
-    `selected` is a ("tracked", entry id) or ("planned", event index) pair -- whatever was
+    `selected` is a ("tracked", entry id) or ("planned", occurrence key) pair -- whatever was
     last clicked. That block gets a ring instead of its hairline, so the edit panel under the
     chart is visibly attached to a block rather than floating free of it.
 
@@ -3537,8 +3539,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
 
 def calendar_selection(event):
-    """The ("tracked", id) / ("planned", index) pair behind a click on fig_week_calendar, or
-    None when nothing is selected.
+    """The ("tracked", id) / ("planned", occurrence key) pair behind a click on
+    fig_week_calendar, or None when nothing is selected.
 
     Streamlit hands plotly selections back as either an attribute object or a plain dict
     depending on how the chart was rendered, and a point carries `customdata` only when the
@@ -3560,9 +3562,7 @@ def calendar_selection(event):
     if not data or len(data) < 2:
         return None
     kind = str(data[0])
-    if kind == "planned":
-        try:
-            return ("planned", int(data[1]))
-        except (TypeError, ValueError):
-            return None
-    return ("tracked", str(data[1])) if kind == "tracked" else None
+    if kind in ("planned", "tracked"):
+        ident = str(data[1])
+        return (kind, ident) if ident else None
+    return None
