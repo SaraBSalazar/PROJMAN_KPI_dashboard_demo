@@ -60,6 +60,35 @@ def load_time_entries():
     return _load_time_entries(_mtime(kd.TIME_ENTRIES_PATH))
 
 
+# The two below are the exception to this module's name: they cache COMPUTATION, not a file
+# read, and so are keyed on their own arguments rather than on an mtime. st.cache_data hashes
+# a DataFrame argument by content, which is the right key here -- the tracker's frames are
+# small (~100 rows), so hashing them costs far less than recomputing, and a frame that has
+# changed (a save) misses the cache exactly as it should.
+#
+# They are here rather than in kpi_data for the reason at the top of this file: kpi_data stays
+# streamlit-free so the snapshot exporter can import it headless.
+
+
+@st.cache_data(show_spinner=False)
+def entry_segments(entries, week_start, now=None):
+    """kd.entry_segments, cached. The Time Tracker calls it three times per run -- once live,
+    once without `now` for the push preview, and once on the chart's frozen `now` -- and it is
+    the single most expensive thing on that page's rerun. The live call's key carries a
+    once-a-second timestamp and so mostly misses, by design: that is the one that has to be
+    current. The other two have stable keys and hit on every rerun that didn't change the
+    data, which is what a click on a block, a week change or a view toggle is."""
+    return kd.entry_segments(entries, week_start, now=now)
+
+
+@st.cache_data(show_spinner=False)
+def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
+    """kd.timelog_push_preview, cached on the same reasoning: its inputs only move when the
+    time log or the tracked week does, but it is rebuilt on every rerun to fill one metric at
+    the top of the page."""
+    return kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
+
+
 @st.cache_data(show_spinner=False)
 def _discover_periods(mtime_key):
     return kd.discover_periods()

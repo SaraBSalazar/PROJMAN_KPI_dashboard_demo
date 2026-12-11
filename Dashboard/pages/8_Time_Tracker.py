@@ -272,6 +272,34 @@ def _clear_selection():
         st.session_state.pop(key, None)
 
 
+def _seed(widget_key, **default):
+    """The `index=`/`value=` to hand a widget whose own stored value may have been culled.
+
+    Streamlit warns when a widget is given BOTH a default and a value held in session_state
+    under its key, so the default is passed only on the runs where that value is missing --
+    which are exactly the runs it exists for. On every other run the stored value stands,
+    which is what keeps a live pick winning over a remembered one."""
+    return {} if widget_key in st.session_state else default
+
+
+def _follow_timer(started_at):
+    """Point the calendar at the day a timer just started in -- but only when it is showing
+    a single day. In week view the day is already on screen, so nothing moves; that is the
+    behaviour Sara asked for, and it also leaves the week nav alone for anyone reviewing an
+    earlier week with the clock running.
+
+    The week itself has to travel through a plain key rather than being written here: the
+    date widget that holds it can only be assigned before it is instantiated, and one of the
+    three places a timer starts (the block panel's "Start a new timer like this") runs well
+    after that point in the script. THE WEEK NAV applies it at the top of the next run --
+    which always comes, since every caller follows this with save_entries, and that reruns."""
+    if st.session_state.get("tt_cal_view_mem") != "Day":
+        return
+    started_at = pd.Timestamp(started_at)
+    st.session_state["tt_jump_day"] = int(started_at.weekday())
+    st.session_state["tt_jump_to"] = started_at.normalize().date()
+
+
 def _nudge(time_key, date_key, minutes):
     """Move one end of the block by `minutes`, writing straight to the time box's own state.
 
@@ -405,8 +433,10 @@ def render_block_editor(selected):
                      help="Same tags and description, starting now.", disabled=running_now):
             _clear_selection()
             st.session_state.pop("tt_paused", None)
+            started_at = pd.Timestamp.now().floor("s")
+            _follow_timer(started_at)
             save_entries(
-                kd.start_entry(entries, pd.Timestamp.now().floor("s"), description=sel_desc,
+                kd.start_entry(entries, started_at, description=sel_desc,
                                project=sel_project, category=sel_category, major_task=sel_task,
                                notes=sel_notes),
                 "Timer started from that block.")
@@ -548,7 +578,9 @@ if not READONLY:
                 if pr1.button(f"▶ Resume {desc_label}", key="tt_resume", width="stretch",
                              help=filed or "not filed yet"):
                     st.session_state.pop("tt_paused", None)
-                    save_entries(kd.start_entry(entries, pd.Timestamp.now().floor("s"), **paused),
+                    started_at = pd.Timestamp.now().floor("s")
+                    _follow_timer(started_at)
+                    save_entries(kd.start_entry(entries, started_at, **paused),
                                 "Timer resumed.")
                 if pr2.button("✕", key="tt_resume_dismiss",
                              help="Dismiss this suggestion without starting anything"):
@@ -576,8 +608,10 @@ if not READONLY:
 
             if start_clicked:
                 st.session_state.pop("tt_paused", None)
+                started_at = pd.Timestamp.now().floor("s")
+                _follow_timer(started_at)
                 save_entries(
-                    kd.start_entry(entries, pd.Timestamp.now().floor("s"), description=desc,
+                    kd.start_entry(entries, started_at, description=desc,
                                    project=project, category=category, major_task=task,
                                    notes=note),
                     "Timer started." + (" The one that was running was stopped."
@@ -653,6 +687,12 @@ if nav[1].button("▶", key="tt_next", help="Next week", width="stretch"):
     st.session_state[PICK] = st.session_state[PICK] + dt.timedelta(7)
 if nav[2].button("Today", key="tt_today", width="stretch"):
     st.session_state[PICK] = kd.week_start_of(NOW).date()
+# A timer started while the calendar was showing one day asks, through this plain key, for
+# the calendar to follow it (see _follow_timer). Applied here with the buttons above, for the
+# same reason they are: the date widget below cannot be written once it exists.
+jump_to = st.session_state.pop("tt_jump_to", None)
+if jump_to is not None:
+    st.session_state[PICK] = jump_to
 nav[3].date_input("Week", key=PICK, format="DD/MM/YYYY", label_visibility="collapsed",
                   help="Any day in the week — it snaps to that week's Monday.")
 
@@ -674,10 +714,11 @@ nav[4].markdown(f"**Week of {week_label}**"
 
 # Drawn with `now`, so a timer that is still going is drawn growing. Pushed WITHOUT it, so
 # time that hasn't stopped yet never reaches the time log — see kd.timelog_push_preview.
-segments = kd.entry_segments(entries, week_start, now=NOW)
+segments = kcache.entry_segments(entries, week_start, now=NOW)
 week_entries = entries[(entries["start_dt"] >= week_start) & (entries["start_dt"] < week_end)]
-proposals = kd.timelog_push_preview(timelog_df, timelog_raw,
-                                    kd.entry_segments(entries, week_start, now=None), week_start)
+proposals = kcache.timelog_push_preview(
+    timelog_df, timelog_raw,
+    kcache.entry_segments(entries, week_start, now=None), week_start)
 n_to_push = sum(1 for p in proposals if p["status"] in ("new", "changed"))
 
 tracked_hours = float(segments["hours"].sum()) if len(segments) else 0.0
@@ -724,36 +765,81 @@ tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"])
 
 # --- View 1: the calendar -------------------------------------------------------------------
 with tab_cal:
+    # Which view, and which day, are remembered in PLAIN session_state keys rather than in
+    # the radios' own widget keys. Everything in this tab is drawn after the timer buttons,
+    # the away panel and every save -- all of which rerun mid-script, so the script never
+    # reaches this block on those runs, the widgets are not instantiated, and the runtime
+    # drops a widget's session_state entry for any run it isn't instantiated in (the same
+    # hazard as the 2026-12-07 date_or_none fix). A dropped entry means the radio comes back
+    # at its first option: the view falls back to Week, and the day to whatever it is seeded
+    # with. The "_mem" keys are never widget keys, so nothing culls them; the radios seed
+    # from them through index=, which Streamlit consults only when the widget's own stored
+    # value is gone, and are written back to them on every run.
+    VIEW_OPTIONS = ["Week", "Day"]
+    COLOR_OPTIONS = ["Category", "Project"]
+    view_mem = st.session_state.get("tt_cal_view_mem", VIEW_OPTIONS[0])
+
     c_opt1, c_opt2, c_opt3 = st.columns([1.4, 2, 2])
-    view_label = c_opt1.radio("Show", ["Week", "Day"], horizontal=True, key="tt_cal_view",
+    view_label = c_opt1.radio("Show", VIEW_OPTIONS, horizontal=True, key="tt_cal_view",
+                              **_seed("tt_cal_view",
+                                      index=VIEW_OPTIONS.index(view_mem)
+                                      if view_mem in VIEW_OPTIONS else 0),
                               help="The same calendar over one column instead of seven — a "
                                    "single day gets the full width, so a block too narrow to "
                                    "label in the week view can carry one here.")
-    color_by_label = c_opt2.radio("Colour blocks by", ["Category", "Project"], horizontal=True,
+    st.session_state["tt_cal_view_mem"] = view_label
+    # Same treatment as the view and the day above, and for the same reason: these two are
+    # drawn in this tab too, so a rerun that never reaches it drops their state and they come
+    # back at Category / on. The toggle is only instantiated when there are planned blocks to
+    # show at all, which is a second way for it to lose its own key -- so its memory is only
+    # written on the runs where it was actually drawn.
+    color_mem = st.session_state.get("tt_color_by_mem", COLOR_OPTIONS[0])
+    color_by_label = c_opt2.radio("Colour blocks by", COLOR_OPTIONS, horizontal=True,
                                   key="tt_color_by",
+                                  **_seed("tt_color_by",
+                                          index=COLOR_OPTIONS.index(color_mem)
+                                          if color_mem in COLOR_OPTIONS else 0),
                                   help="Category uses the same colours as every chart on the "
                                        "Overview page, so a week reads the same way here as it does there.")
+    st.session_state["tt_color_by_mem"] = color_by_label
     show_planned = bool(planned_blocks) and c_opt3.toggle(
-        "Show what the calendar planned", value=True, key="tt_show_planned",
+        "Show what the calendar planned", key="tt_show_planned",
+        **_seed("tt_show_planned",
+                value=bool(st.session_state.get("tt_show_planned_mem", True))),
         help="Your work calendar's events, drawn as a grey wash behind the tracked blocks.")
+    if planned_blocks:
+        st.session_state["tt_show_planned_mem"] = bool(show_planned)
     color_by = LEVELS[color_by_label]
 
     # The day picker holds a WEEKDAY NUMBER rather than a date or a label: the week nav above
     # can move the week under it at any time, and a number stays meaningful when it does (the
     # same weekday of whichever week is shown), where a stored date or a "Mon 8" label would
-    # not. Defaults to today when the week on screen is the one today is in.
-    if "tt_cal_day" not in st.session_state:
-        st.session_state["tt_cal_day"] = (NOW.weekday()
-                                          if week_start == kd.week_start_of(NOW) else 0)
+    # not. It is only seeded from today (or Monday, on a week that isn't this one) the very
+    # first time -- after that the remembered day wins, including across a trip through Week
+    # view, where the picker isn't drawn at all and so cannot keep its own state.
+    day_mem = st.session_state.get("tt_cal_day_mem")
+    if day_mem is None:
+        day_mem = NOW.weekday() if week_start == kd.week_start_of(NOW) else 0
+    # A timer started while this view was on screen asks the calendar to follow it (see
+    # _follow_timer). The picker's OWN stored value beats index=, so the request is written
+    # to the widget key itself -- which is only legal here, before the radio below exists.
+    jump_day = st.session_state.pop("tt_jump_day", None)
+    if jump_day is not None:
+        day_mem = int(jump_day)
+        st.session_state["tt_cal_day"] = day_mem
     week_view = view_label == "Week"
     if week_view:
         view_days = list(range(7))
+        # Kept fresh even while the picker is hidden, so coming back to Day view returns to
+        # the day that was last on screen rather than to today.
+        st.session_state["tt_cal_day_mem"] = int(day_mem)
     else:
-        st.radio(
+        day_pick = st.radio(
             "Day", list(range(7)), horizontal=True, key="tt_cal_day",
-            label_visibility="collapsed",
+            **_seed("tt_cal_day", index=int(day_mem)), label_visibility="collapsed",
             format_func=lambda d: f"{kc.DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}")
-        view_days = [int(st.session_state["tt_cal_day"])]
+        st.session_state["tt_cal_day_mem"] = int(day_pick)
+        view_days = [int(day_pick)]
 
     # Same reason changing week closes the edit panel (see the week nav above): a panel for a
     # block that is no longer drawn is a panel floating free of the calendar it belongs to.
@@ -791,7 +877,7 @@ with tab_cal:
         st.session_state["tt_chart_now"] = NOW
         st.session_state["tt_chart_week"] = chart_key
     chart_now = st.session_state["tt_chart_now"]
-    chart_segments = kd.entry_segments(entries, week_start, now=chart_now)
+    chart_segments = kcache.entry_segments(entries, week_start, now=chart_now)
 
     # The chart reports clicks back (on_select="rerun"); kc.calendar_selection turns a
     # clicked point into ("tracked", entry id) via the customdata each tracked bar carries.
