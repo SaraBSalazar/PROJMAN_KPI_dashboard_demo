@@ -63,6 +63,9 @@ st.markdown(
 }}
 .tt-live {{ color: {TOKENS['ink3']}; font-size: 0.78rem; font-weight: 600;
             text-transform: uppercase; letter-spacing: 0.08em; }}
+/* A paused clock is the same readout in a quieter colour -- the number still matters, but
+   it isn't moving any more, and the accent is reserved for the one that is. */
+.tt-stopped {{ color: {TOKENS['ink2']}; }}
 .tt-filed {{ color: {TOKENS['ink2']}; font-size: 0.9rem; }}
 .tt-idle {{ color: {TOKENS['ink3']}; font-size: 0.78rem; margin-top: 0.2rem; }}
 .tt-idle-flag {{ color: #d97706; font-size: 0.78rem; font-weight: 600; margin-top: 0.2rem; }}
@@ -199,6 +202,15 @@ def remember_tags(frame, cols=TAG_FIELDS):
 running = kd.running_entry(entries)
 
 
+def _hms(seconds):
+    """h:mm:ss. Shared by the live clock and the paused card, so a pause shows exactly the
+    reading the clock had at the moment it stopped rather than a differently-formatted one."""
+    seconds = max(int(seconds), 0)
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}"
+
+
 @st.fragment(run_every="1s")
 def running_clock(started_iso, idle_minutes=None):
     """The elapsed-time readout, in a fragment so it ticks once a second without rerunning
@@ -210,11 +222,9 @@ def running_clock(started_iso, idle_minutes=None):
     you're sitting looks identical to "the detector isn't running". Watching this number
     climb while you're away is the proof it is."""
     started = pd.Timestamp(started_iso)
-    seconds = max(int((pd.Timestamp.now() - started).total_seconds()), 0)
-    h, rem = divmod(seconds, 3600)
-    m, s = divmod(rem, 60)
+    seconds = (pd.Timestamp.now() - started).total_seconds()
     st.markdown('<div class="tt-live">running</div>'
-                f'<div class="tt-clock">{h}:{m:02d}:{s:02d}</div>', unsafe_allow_html=True)
+                f'<div class="tt-clock">{_hms(seconds)}</div>', unsafe_allow_html=True)
 
     idle_seconds = ka.os_idle_seconds()
     if idle_seconds is not None and idle_minutes is not None:
@@ -258,6 +268,13 @@ def save_entries(frame, success, remember=True):
     st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
     st.rerun()
 
+
+
+def _clear_paused():
+    """Forget the pause suggestion AND the clock reading drawn beside it -- they are written
+    together and are meaningless apart, so every path that drops one drops both."""
+    st.session_state.pop("tt_paused", None)
+    st.session_state.pop("tt_paused_clock", None)
 
 
 def _clear_selection():
@@ -432,7 +449,7 @@ def render_block_editor(selected):
         if b2.button("⏵ Start a new timer like this", key=f"tt_sel_again_{ident}",
                      help="Same tags and description, starting now.", disabled=running_now):
             _clear_selection()
-            st.session_state.pop("tt_paused", None)
+            _clear_paused()
             started_at = pd.Timestamp.now().floor("s")
             _follow_timer(started_at)
             save_entries(
@@ -538,8 +555,11 @@ if away:
             st.rerun()
 
 if not READONLY:
-    with st.container(border=True):
-        if running is not None:
+    # One bordered card per state rather than one box around all of them: a paused stretch
+    # gets a card shaped exactly like the running one (see below), and the blank "start
+    # something else" form is a separate box under it instead of sharing its border.
+    if running is not None:
+        with st.container(border=True):
             c_desc, c_clock, c_stop = st.columns([3.2, 1.3, 1.5], vertical_alignment="center")
             filed = " · ".join(v for v in (running["project"], running["category"],
                                            running["major_task"]) if str(v).strip())
@@ -556,10 +576,14 @@ if not READONLY:
                                   "with one click."):
                     paused_fields = {k: str(running[k] or "").strip() for k in
                                      ("description", "project", "category", "major_task")}
-                    stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
-                    elapsed = (pd.Timestamp.now() - started).total_seconds() / 3600
+                    # The same instant is written to the entry and read by the paused card's
+                    # clock, so the number on screen is the one that actually went to disk.
+                    stopped_at = pd.Timestamp.now().floor("s")
+                    stopped = kd.stop_entry(entries, stopped_at)
+                    elapsed = max((stopped_at - started).total_seconds(), 0)
                     st.session_state["tt_paused"] = paused_fields
-                    save_entries(stopped, f"Paused — {kd.format_hm(max(elapsed, 0))} logged.")
+                    st.session_state["tt_paused_clock"] = {"seconds": elapsed, "at": stopped_at}
+                    save_entries(stopped, f"Paused — {kd.format_hm(elapsed / 3600)} logged.")
                 if st.button("⏹ Stop", type="primary", key="tt_stop", width="stretch"):
                     stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
                     elapsed = (pd.Timestamp.now() - started).total_seconds() / 3600
@@ -568,27 +592,48 @@ if not READONLY:
                              help="Delete this running entry without recording it.", width="stretch"):
                     save_entries(kd.delete_entries(entries, [running["id"]]),
                                  "Running entry discarded.", remember=False)
-        else:
-            paused = st.session_state.get("tt_paused")
-            if paused:
-                desc_label = paused.get("description") or "(no description)"
+    else:
+        paused = st.session_state.get("tt_paused")
+        if paused:
+            # The running card's own shape, stopped: the same three columns, the same
+            # description-and-tags line, the clock frozen at what it read when Pause was
+            # pressed, and ▶ Resume sitting exactly where ⏸ Pause was. A pause is still the
+            # same piece of work, so it should still look like one -- the blank form below is
+            # for starting something ELSE, which is a different thing and now a different box.
+            with st.container(border=True):
+                p_desc, p_clock, p_resume = st.columns([3.2, 1.3, 1.5],
+                                                       vertical_alignment="center")
                 filed = " · ".join(v for v in (paused.get("project"), paused.get("category"),
                                                paused.get("major_task")) if str(v).strip())
-                pr1, pr2 = st.columns([6, 0.5], vertical_alignment="center")
-                if pr1.button(f"▶ Resume {desc_label}", key="tt_resume", width="stretch",
-                             help=filed or "not filed yet"):
-                    st.session_state.pop("tt_paused", None)
-                    started_at = pd.Timestamp.now().floor("s")
-                    _follow_timer(started_at)
-                    save_entries(kd.start_entry(entries, started_at, **paused),
-                                "Timer resumed.")
-                if pr2.button("✕", key="tt_resume_dismiss",
-                             help="Dismiss this suggestion without starting anything"):
-                    st.session_state.pop("tt_paused", None)
-                    st.rerun()
-                if filed:
-                    st.caption(f"Picks back up as: {filed}")
+                clock = st.session_state.get("tt_paused_clock")
+                p_desc.markdown(
+                    f"**{html.escape(str(paused.get('description') or '').strip() or '(no description)')}**  \n"
+                    f'<span class="tt-filed">{html.escape(filed or "not filed yet")}'
+                    + (f' · paused {clock["at"].strftime("%H:%M")}' if clock else "")
+                    + "</span>", unsafe_allow_html=True)
+                with p_clock:
+                    # No once-a-second fragment and no idle readout: nothing is being timed,
+                    # so there is nothing to tick and nothing to watch for.
+                    if clock:
+                        st.markdown(
+                            '<div class="tt-live">paused</div>'
+                            f'<div class="tt-clock tt-stopped">{_hms(clock["seconds"])}</div>',
+                            unsafe_allow_html=True)
+                with p_resume:
+                    if st.button("▶ Resume", key="tt_resume", type="primary", width="stretch",
+                                 help=f"Picks back up as: {filed}" if filed
+                                      else "Picks back up — it isn't filed yet."):
+                        _clear_paused()
+                        started_at = pd.Timestamp.now().floor("s")
+                        _follow_timer(started_at)
+                        save_entries(kd.start_entry(entries, started_at, **paused),
+                                     "Timer resumed.")
+                    if st.button("✕ Dismiss", key="tt_resume_dismiss", width="stretch",
+                                 help="Drop this suggestion. The time already logged stays."):
+                        _clear_paused()
+                        st.rerun()
 
+        with st.container(border=True):
             c = st.columns([3.2, 1.6, 1.5, 1.6, 1.1], vertical_alignment="bottom")
             desc = c[0].text_input("What are you working on?", key="tt_desc",
                                    placeholder="e.g. rewriting the intake parser")
@@ -601,13 +646,14 @@ if not READONLY:
             task = c[3].selectbox("Major task", options["major_tasks"], index=None,
                                   accept_new_options=True, key="tt_task",
                                   placeholder="pick or type")
-            start_clicked = c[4].button("▶ Start", type="primary", key="tt_start", width="stretch")
+            start_clicked = c[4].button("▶ Start", type="secondary" if paused else "primary",
+                                        key="tt_start", width="stretch")
 
             note = st.text_input("Notes (optional)", key="tt_note",
                                  placeholder="anything worth remembering about this stretch")
 
             if start_clicked:
-                st.session_state.pop("tt_paused", None)
+                _clear_paused()
                 started_at = pd.Timestamp.now().floor("s")
                 _follow_timer(started_at)
                 save_entries(
