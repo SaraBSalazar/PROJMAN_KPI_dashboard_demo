@@ -3252,6 +3252,11 @@ MAX_PLOT_HEIGHT = 1400
 # must stay in step, which is why they are named here rather than written twice.
 MARGIN_TOP = 110
 MARGIN_BOTTOM = 60
+# The same for the sides. These matter for the LABEL WIDTH budget the way the top/bottom
+# pair matters for the height one: blocks are drawn in the plot area, so the pixels a
+# column actually gets are the chart's width less these two, not the chart's width.
+MARGIN_LEFT = 60
+MARGIN_RIGHT = 20
 # A block shorter than this draws no inline label -- there is no room for text that isn't
 # clipped, and the tooltip carries it instead. fig_week_calendar computes the actual cutoff,
 # in minutes, from the pixels-per-minute this specific chart ends up with.
@@ -3267,14 +3272,42 @@ MARGIN_BOTTOM = 60
 # duration uniformtext would eat anyway.
 LABEL_PX_NEEDED = 19
 LABEL_MIN_MINUTES_FLOOR = 10
-# How many characters a FULL-width lane's label may carry (halved for two lanes, and so on).
-# This is a width guard, and under uniformtext it is not a per-block one: Plotly sizes every
-# inside label in the figure to ONE shared font size, so a single over-long label does not
-# merely overflow its own block -- it drags that shared size down until labels that would
-# otherwise have fitted are hidden too. Kept deliberately below what a full lane could hold,
-# because the browser width is unknowable here (the chart is drawn width="stretch") and a
-# truncated label that shows beats a complete one the renderer drops.
-LABEL_MAX_CHARS = 20
+# --- the label WIDTH budget -----------------------------------------------------------------
+# How long a label may be is a question about PIXELS, not about characters, and the pixels a
+# block gets depend on how wide the chart ends up -- which this module cannot see: the page
+# draws it with width="stretch", so the real width is the browser window less whatever the
+# Streamlit sidebar is taking. Measured on this dashboard, the sidebar costs ~300px: a 1280px
+# window gives a 1120px chart with it closed and 820px with it open. A cap calibrated at one
+# of those is simply wrong at the other -- at 820px the old flat 20-character cap promised 25
+# labels on the live 2026-12-07 week and Plotly drew 17, hiding 8 outright (and 21 promised /
+# 14 drawn the week before), while at 1120px and up the same cap was exact.
+#
+# So the budget is computed instead, from a declared NARROWEST SUPPORTED WIDTH: everything
+# below is sized so that at this width every promised label still fits its own block at full
+# size, which makes a wider chart automatically safe too (it only ever leaves labels shorter
+# than they could have been -- the harmless direction, since a truncated label that shows
+# beats a complete one the renderer eats).
+#
+# 820 is the sidebar-open measurement above, i.e. the narrowest the chart gets on a 1280px
+# laptop screen, which is the smallest window this dashboard is actually used in.
+MIN_SUPPORTED_CHART_PX = 820
+# Plotly's own padding between a bar's edge and its inside label (TEXTPAD in bar/plot.js),
+# applied on BOTH sides, and matched by the planned layer's own label padding=3.
+LABEL_PAD_PX = 3
+# Pixels per character for the 10px inside-bar font. MEASURED, not estimated: Plotly sizes an
+# annotation's background <rect> to the renderer's own text bounding box, so rendering each
+# real label as an annotation through kaleido and reading that rect's width gives the exact
+# width Plotly will use when it decides whether the label fits. Over the 196 labels of 13+
+# characters that actually occur in the live data (every project / description / major task
+# in time_entries.csv plus every calendar event title), px-per-character came out at a median
+# of 4.6 and a maximum of 5.64 ("Meetings/Comms" -- short words, wide glyphs). 5.7 rounds
+# above that maximum, so the cap holds for the widest-glyph label in the corpus rather than
+# for an average one. Plotly will still shrink a label to 0.9x before giving up on it, so
+# that 10% is left as unused headroom against this estimate instead of being spent.
+LABEL_PX_PER_CHAR = 5.7
+# Below this there is no room for a word, let alone a truncated one, so the block draws no
+# label at all and the tooltip carries it -- rather than a single letter and an ellipsis.
+LABEL_MIN_CHARS = 4
 # A second line (the description, under the project) needs the first line's own px plus
 # another text row -- no second helping of padding, since that's only paid once per block.
 # Calibrated the same way: 12px for the extra row, rather than a repeat of the first line's
@@ -3290,11 +3323,33 @@ PLANNED_LABEL_PX_NEEDED = 18
 
 def _truncate(text, max_chars):
     """Cut a block label to what its lane can hold. Narrower lanes get shorter labels rather
-    than labels that get hidden for not fitting -- half a title beats no title."""
+    than labels that get hidden for not fitting -- half a title beats no title, until the
+    lane is too narrow even for that and nothing beats one letter and an ellipsis."""
     text = str(text or "").strip()
+    if max_chars < LABEL_MIN_CHARS:
+        return ""
     if not text or len(text) <= max_chars:
         return text
     return text[:max(max_chars - 1, 1)].rstrip() + "…"
+
+
+def _label_chars(px_per_x, span, lanes):
+    """How many characters one lane's label may carry, at MIN_SUPPORTED_CHART_PX.
+
+    `px_per_x` is how many pixels one x-axis unit (one day column, headers to headers) is
+    worth at that width; `span` is the layer's own share of a column (COLUMN_WIDTH for the
+    tracked blocks, PLANNED_WIDTH for the planned wash). The lane arithmetic mirrors what is
+    actually DRAWN -- `span / lanes` LESS LANE_GAP, floored at 0.04, exactly as seg["_width"]
+    and the planned shape's x1 - x0 are computed -- because a budget measured against the
+    un-gapped `span / lanes` quietly over-credits every multi-lane block by the gap it never
+    gets to use.
+
+    Both layers go through this one function on purpose: they sit side by side on the same
+    chart and used to truncate by two unrelated magic numbers, which is how one of them
+    ended up spilling its titles into the next day's column while the other was being
+    silently emptied by uniformtext."""
+    lane_px = max(span / max(int(lanes), 1) - LANE_GAP, 0.04) * px_per_x
+    return int((lane_px - 2 * LABEL_PAD_PX) / LABEL_PX_PER_CHAR)
 
 
 def _calendar_label(row, max_chars, drawn_minutes, two_line_minutes):
@@ -3325,7 +3380,7 @@ def _selection_outline(kinds_ids, selected, base_color, base_width):
     return colors, widths
 
 
-def _add_planned_layer(fig, planned, px_per_min=1.0, width_factor=1.0):
+def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
     """Calendar events as a wash behind the tracked blocks -- what the week was *supposed*
     to be, with what it actually was drawn on top.
 
@@ -3358,10 +3413,12 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, width_factor=1.0):
     one with an SVG arc would need a radius in data units, which on an axis where x counts
     days and y counts minutes cannot be round in both directions at once.
 
-    `width_factor` is how much wider a column is here than in a seven-day week (1.0 for the
-    week itself, 7.0 for a single day), and only scales the label truncation below -- the same
-    adjustment the tracked blocks' own cap gets, so the two layers truncate alike in whichever
-    view is on screen.
+    `px_per_x` is how many pixels one day column is worth at MIN_SUPPORTED_CHART_PX, and is
+    only used for the label truncation below -- through the same _label_chars the tracked
+    blocks' own cap goes through, so the two layers truncate alike in whichever view is on
+    screen and under one shared minimum-width guarantee. It is passed in rather than worked
+    out here because it depends on how many columns are being drawn, which fig_week_calendar
+    knows and this function does not.
     """
     if not planned:
         return
@@ -3382,13 +3439,16 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, width_factor=1.0):
             x0=x0, x1=x0 + max(lane_width - LANE_GAP, 0.04),
             y0=y0, y1=y0 + max(row["end_min"] - row["start_min"], MIN_DRAWN_MINUTES),
             fillcolor=wash, line=dict(color=edge, width=1),
-            # Truncated to what the lane can hold, the same way a tracked block's label is.
-            # Left full, a half-width lane fits no title at all -- which is how a double-booked
-            # hour ends up with two boxes of overspilling text. The trace version could lean on
-            # uniformtext(mode="hide") to drop a label that still didn't fit; a shape label is
-            # outside that, so label_min_minutes and this truncation are the whole guard now.
+            # Truncated to what the lane can hold IN PIXELS, through the same _label_chars
+            # the tracked blocks use -- measured off PLANNED_WIDTH, which is this layer's own
+            # geometry, not COLUMN_WIDTH's. Left full, a half-width lane fits no title at all,
+            # which is how a double-booked hour ends up with two boxes of overspilling text.
+            # This layer has no safety net at all: the trace version could lean on
+            # uniformtext(mode="hide") to drop a label that still didn't fit, but a shape
+            # label is outside that and simply draws over the neighbouring column instead --
+            # so label_min_minutes and this truncation are the whole guard.
             label=dict(
-                text=(_truncate(row["title"], int(26 * width_factor / lanes))
+                text=(_truncate(row["title"], _label_chars(px_per_x, PLANNED_WIDTH, lanes))
                       if row["end_min"] - row["start_min"] >= label_min_minutes else ""),
                 font=dict(size=10, color=TL_INK_SECONDARY),
                 # Matches where the bar put it: pinned to the block's start (the top, on this
@@ -3414,9 +3474,10 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     a category is the same color here as it is in every chart on the Overview page. A value
     with no entry in it falls back to the muted ink rather than to a generated hue.
 
-    `now` draws a thin "now" rule across today's column when today is in this week, and is
-    also what entry_segments used to give the running block its height -- so a timer that is
-    still going is drawn growing toward that line.
+    `now` is what entry_segments uses to close a still-running entry's open end, so a timer
+    that is still going is drawn growing toward it -- there is no separate "now" rule on the
+    chart itself; the top edge of a running block already is "now" while one is tracking, and
+    idle there is nothing for a rule to mark.
 
     `planned` is kpi_calendar.planned_blocks() output -- the work calendar's own events,
     drawn as a wash behind everything so the week reads as "this is what was meant to
@@ -3428,8 +3489,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     PARAMETER rather than a second figure function on purpose -- the two views are the same
     chart over a different column set, and forking it would mean every future label, height
     or hover fix had to be made twice. `segments` and `planned` are still the whole week's:
-    the filtering happens here, so the day totals, the subtitle and the now-line all agree
-    with what is actually on screen. Expected to be contiguous (a whole week or one day);
+    the filtering happens here, so the day totals and the subtitle both agree with what is
+    actually on screen. Expected to be contiguous (a whole week or one day);
     a gapped subset draws the days in between as empty columns rather than closing up.
 
     `selected` is a ("tracked", entry id) pair -- the block last clicked, which can only ever
@@ -3519,17 +3580,28 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     label_two_line_minutes = max(
         label_min_minutes, math.ceil((LABEL_PX_NEEDED + LABEL_EXTRA_LINE_PX) / px_per_min))
 
-    # Shapes with layer="between", so they sit above the gridlines but underneath the tracked
-    # traces however they are ordered -- and, being shapes rather than points, take no part in
-    # click selection.
-    _add_planned_layer(fig, planned, px_per_min, 7 / len(days))
+    # How many pixels one day column is worth at the narrowest width this chart's labels are
+    # guaranteed against (see MIN_SUPPORTED_CHART_PX). The x-axis runs from days[0] - 0.5 to
+    # days[-1] + 0.5, so one x unit IS one column, and the plot area is the chart less its
+    # side margins. Showing fewer columns hands each of them proportionally more room, which
+    # this picks up on its own -- a single day gets seven times the week view's pixels with
+    # no separate day-view factor to keep in step.
+    px_per_x = (MIN_SUPPORTED_CHART_PX - MARGIN_LEFT - MARGIN_RIGHT) / len(days)
 
-    # LABEL_MAX_CHARS is calibrated against a seven-column week. Showing fewer columns gives
-    # every block proportionally more width -- a single day is roughly seven times the room --
-    # so the cap scales with the column count rather than staying at a width guard that is no
-    # longer the binding one. For the full week this is 7/7, i.e. exactly the number it has
-    # always been, so the week view's labels are untouched by it.
-    column_chars = LABEL_MAX_CHARS * 7 / len(days)
+    # Shapes with layer="between", so they sit above the hour gridlines but under the tracked
+    # bars however the two are ordered -- and, being shapes rather than points, take no part
+    # in click selection. (layer="below" would put them under the gridlines too; see
+    # _add_planned_layer, which was changed away from exactly that.)
+    _add_planned_layer(fig, planned, px_per_min, px_per_x)
+
+    # Whether `selected` actually names a block still in `seg` at all, not just in whichever
+    # group's subset is being drawn this iteration. A stale id (its entry was deleted, or an
+    # away-cut split it into new ones, since the figure this click resolves against can be one
+    # run older than the data) would otherwise leave EVERY trace's own hits list empty below --
+    # which Plotly reads as "everything here is deliberately unselected", dimming the whole
+    # chart, rather than the intended "there is no selection at all".
+    selection_exists = (selected is not None and len(seg) and
+                        tuple(selected) in {("tracked", str(i)) for i in seg["id"]})
 
     for group in group_order:
         sub = seg[seg["_group"] == group]
@@ -3540,7 +3612,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             drawn = row["_draw_min"]
             # Two lanes already halve the width; past that there is no room for text that
             # would not be clipped, so the label drops out and the tooltip carries it.
-            max_chars = int(column_chars / max(int(row["lanes"]), 1))
+            max_chars = _label_chars(px_per_x, COLUMN_WIDTH, row["lanes"])
             label = (_calendar_label(row, max_chars, drawn, label_two_line_minutes)
                      if drawn >= label_min_minutes and row["lanes"] <= 2 else "")
             # The still-running block is italic rather than a different colour: colour here
@@ -3577,7 +3649,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         # Plotly's own default so the state the rerun lands in looks like the one the click
         # produced, rather than a second, slightly different dim.
         hits = ([i for i, k in enumerate(keys) if tuple(selected) == tuple(k)]
-                if selected is not None else None)
+                if selection_exists else None)
         fig.add_trace(go.Bar(
             x=sub["day"], base=sub["start_min"], y=sub["_draw_min"],
             offset=sub["_offset"], width=sub["_width"],
@@ -3595,7 +3667,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             # Pinned horizontal. Left to itself Plotly turns a label on its side when it would
             # fit better that way, which on a tall block in a narrow day column is most of
             # them -- and a calendar you have to tilt your head to read is worse than one that
-            # says less. Width is handled by truncating to LABEL_MAX_CHARS instead.
+            # says less. Width is handled by truncating to _label_chars instead.
             textangle=0,
             hovertext=hovers, hoverinfo="text",
         ))
@@ -3622,24 +3694,6 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     for x in [d + 0.5 for d in days[:-1]]:
         fig.add_shape(type="line", x0=x, x1=x, y0=lo, y1=hi, layer="below",
                       line=dict(color=TL_GRID, width=1))
-
-    if now is not None:
-        now = pd.Timestamp(now)
-        day = int((now.normalize() - week_start).days)
-        if day in days:
-            now_min = now.hour * 60 + now.minute + now.second / 60
-            if lo <= now_min <= hi:
-                # Deliberately ink, not a status colour: "now" is a reference mark, and
-                # TL_GOOD/TL_CRITICAL mean good/bad everywhere else in this dashboard.
-                fig.add_shape(type="line", x0=day - 0.5, x1=day + 0.5, y0=now_min, y1=now_min,
-                              line=dict(color=TL_INK_SECONDARY, width=1))
-                # The label sits on the far side of the line from the blocks. The axis runs
-                # downward, so "top" anchoring puts it in the part of the day that hasn't
-                # happened yet -- which is empty by definition, and the one place it can't
-                # land on top of a block.
-                fig.add_annotation(x=day - 0.48, y=now_min, text="now", showarrow=False,
-                                   xanchor="left", yanchor="top",
-                                   font=dict(size=10, color=TL_INK_SECONDARY))
 
     layout = base_layout(title, width=None, height=chart_height,
                          subtitle=f"{format_hm(shown_total)} tracked · "

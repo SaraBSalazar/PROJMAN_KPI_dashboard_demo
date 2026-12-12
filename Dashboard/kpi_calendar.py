@@ -410,17 +410,11 @@ def planned_blocks(events, week_start):
     """Calendar events cut into one drawable block per day, the same shape
     kpi_data.entry_segments produces for tracked time -- so the week grid can draw both
     against one pair of axes. Returns a list of dicts with day / start_min / end_min /
-    title / hours / event_key.
+    title / hours.
 
-    `event_key` names the whole EVENT the block came from (see occurrence_key), because one
-    event past midnight becomes two blocks and clicking either of them has to offer the
-    WHOLE meeting to track, not the half that happens to be on the day that was clicked.
-
-    It is the occurrence's own name rather than its position in `events`, because the two
-    halves of a click -- the chart a click lands on, and the run that reads the click back --
-    are built from separately recomputed event lists: a week change or a calendar refetch
-    between them renumbers every position, and the panel would then open on a different
-    meeting than the one clicked."""
+    A block carries no identity of its own: the planned layer is drawn as inert layout
+    shapes (kpi_charts._add_planned_layer), not clickable points, so nothing downstream
+    ever needs to resolve a block back to the event it came from."""
     week_start = datetime.combine(_as_date(week_start), time.min)
     blocks = []
     for event in events:
@@ -432,7 +426,6 @@ def planned_blocks(events, week_start):
             if hi > lo:
                 blocks.append({
                     "day": (day - week_start).days, "title": event["title"],
-                    "event_key": event.get("key") or occurrence_key(event["uid"], start),
                     "start_min": (lo - day).total_seconds() / 60,
                     "end_min": (hi - day).total_seconds() / 60,
                     "hours": (hi - lo).total_seconds() / 3600,

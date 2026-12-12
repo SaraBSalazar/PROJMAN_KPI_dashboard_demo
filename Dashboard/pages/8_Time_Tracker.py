@@ -18,6 +18,7 @@ log already filed the way every chart in the dashboard expects."""
 
 import datetime as dt
 import html
+import re
 
 import pandas as pd
 import streamlit as st
@@ -250,6 +251,27 @@ def running_clock(started_iso, idle_minutes=None):
         elif st.session_state.pop(latch_key, False):
             st.rerun(scope="app")
 
+    # Advances the calendar's frozen `now` snapshot (see the chart-id comment above the
+    # calendar tab) once a minute while this timer runs, so a running block's drawn height
+    # keeps growing without anyone having to leave and return to the page. Minute-boundary,
+    # not every second: a chart that changes under the user's cursor makes a click resolve
+    # against a figure that no longer exists (same hazard the snapshot itself exists to avoid),
+    # and a warm page run costs real time -- one change a minute carries the same exposure a
+    # week change already does, where one a second would make clicking unusable. Keyed to this
+    # entry's own start time, same as the away latch above, so a stale value from a since-
+    # finished timer can't misfire a chart that no longer belongs to it. The first tick only
+    # seeds the stored minute (tt_chart_now is already current from the rerun that started this
+    # timer) -- only a LATER tick landing in a new minute actually refreshes and reruns.
+    minute_key = f"tt_chart_minute_{started_iso}"
+    current_minute = pd.Timestamp.now().floor("min")
+    last_minute = st.session_state.get(minute_key)
+    if last_minute is None:
+        st.session_state[minute_key] = current_minute
+    elif current_minute != last_minute:
+        st.session_state[minute_key] = current_minute
+        st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
+        st.rerun(scope="app")
+
 
 def save_entries(frame, success, remember=True):
     """Write the tracker store and rerun, or explain why it couldn't be written."""
@@ -317,6 +339,51 @@ def _follow_timer(started_at):
     st.session_state["tt_jump_to"] = started_at.normalize().date()
 
 
+_CLOCK_WITH_SEP = re.compile(r"^(\d{1,2})[:.](\d{2})\s*([ap]m?)?$", re.IGNORECASE)
+_CLOCK_BARE = re.compile(r"^(\d{3,4})\s*([ap]m?)?$", re.IGNORECASE)
+
+
+def _parse_clock(text):
+    """Read a typed clock reading into a datetime.time, or None if it can't be read.
+
+    Accepts, case-insensitively: 24-hour "H:MM"/"HH:MM" ("14:37"), the same with "." instead
+    of ":" ("14.37"), bare digits "HMM"/"HHMM" ("1437"), and any of those with a trailing
+    am/pm marker read as 12-hour ("2:37 PM", "2:37pm"). Nothing else is guessed at -- an
+    unreadable string returns None rather than a best-effort time, so the caller can refuse
+    to save instead of writing something the user didn't type."""
+    if not isinstance(text, str):
+        return None
+    text = text.strip()
+    if not text:
+        return None
+    match = _CLOCK_WITH_SEP.match(text)
+    if match:
+        hour, minute, suffix = int(match.group(1)), int(match.group(2)), match.group(3)
+    else:
+        match = _CLOCK_BARE.match(text)
+        if not match:
+            return None
+        digits, suffix = match.group(1), match.group(2)
+        hour, minute = int(digits[:-2]), int(digits[-2:])
+    if not 0 <= minute <= 59:
+        return None
+    if suffix:
+        if not 1 <= hour <= 12:
+            return None
+        if suffix.lower().startswith("p") and hour != 12:
+            hour += 12
+        elif suffix.lower().startswith("a") and hour == 12:
+            hour = 0
+    elif not 0 <= hour <= 23:
+        return None
+    return dt.time(hour, minute)
+
+
+def _format_clock(value):
+    """The text a clock box shows for a datetime.time -- always plain 24-hour HH:MM."""
+    return value.strftime("%H:%M")
+
+
 def _nudge(time_key, date_key, minutes):
     """Move one end of the block by `minutes`, writing straight to the time box's own state.
 
@@ -327,16 +394,20 @@ def _nudge(time_key, date_key, minutes):
     variable instead -- the obvious first try -- gets quietly ignored, because a keyed widget
     reports what ITS state holds and Save would read the untouched original.
 
-    Refuses to cross midnight: the panel has one date box serving both ends, so moving the
-    day to follow one of them would drag the other with it."""
-    current, day = st.session_state.get(time_key), st.session_state.get(date_key)
+    The box holds free-typed text now, not a datetime.time, so an unreadable reading is
+    refused the same way Save refuses one -- flagged, left untouched, no guess at what was
+    meant. Refuses to cross midnight too: the panel has one date box serving both ends, so
+    moving the day to follow one of them would drag the other with it."""
+    current_text, day = st.session_state.get(time_key), st.session_state.get(date_key)
+    current = _parse_clock(current_text)
     if current is None or day is None:
+        st.session_state["tt_nudge_badinput"] = True
         return
     moved = pd.Timestamp.combine(day, current) + pd.Timedelta(minutes, "m")
     if moved.date() != day:
         st.session_state["tt_nudge_blocked"] = True
         return
-    st.session_state[time_key] = moved.time()
+    st.session_state[time_key] = _format_clock(moved.time())
 
 
 def render_block_editor(selected):
@@ -383,26 +454,31 @@ def render_block_editor(selected):
             st.caption("This timer is still going, so only its start can be moved — stop it "
                        "first to set an end.")
 
-        def _default(key, value):
-            """A keyed widget already holding a value -- one a nudge wrote -- must not ALSO
-            be handed a default, or Streamlit warns on every rerun that two sources are
-            fighting over it. Its own state wins either way; this just stops saying so."""
-            return {} if key in st.session_state else {"value": value}
-
         d1, d2, d3 = st.columns([1.4, 1, 1])
         date_key = f"tt_sel_date_{ident}"
         start_key, end_key = f"tt_sel_start_{ident}", f"tt_sel_end_{ident}"
+        clock_help = "Type a time — 14:37, 1437, 14.37, or 2:37 PM all work."
         new_date = d1.date_input("Date", format="DD/MM/YYYY", key=date_key,
-                                 **_default(date_key, start.date()))
-        new_start = d2.time_input("Start", step=300, key=start_key,
-                                  **_default(start_key, start.time()))
-        new_end = d3.time_input("End", step=300, key=end_key, disabled=running_now,
-                                **_default(end_key, end.time()))
+                                 **_seed(date_key, value=start.date()))
+        new_start_text = d2.text_input("Start", key=start_key, help=clock_help,
+                                       **_seed(start_key, value=_format_clock(start.time())))
+        new_end_text = d3.text_input("End", key=end_key, disabled=running_now, help=clock_help,
+                                     **_seed(end_key, value=_format_clock(end.time())))
 
-        # Drawn after the inputs so a nudge builds on what is typed in them right now.
-        typed_start = pd.Timestamp.combine(new_date, new_start)
-        typed_end = pd.Timestamp.combine(new_date, new_end)
-        if typed_end <= typed_start:
+        # Drawn after the inputs so a nudge (and Save) build on what is typed in them right
+        # now. A box that can't be read as a time parses to None rather than a guess, so the
+        # caption below can flag it and Save can refuse to write it, instead of either one
+        # silently making something up.
+        parsed_start = _parse_clock(new_start_text)
+        parsed_end = end.time() if running_now else _parse_clock(new_end_text)
+        if parsed_start is None:
+            d2.caption("⚠️ Not a time — try 14:37, 1437, or 2:37 PM.")
+        if not running_now and parsed_end is None:
+            d3.caption("⚠️ Not a time — try 14:37, 1437, or 2:37 PM.")
+
+        typed_start = None if parsed_start is None else pd.Timestamp.combine(new_date, parsed_start)
+        typed_end = None if parsed_end is None else pd.Timestamp.combine(new_date, parsed_end)
+        if typed_start is not None and typed_end is not None and typed_end <= typed_start:
             typed_end += pd.Timedelta(1, "D")
 
         n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1, 3])
@@ -414,6 +490,8 @@ def render_block_editor(selected):
                        on_click=_nudge, args=(f"tt_sel_{which}_{ident}", date_key, delta))
         if st.session_state.pop("tt_nudge_blocked", False):
             n5.caption("⚠️ That would cross midnight — type the time in instead.")
+        if st.session_state.pop("tt_nudge_badinput", False):
+            n5.caption("⚠️ Couldn't read that time to nudge it — fix it above first.")
 
         g1, g2, g3 = st.columns(3)
         project_choices = project_options(keep=[row["project"]])
@@ -436,16 +514,23 @@ def render_block_editor(selected):
 
         b1, b2, b3, _rest = st.columns([1.1, 1.5, 1, 2.5])
         if b1.button("💾 Save", key=f"tt_sel_save_{ident}", type="primary"):
-            updated = kd.delete_entries(entries, [ident])
-            updated = kd.add_entry(
-                updated, typed_start,
-                typed_end if not running_now else typed_start + pd.Timedelta(1, "m"),
-                id=ident, description=sel_desc, notes=sel_notes, project=sel_project,
-                category=sel_category, major_task=sel_task)
-            if running_now:
-                updated.loc[updated["id"] == ident, "end"] = ""  # reopened: still running
-            _clear_selection()
-            save_entries(updated, "Block updated.")
+            if typed_start is None or typed_end is None:
+                # Caught again here, not just above -- the caption only shows on this same
+                # run, so a stale click (e.g. a double-click queued before a rerun) can't
+                # slip an unreadable time through. Selection is left open and nothing is
+                # written, so the saved value on disk is untouched.
+                st.error("Fix the Start/End time above before saving — nothing was written.")
+            else:
+                updated = kd.delete_entries(entries, [ident])
+                updated = kd.add_entry(
+                    updated, typed_start,
+                    typed_end if not running_now else typed_start + pd.Timedelta(1, "m"),
+                    id=ident, description=sel_desc, notes=sel_notes, project=sel_project,
+                    category=sel_category, major_task=sel_task)
+                if running_now:
+                    updated.loc[updated["id"] == ident, "end"] = ""  # reopened: still running
+                _clear_selection()
+                save_entries(updated, "Block updated.")
         if b2.button("⏵ Start a new timer like this", key=f"tt_sel_again_{ident}",
                      help="Same tags and description, starting now.", disabled=running_now):
             _clear_selection()
@@ -513,7 +598,18 @@ if away:
         # would silently misattribute the tick to the wrong period. Periods carry no id, so the
         # signature is built from each one's own kind/from/to instead -- same fix as
         # kpi_gains_editor.py's row-identity keys and the three editors above.
-        away_sig = "-".join(f"{p['kind']}:{p['from'].isoformat()}:{p['to'].isoformat()}" for p in away)
+        #
+        # Truncated to the minute (not microsecond-precise): an OPEN period's `to` is NOW
+        # itself, which advances a little on every rerun -- including the very rerun a "Cut"
+        # tick triggers -- so full precision changed the signature (and so the key) on the
+        # one rerun the tick most needed to survive, losing it before it was ever read back.
+        # A real reshape (different period count/order/kind, or crossing into a new minute)
+        # still changes the signature, which is all this key needs to catch.
+        away_sig = "-".join(
+            f"{p['kind']}:{p['from'].replace(second=0, microsecond=0).isoformat()}:"
+            f"{p['to'].replace(second=0, microsecond=0).isoformat()}"
+            for p in away
+        )
         away_key = f"tt_away_{away_sig}"
         picked_rows = st.data_editor(
             away_rows, hide_index=True, width="stretch", num_rows="fixed", key=away_key,
@@ -585,9 +681,10 @@ if not READONLY:
                     st.session_state["tt_paused_clock"] = {"seconds": elapsed, "at": stopped_at}
                     save_entries(stopped, f"Paused — {kd.format_hm(elapsed / 3600)} logged.")
                 if st.button("⏹ Stop", type="primary", key="tt_stop", width="stretch"):
-                    stopped = kd.stop_entry(entries, pd.Timestamp.now().floor("s"))
-                    elapsed = (pd.Timestamp.now() - started).total_seconds() / 3600
-                    save_entries(stopped, f"Stopped — {kd.format_hm(max(elapsed, 0))} logged.")
+                    stopped_at = pd.Timestamp.now().floor("s")
+                    stopped = kd.stop_entry(entries, stopped_at)
+                    elapsed = max((stopped_at - started).total_seconds(), 0) / 3600
+                    save_entries(stopped, f"Stopped — {kd.format_hm(elapsed)} logged.")
                 if st.button("🗑 Discard", key="tt_discard",
                              help="Delete this running entry without recording it.", width="stretch"):
                     save_entries(kd.delete_entries(entries, [running["id"]]),
@@ -733,12 +830,24 @@ if nav[1].button("▶", key="tt_next", help="Next week", width="stretch"):
     st.session_state[PICK] = st.session_state[PICK] + dt.timedelta(7)
 if nav[2].button("Today", key="tt_today", width="stretch"):
     st.session_state[PICK] = kd.week_start_of(NOW).date()
-# A timer started while the calendar was showing one day asks, through this plain key, for
-# the calendar to follow it (see _follow_timer). Applied here with the buttons above, for the
-# same reason they are: the date widget below cannot be written once it exists.
+# A timer started while the calendar was showing one day asks, through these two plain keys,
+# for the calendar to follow it (see _follow_timer). Both are consumed TOGETHER, right here,
+# rather than at their own widgets' usual spots (the week further down this tab) -- a
+# mid-script st.rerun() from something else (a button handler, a save) can land on the run
+# that was meant to consume both, reach this always-run script-root point, but never reach
+# the Calendar tab's own code further down. Popping tt_jump_to there while tt_jump_day's pop
+# waited below would let the week jump land while the day jump was stranded for a later,
+# unrelated rerun -- so both are popped here, before either widget exists, and the day jump
+# is written straight to the day radio's OWN widget key (legal anywhere before it is
+# instantiated, same pattern used at the day radio's own spot) plus its memory key, so the
+# later read of tt_cal_day_mem sees exactly what it would have set itself.
 jump_to = st.session_state.pop("tt_jump_to", None)
 if jump_to is not None:
     st.session_state[PICK] = jump_to
+jump_day = st.session_state.pop("tt_jump_day", None)
+if jump_day is not None:
+    st.session_state["tt_cal_day"] = int(jump_day)
+    st.session_state["tt_cal_day_mem"] = int(jump_day)
 nav[3].date_input("Week", key=PICK, format="DD/MM/YYYY", label_visibility="collapsed",
                   help="Any day in the week — it snaps to that week's Monday.")
 
@@ -866,13 +975,9 @@ with tab_cal:
     day_mem = st.session_state.get("tt_cal_day_mem")
     if day_mem is None:
         day_mem = NOW.weekday() if week_start == kd.week_start_of(NOW) else 0
-    # A timer started while this view was on screen asks the calendar to follow it (see
-    # _follow_timer). The picker's OWN stored value beats index=, so the request is written
-    # to the widget key itself -- which is only legal here, before the radio below exists.
-    jump_day = st.session_state.pop("tt_jump_day", None)
-    if jump_day is not None:
-        day_mem = int(jump_day)
-        st.session_state["tt_cal_day"] = day_mem
+    # A timer-follow jump (see _follow_timer) is no longer consumed here -- both tt_jump_to
+    # and tt_jump_day are popped together at the week nav above, before this tab's widgets
+    # even exist, so tt_cal_day/tt_cal_day_mem are already set by the time day_mem is read.
     week_view = view_label == "Week"
     if week_view:
         view_days = list(range(7))
@@ -883,7 +988,7 @@ with tab_cal:
         day_pick = st.radio(
             "Day", list(range(7)), horizontal=True, key="tt_cal_day",
             **_seed("tt_cal_day", index=int(day_mem)), label_visibility="collapsed",
-            format_func=lambda d: f"{kc.DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}")
+            format_func=lambda d: f"{DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}")
         st.session_state["tt_cal_day_mem"] = int(day_pick)
         view_days = [int(day_pick)]
 
@@ -908,12 +1013,14 @@ with tab_cal:
     # compute_and_register_element_id for this element) -- so a figure that differs at all
     # between "when the browser sent a click" and "when this run reads it back" lands the
     # click under a different id than this run looks up, and it reads back as no selection.
-    # `now` ticks on every single rerun -- it both slides the now-line and grows a running
-    # block's drawn height -- so building the chart from it made that "on every rerun that
-    # happens between a click and the one after it", which a stopwatch's page is never short
-    # of. Snapshotting the chart's own `now` instead, and only moving it on something that
-    # already means "show me something current", keeps the figure a click lands on identical
-    # to the one this run reads back.
+    # `now` ticks on every single rerun -- it grows a running block's drawn height -- so
+    # building the chart from it made that "on every rerun that happens between a click and
+    # the one after it", which a stopwatch's page is never short of. Snapshotting the chart's
+    # own `now` instead, and only moving it on something that already means "show me something
+    # current" (a save, a week/day change, or running_clock's own once-a-minute advance while
+    # a timer is running -- see its minute_key latch), keeps the figure a click lands on
+    # identical to the one this run reads back almost all of the time, at the cost of a running
+    # block's growth lagging `now` by up to a minute.
     # Keyed on the shown COLUMNS as well as the week: a day view is a different figure for
     # the same week, so a day change that left `now` where it was would hand the next run a
     # chart whose id no longer matches the one the click landed on -- and the click then
@@ -985,11 +1092,20 @@ with tab_cal:
     if show_planned:
         # Scoped to the columns on screen, so the sentence under the chart counts the blocks
         # the chart actually drew rather than six days the day view is not showing.
+        #
+        # Read from chart_segments (the FROZEN snapshot the chart itself was drawn from),
+        # not the live `segments` tracked_hours comes from -- otherwise this caption and the
+        # chart above it can disagree on a still-running block's hours, since `segments` keeps
+        # advancing with NOW every rerun while the chart's own now is snapshotted (see
+        # chart_now above). tracked_hours (used by the top metrics) is deliberately left
+        # reading the live `segments` -- that number is meant to be current, not tied to what
+        # happens to be drawn.
+        chart_tracked_hours = float(chart_segments["hours"].sum()) if len(chart_segments) else 0.0
         shown_planned = (planned_hours if week_view else
                          sum(b["hours"] for b in planned_blocks if b["day"] in view_days))
-        shown_tracked = (tracked_hours if week_view else
-                         (float(segments[segments["day"].isin(view_days)]["hours"].sum())
-                          if len(segments) else 0.0))
+        shown_tracked = (chart_tracked_hours if week_view else
+                         (float(chart_segments[chart_segments["day"].isin(view_days)]["hours"].sum())
+                          if len(chart_segments) else 0.0))
         span_word = "this week" if week_view else "that day"
         share = f" — {shown_tracked / shown_planned:.0%} of it" if shown_planned else ""
         st.caption(f"Grey blocks are calendar events: **{kd.format_hm(shown_planned)}** planned "
@@ -997,7 +1113,7 @@ with tab_cal:
                    "They're drawn for comparison only — not clickable, and no tooltip, so they "
                    "can't steal a click meant for the block underneath. Each one carries its "
                    "title; to turn one into real tracked time, use the table below."
-                   + (f"  \nAll-day events this week (not drawn, they aren't blocks of work): "
+                   + (f"  \nAll-day events {span_word} (not drawn, they aren't blocks of work): "
                       f"*{', '.join(all_day_titles)}*." if all_day_titles else ""))
 
     # --- turning a calendar event into a tracked entry ---------------------------------------
@@ -1131,10 +1247,21 @@ computer only, and never in the project folder.
                 b3.caption("Not reachable right now.")
     st.divider()
     # --- editing entries directly ---------------------------------------------------------
-    # This Streamlit install (1.51) has no `key=` for st.expander, so a manual save_entries()
-    # rerun would otherwise always snap it back to `expanded`'s literal default -- the Save
-    # button below sets this flag to True right before it reruns, which is the one thing that
-    # needs to survive that rerun.
+    # The app is actually run on an Anaconda Streamlit install (1.51.0) -- a DIFFERENT one
+    # from the 1.67.0 this page was once (wrongly) verified against -- and 1.51's st.expander
+    # has no `key=`/`on_change=` at all (checked directly: its signature is only label/
+    # expanded/icon/width). So a rerun that re-applies `expanded` snaps this panel back to
+    # that literal default -- which is the reported "it collapses on an edit" bug, since
+    # opening the panel is a browser-local toggle the server never learns about.
+    #
+    # The flag below is therefore the panel's only server-side memory of being open, and
+    # ANYTHING that reruns from inside the panel has to set it -- not just Save (which was
+    # the old behaviour, and why an edit could still collapse it). `_keep_entries_open` is
+    # wired to the entries grid's own on_change for exactly that: a callback runs BEFORE the
+    # script reruns, so the flag is already True by the time this line re-renders.
+    def _keep_entries_open():
+        st.session_state["tt_entries_expanded"] = True
+
     with st.expander("✏️ Edit entries directly / add a forgotten stretch",
                      expanded=st.session_state.get("tt_entries_expanded", False)):
         st.subheader(f"Entries — week of {week_label}")
@@ -1202,6 +1329,7 @@ computer only, and never in the project folder.
             editor_key = f"tt_editor_{week_start.date()}_{row_sig}"
             edited = st.data_editor(
                 editor_df, num_rows="fixed", width="stretch", key=editor_key,
+                on_change=_keep_entries_open,
                 column_config={
                     "🗑": st.column_config.CheckboxColumn("🗑", default=False, width="small",
                                                           help="Tick to delete this row when you save."),
@@ -1374,9 +1502,16 @@ with tab_break:
     # grid above is grouped by right now.
     if not READONLY:
         st.divider()
+        # Same hazard and same fix as the entries editor above (see the comment over that
+        # expander): 1.51's st.expander has no key=/on_change=, so a rerun that re-applies a
+        # literal `expanded=False` snaps this panel shut too, and it writes straight into
+        # track_time.csv -- exactly the panel you don't want closing under you mid-review.
+        def _keep_push_open():
+            st.session_state["tt_push_expanded"] = True
+
         with st.expander(f"⬆ Send week of {week_label} to the time log"
                          + (f"  —  {n_to_push} row(s) to write" if n_to_push else "  —  up to date"),
-                         expanded=False):
+                         expanded=st.session_state.get("tt_push_expanded", False)):
             st.caption(
                 "The week's stretches folded into the shape track_time.csv already has: one row "
                 "per project / category / major task. Everything here is "
@@ -1420,9 +1555,10 @@ with tab_break:
                 push_sig = "-".join(
                     "|".join(str(p.get(f, "")) for f in ("project", "category", "major_task"))
                     for p in proposals)
+                push_key = f"tt_push_{week_start.date()}_{push_sig}"
                 edited_preview = st.data_editor(
                     preview, num_rows="fixed", width="stretch", hide_index=True,
-                    key=f"tt_push_{week_start.date()}_{push_sig}",
+                    key=push_key, on_change=_keep_push_open,
                     disabled=["Status", "Project", "Category", "Major task", "Tracked",
                               "Which days", "In the log now"],
                     column_config={
@@ -1460,6 +1596,7 @@ with tab_break:
 
                 if st.button("⬆ Write the ticked rows to track_time.csv",
                              key=f"tt_push_go_{week_start.date()}", type="primary"):
+                    st.session_state["tt_push_expanded"] = True
                     accepted = [
                         {**p, "hrs": int(row["Hrs"] or 0), "min": int(row["Min"] or 0),
                          "timesheet": str(row["Timesheet"] or "No"), "notes": str(row["Notes"] or "")}
@@ -1476,7 +1613,7 @@ with tab_break:
                             st.error("Couldn't save — track_time.csv is open in Excel or another "
                                      "program. Close it and click the button again.")
                         else:
-                            st.session_state.pop(f"tt_push_{week_start.date()}_{push_sig}", None)
+                            st.session_state.pop(push_key, None)
                             st.session_state["tt_flash"] = (
                                 f"Time log updated — {n_new} row(s) added, {n_up} updated. "
                                 "They're on the Overview page's Week tab now.")

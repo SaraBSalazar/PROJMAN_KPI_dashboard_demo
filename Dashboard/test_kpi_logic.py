@@ -1330,6 +1330,159 @@ def test_save_delivered():
     return results
 
 
+# --- kc._calendar_label / _truncate: what a tracked calendar block prints on its face ------
+
+def test_calendar_label():
+    results = []
+
+    # Project-only: no description, so no second line regardless of how tall the block is.
+    results.append(check(
+        "_calendar_label: project alone, no description to add",
+        kc._calendar_label({"project": "DNA_031", "description": ""}, 20, 60, 30),
+        "DNA_031"))
+
+    # Project + description, block drawn tall enough (drawn_minutes >= two_line_minutes):
+    # project leads, description joins as a second line.
+    results.append(check(
+        "_calendar_label: project + description, past the two-line threshold",
+        kc._calendar_label({"project": "DNA_031", "description": "metadata parser"},
+                           20, 60, 30),
+        "DNA_031<br>metadata parser"))
+
+    # Same project + description, but the block is too short for a second line -- only the
+    # project shows, same as the project-only case.
+    results.append(check(
+        "_calendar_label: project + description, below the two-line threshold -> one line",
+        kc._calendar_label({"project": "DNA_031", "description": "metadata parser"},
+                           20, 10, 30),
+        "DNA_031"))
+
+    # No project: falls back to the description.
+    results.append(check(
+        "_calendar_label: no project falls back to the description",
+        kc._calendar_label({"project": "", "description": "metadata parser"}, 20, 60, 30),
+        "metadata parser"))
+
+    # No project AND no description: falls back to the major task.
+    results.append(check(
+        "_calendar_label: no project, no description -> major task",
+        kc._calendar_label({"project": "", "description": "", "major_task": "Admin"},
+                           20, 60, 30),
+        "Admin"))
+
+    # Truncation: a label past max_chars is cut with an ellipsis, one short of the cap so
+    # the ellipsis itself fits inside it.
+    results.append(check(
+        "_truncate: text longer than max_chars is cut with a trailing ellipsis",
+        kc._truncate("A Rather Long Project Name", 10), "A Rather…"))
+    results.append(check(
+        "_truncate: text that already fits is returned untouched",
+        kc._truncate("Short", 10), "Short"))
+    results.append(check(
+        "_truncate: a lane too narrow even for one character returns nothing",
+        kc._truncate("Anything", 2), ""))
+
+    return results
+
+
+# --- kc.calendar_selection: resolving a plotly click back to ("tracked", id) or None -------
+
+def test_calendar_selection():
+    results = []
+
+    def event_with_customdata(customdata):
+        return {"selection": {"points": [{"customdata": customdata}]}}
+
+    results.append(check(
+        "calendar_selection: a well-formed tracked point resolves to ('tracked', id)",
+        kc.calendar_selection(event_with_customdata(["tracked", "e42"])),
+        ("tracked", "e42")))
+
+    # A lookalike "planned" tag -- the planned layer is drawn as shapes and carries no
+    # customdata at all, but if anything claimed that tag anyway it must not resolve.
+    results.append(check(
+        "calendar_selection: a 'planned'-tagged payload resolves to no selection",
+        kc.calendar_selection(event_with_customdata(["planned", "evt-1"])),
+        None))
+
+    results.append(check(
+        "calendar_selection: customdata with an empty id resolves to no selection",
+        kc.calendar_selection(event_with_customdata(["tracked", ""])),
+        None))
+
+    results.append(check(
+        "calendar_selection: missing customdata resolves to no selection",
+        kc.calendar_selection({"selection": {"points": [{}]}}),
+        None))
+
+    results.append(check(
+        "calendar_selection: no points at all resolves to no selection",
+        kc.calendar_selection({"selection": {"points": []}}),
+        None))
+
+    results.append(check(
+        "calendar_selection: a falsy/empty event resolves to no selection",
+        kc.calendar_selection(None), None))
+    results.append(check(
+        "calendar_selection: an empty dict resolves to no selection",
+        kc.calendar_selection({}), None))
+
+    return results
+
+
+# --- kc.fig_week_calendar: the week/day calendar grid, over a tiny synthetic input ----------
+
+def _tiny_segments():
+    """A minimal, validly-shaped `entry_segments` output: every TIME_ENTRY_COL plus the
+    day/start_min/end_min/hours/running/lane/lanes columns fig_week_calendar reads."""
+    rows = [
+        dict(id="e1", start="", end="", project="DNA_031", category="Analysis",
+             major_task="QC", description="metadata parser",
+             notes="", day=0, start_min=9 * 60, end_min=10 * 60, hours=1.0, running=False),
+        dict(id="e2", start="", end="", project="ADAorg", category="Admin",
+             major_task="Planning", description="",
+             notes="", day=1, start_min=10 * 60, end_min=11 * 60, hours=1.0, running=False),
+    ]
+    return kd.pack_lanes(pd.DataFrame(rows))
+
+
+def test_fig_week_calendar():
+    results = []
+    segments = _tiny_segments()
+
+    fig = kc.fig_week_calendar(segments, "2026-12-07", color_by="category")
+    results.append(check(
+        "fig_week_calendar: one trace per distinct category group",
+        len(fig.data), 2))
+    non_empty_labels = [t for t in fig.data if any(str(x) for x in t.text)]
+    results.append(check(
+        "fig_week_calendar: every drawn block's label is non-empty for this roomy case",
+        len(non_empty_labels), 2))
+    results.append(check(
+        "fig_week_calendar: full week x-range spans Monday..Sunday",
+        list(fig.layout.xaxis.range), [-0.5, 6.5]))
+
+    # days=[0]: a single-day view. The x-range collapses to that one column, and only that
+    # day's segment is drawn.
+    fig_day = kc.fig_week_calendar(segments, "2026-12-07", color_by="category", days=[0])
+    results.append(check(
+        "fig_week_calendar: days=[0] narrows the x-range to that single column",
+        list(fig_day.layout.xaxis.range), [-0.5, 0.5]))
+    results.append(check(
+        "fig_week_calendar: days=[0] only draws the one group that has a day-0 block",
+        len(fig_day.data), 1))
+
+    # The empty-input case: no segments, no planned events -- still returns a figure (with
+    # the "nothing tracked" placeholder) rather than raising.
+    empty_fig = kc.fig_week_calendar(kd.pack_lanes(pd.DataFrame(columns=segments.columns)),
+                                     "2026-12-07")
+    results.append(check(
+        "fig_week_calendar: an empty week still returns a figure with no traces",
+        len(empty_fig.data), 0))
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -1357,6 +1510,9 @@ def main():
     all_results += test_add_cv_skill_era()
     all_results += test_fig_cv_skill_matrix_eras_union()
     all_results += test_cv_html_to_pdf_wiring()
+    all_results += test_calendar_label()
+    all_results += test_calendar_selection()
+    all_results += test_fig_week_calendar()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

@@ -4455,6 +4455,13 @@ TRACKER_TO_PARSED = dict(TRACKER_TO_TIMELOG, project="Project")
 # same as a lost one. Only the drawn height is floored; `hours` stays exact everywhere.
 MIN_DRAWN_MINUTES = 7
 
+# How much genuine (unpadded) overlap pack_lanes forgives before it calls two blocks a real
+# double-booking. Two entries logged back-to-back carry independent second-level timestamps
+# (one's stop, the other's start), so "the same minute" in the UI can be a few seconds of
+# true overlap in the data -- not a double-booking. A real overlap runs for whole minutes, so
+# anything under this threshold can only be that rounding noise.
+LANE_OVERLAP_TOLERANCE_MINUTES = 1
+
 
 def iso_stamp(ts):
     """A Timestamp -> the text the store holds. Seconds precision: the file is read by
@@ -4705,19 +4712,28 @@ def pack_lanes(segments):
         cluster, lane_ends, cluster_end = [], [], None
         for idx in order:
             start = segments.loc[idx, "start_min"]
+            true_end = segments.loc[idx, "end_min"]
             # Packed against the DRAWN height, not the true one: two 1-minute entries a
             # minute apart don't overlap in the data but do once both are floored to
             # MIN_DRAWN_MINUTES, and lanes exist to stop drawn blocks covering each other.
-            end = max(segments.loc[idx, "end_min"], start + MIN_DRAWN_MINUTES)
+            end = max(true_end, start + MIN_DRAWN_MINUTES)
             if cluster_end is not None and start >= cluster_end:
                 segments.loc[cluster, "lanes"] = len(lane_ends)
                 cluster, lane_ends, cluster_end = [], [], None
-            lane = next((k for k, free_at in enumerate(lane_ends) if start >= free_at),
+            # A lane is free once its occupant's drawn end has passed -- OR the new block
+            # only clips it by a real-but-tiny margin (occupant's TRUE end, not its drawn
+            # one, so a short block's own MIN_DRAWN_MINUTES padding still forces a split; that
+            # padding exists specifically to stop a short block being covered, not to be
+            # waived here). A genuine double-booking overlaps by whole minutes, well past the
+            # tolerance, so this can't mask one -- see LANE_OVERLAP_TOLERANCE_MINUTES.
+            lane = next((k for k, (free_at, occ_true_end) in enumerate(lane_ends)
+                         if start >= free_at
+                         or 0 < occ_true_end - start < LANE_OVERLAP_TOLERANCE_MINUTES),
                         len(lane_ends))
             if lane == len(lane_ends):
-                lane_ends.append(end)
+                lane_ends.append((end, true_end))
             else:
-                lane_ends[lane] = end
+                lane_ends[lane] = (end, true_end)
             segments.loc[idx, "lane"] = lane
             cluster.append(idx)
             cluster_end = end if cluster_end is None else max(cluster_end, end)

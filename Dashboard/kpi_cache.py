@@ -1,10 +1,11 @@
-"""Mtime-keyed st.cache_data wrappers around kpi_data's file readers.
+"""st.cache_data wrappers around kpi_data's file readers (mtime-keyed) and computations (argument-keyed).
 
 Streamlit reruns the whole page script on every widget interaction, and kpi_data reads the
 Excel/CSV files fresh each call -- correct, but it makes every click pay the full file-read
 cost (the Add Data page alone re-opens every period workbook six times for its dropdowns).
-These wrappers cache each reader keyed on the source file's modification time (`mtime_key`),
-so:
+File readers cache on modification time (`mtime_key`), while computation wrappers cache on
+their arguments. Both preserve the "edit a file and just interact with any control to see
+the update" behavior, so:
 
   - repeated reruns with unchanged files hit the cache (fast), and
   - any change to a file -- a dashboard save, or editing it directly in Excel -- bumps the
@@ -70,14 +71,22 @@ def load_time_entries():
 # streamlit-free so the snapshot exporter can import it headless.
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=64)
 def entry_segments(entries, week_start, now=None):
     """kd.entry_segments, cached. The Time Tracker calls it three times per run -- once live,
     once without `now` for the push preview, and once on the chart's frozen `now` -- and it is
     the single most expensive thing on that page's rerun. The live call's key carries a
     once-a-second timestamp and so mostly misses, by design: that is the one that has to be
     current. The other two have stable keys and hit on every rerun that didn't change the
-    data, which is what a click on a block, a week change or a view toggle is."""
+    data, which is what a click on a block, a week change or a view toggle is.
+
+    `max_entries` bounds it on purpose: unlike the mtime-keyed wrappers above, whose key space
+    is one entry per distinct file state, the live call's key moves every second for as long as
+    the server process runs, so an unbounded cache would grow for the server's whole lifetime.
+    64 is generous for what's actually live at once (a handful of weeks x a few `now` values
+    each) while capping the worst case; eviction just means the next call recomputes, which is
+    cheap -- this cache's whole value is on repeated calls with the SAME key within one rerun
+    cycle, not on holding every value that was ever computed."""
     return kd.entry_segments(entries, week_start, now=now)
 
 
