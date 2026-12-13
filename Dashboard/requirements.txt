@@ -10,7 +10,7 @@ openpyxl>=3.1,<4
 # the dashboard ran fine without them listed -- but kpi_calendar.py imports both directly
 # (fetching the Google Calendar ICS, and expanding its RRULEs), so a future dependency
 # change that drops either transitively would break that page with no warning here.
-requests>=2.31,<3
+requests>=2.32,<3
 python-dateutil>=2.8,<3
 # CV page's "⬇️ CV as PDF" button: a headless Chromium render of the CV export HTML.
 # WeasyPrint was tried first (lighter, no browser to install) but doesn't actually import on
