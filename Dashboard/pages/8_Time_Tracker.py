@@ -327,12 +327,17 @@ def _follow_timer(started_at):
     behaviour Sara asked for, and it also leaves the week nav alone for anyone reviewing an
     earlier week with the clock running.
 
+    Reads "tt_cal_view" directly -- the Show radio's own widget key, kept alive across a page
+    switch by its `persist_state="session"` -- rather than a separate memory key: with that in
+    place the widget's own state is never culled, so there is nothing a shadow copy would see
+    that this doesn't.
+
     The week itself has to travel through a plain key rather than being written here: the
     date widget that holds it can only be assigned before it is instantiated, and one of the
     three places a timer starts (the block panel's "Start a new timer like this") runs well
     after that point in the script. THE WEEK NAV applies it at the top of the next run --
     which always comes, since every caller follows this with save_entries, and that reruns."""
-    if st.session_state.get("tt_cal_view_mem") != "Day":
+    if st.session_state.get("tt_cal_view") != "Day":
         return
     started_at = pd.Timestamp(started_at)
     st.session_state["tt_jump_day"] = int(started_at.weekday())
@@ -838,16 +843,16 @@ if nav[2].button("Today", key="tt_today", width="stretch"):
 # the Calendar tab's own code further down. Popping tt_jump_to there while tt_jump_day's pop
 # waited below would let the week jump land while the day jump was stranded for a later,
 # unrelated rerun -- so both are popped here, before either widget exists, and the day jump
-# is written straight to the day radio's OWN widget key (legal anywhere before it is
-# instantiated, same pattern used at the day radio's own spot) plus its memory key, so the
-# later read of tt_cal_day_mem sees exactly what it would have set itself.
+# is written straight to the day radio's OWN widget key -- legal anywhere before it is
+# instantiated, same pattern used at the day radio's own spot. No separate memory key to keep
+# in step any more: the radio's `persist_state="session"` is what keeps this value alive once
+# the radio itself is drawn.
 jump_to = st.session_state.pop("tt_jump_to", None)
 if jump_to is not None:
     st.session_state[PICK] = jump_to
 jump_day = st.session_state.pop("tt_jump_day", None)
 if jump_day is not None:
     st.session_state["tt_cal_day"] = int(jump_day)
-    st.session_state["tt_cal_day_mem"] = int(jump_day)
 nav[3].date_input("Week", key=PICK, format="DD/MM/YYYY", label_visibility="collapsed",
                   help="Any day in the week — it snaps to that week's Monday.")
 
@@ -920,50 +925,37 @@ tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"])
 
 # --- View 1: the calendar -------------------------------------------------------------------
 with tab_cal:
-    # Which view, and which day, are remembered in PLAIN session_state keys rather than in
-    # the radios' own widget keys. Everything in this tab is drawn after the timer buttons,
-    # the away panel and every save -- all of which rerun mid-script, so the script never
-    # reaches this block on those runs, the widgets are not instantiated, and the runtime
-    # drops a widget's session_state entry for any run it isn't instantiated in (the same
-    # hazard as the 2026-12-07 date_or_none fix). A dropped entry means the radio comes back
-    # at its first option: the view falls back to Week, and the day to whatever it is seeded
-    # with. The "_mem" keys are never widget keys, so nothing culls them; the radios seed
-    # from them through index=, which Streamlit consults only when the widget's own stored
-    # value is gone, and are written back to them on every run.
+    # Which view, and which day, are kept alive by `persist_state="session"` on each widget's
+    # OWN key, rather than by a hand-maintained shadow copy. Everything in this tab is drawn
+    # after the timer buttons, the away panel and every save -- all of which rerun mid-script,
+    # so the script never reaches this block on those runs; Streamlit 1.67 (unlike the 1.51
+    # this was written against) no longer drops a widget's state for THAT reason
+    # (script_runner.py's SCRIPT_STOPPED_FOR_RERUN path already skips the stale-widget cull).
+    # The cull that is still real is a PAGE SWITCH: navigating away and back used to drop
+    # these four controls back to their defaults (Week, Category, on, Monday/today) exactly
+    # like the 2026-12-07 date_or_none hazard did -- and `persist_state="session"` is the
+    # thing that stops that, verified directly in a real browser rather than assumed from the
+    # changelog. `_seed` still supplies each widget's very-first-ever-run default, for the one
+    # run where the key genuinely doesn't exist in session_state yet.
     VIEW_OPTIONS = ["Week", "Day"]
     COLOR_OPTIONS = ["Category", "Project"]
-    view_mem = st.session_state.get("tt_cal_view_mem", VIEW_OPTIONS[0])
 
     c_opt1, c_opt2, c_opt3 = st.columns([1.4, 2, 2])
     view_label = c_opt1.radio("Show", VIEW_OPTIONS, horizontal=True, key="tt_cal_view",
-                              **_seed("tt_cal_view",
-                                      index=VIEW_OPTIONS.index(view_mem)
-                                      if view_mem in VIEW_OPTIONS else 0),
+                              persist_state="session",
+                              **_seed("tt_cal_view", index=0),
                               help="The same calendar over one column instead of seven — a "
                                    "single day gets the full width, so a block too narrow to "
                                    "label in the week view can carry one here.")
-    st.session_state["tt_cal_view_mem"] = view_label
-    # Same treatment as the view and the day above, and for the same reason: these two are
-    # drawn in this tab too, so a rerun that never reaches it drops their state and they come
-    # back at Category / on. The toggle is only instantiated when there are planned blocks to
-    # show at all, which is a second way for it to lose its own key -- so its memory is only
-    # written on the runs where it was actually drawn.
-    color_mem = st.session_state.get("tt_color_by_mem", COLOR_OPTIONS[0])
     color_by_label = c_opt2.radio("Colour blocks by", COLOR_OPTIONS, horizontal=True,
-                                  key="tt_color_by",
-                                  **_seed("tt_color_by",
-                                          index=COLOR_OPTIONS.index(color_mem)
-                                          if color_mem in COLOR_OPTIONS else 0),
+                                  key="tt_color_by", persist_state="session",
+                                  **_seed("tt_color_by", index=0),
                                   help="Category uses the same colours as every chart on the "
                                        "Overview page, so a week reads the same way here as it does there.")
-    st.session_state["tt_color_by_mem"] = color_by_label
     show_planned = bool(planned_blocks) and c_opt3.toggle(
-        "Show what the calendar planned", key="tt_show_planned",
-        **_seed("tt_show_planned",
-                value=bool(st.session_state.get("tt_show_planned_mem", True))),
+        "Show what the calendar planned", key="tt_show_planned", persist_state="session",
+        **_seed("tt_show_planned", value=True),
         help="Your work calendar's events, drawn as a grey wash behind the tracked blocks.")
-    if planned_blocks:
-        st.session_state["tt_show_planned_mem"] = bool(show_planned)
     color_by = LEVELS[color_by_label]
 
     # The day picker holds a WEEKDAY NUMBER rather than a date or a label: the week nav above
@@ -971,25 +963,22 @@ with tab_cal:
     # same weekday of whichever week is shown), where a stored date or a "Mon 8" label would
     # not. It is only seeded from today (or Monday, on a week that isn't this one) the very
     # first time -- after that the remembered day wins, including across a trip through Week
-    # view, where the picker isn't drawn at all and so cannot keep its own state.
-    day_mem = st.session_state.get("tt_cal_day_mem")
+    # view, where the picker isn't drawn at all: `persist_state="session"` keeps its own key
+    # alive regardless, so there is nothing left for Week view to lose.
+    day_mem = st.session_state.get("tt_cal_day")
     if day_mem is None:
         day_mem = NOW.weekday() if week_start == kd.week_start_of(NOW) else 0
-    # A timer-follow jump (see _follow_timer) is no longer consumed here -- both tt_jump_to
-    # and tt_jump_day are popped together at the week nav above, before this tab's widgets
-    # even exist, so tt_cal_day/tt_cal_day_mem are already set by the time day_mem is read.
+    # A timer-follow jump (see _follow_timer) is no longer consumed here -- tt_jump_to and
+    # tt_jump_day are popped together at the week nav above, before this tab's widgets even
+    # exist, so tt_cal_day is already set by the time day_mem is read.
     week_view = view_label == "Week"
     if week_view:
         view_days = list(range(7))
-        # Kept fresh even while the picker is hidden, so coming back to Day view returns to
-        # the day that was last on screen rather than to today.
-        st.session_state["tt_cal_day_mem"] = int(day_mem)
     else:
         day_pick = st.radio(
-            "Day", list(range(7)), horizontal=True, key="tt_cal_day",
+            "Day", list(range(7)), horizontal=True, key="tt_cal_day", persist_state="session",
             **_seed("tt_cal_day", index=int(day_mem)), label_visibility="collapsed",
             format_func=lambda d: f"{DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}")
-        st.session_state["tt_cal_day_mem"] = int(day_pick)
         view_days = [int(day_pick)]
 
     # Same reason changing week closes the edit panel (see the week nav above): a panel for a
@@ -1247,20 +1236,19 @@ computer only, and never in the project folder.
                 b3.caption("Not reachable right now.")
     st.divider()
     # --- editing entries directly ---------------------------------------------------------
-    # The app is actually run on an Anaconda Streamlit install (1.51.0) -- a DIFFERENT one
-    # from the 1.67.0 this page was once (wrongly) verified against -- and 1.51's st.expander
-    # has no `key=`/`on_change=` at all (checked directly: its signature is only label/
-    # expanded/icon/width). So a rerun that re-applies `expanded` snaps this panel back to
-    # that literal default -- which is the reported "it collapses on an edit" bug, since
-    # opening the panel is a browser-local toggle the server never learns about.
+    # Even though st.expander now supports `key=`/`on_change=` (as of 1.67.0), using `key=`
+    # makes the expander a widget subject to Streamlit's cull: navigating away from this page
+    # and back causes a page-switch that removes stale widgets, and a culled key reads as
+    # presence=False, causing the panel to return closed. st.expander also lacks `persist_state=`,
+    # so there is no clean alternative. Therefore the panel's only durable server-side memory
+    # of being open is a plain session_state flag.
     #
-    # The flag below is therefore the panel's only server-side memory of being open, and
-    # ANYTHING that reruns from inside the panel has to set it -- not just Save (which was
-    # the old behaviour, and why an edit could still collapse it). `_keep_entries_open` is
-    # wired to the entries grid's own on_change for exactly that: a callback runs BEFORE the
-    # script reruns, so the flag is already True by the time this line re-renders.
-    def _keep_entries_open():
-        st.session_state["tt_entries_expanded"] = True
+    # This flag MUST be set by any control that reruns from inside the panel (not just Save,
+    # which was the old behaviour that caused edits to collapse it). The helper sets it in
+    # the grid's own on_change callback, which runs BEFORE the script reruns, so the flag is
+    # already True by the time this line re-renders.
+    def _keep_expander_open(key: str):
+        st.session_state[key] = True
 
     with st.expander("✏️ Edit entries directly / add a forgotten stretch",
                      expanded=st.session_state.get("tt_entries_expanded", False)):
@@ -1329,7 +1317,7 @@ computer only, and never in the project folder.
             editor_key = f"tt_editor_{week_start.date()}_{row_sig}"
             edited = st.data_editor(
                 editor_df, num_rows="fixed", width="stretch", key=editor_key,
-                on_change=_keep_entries_open,
+                on_change=lambda: _keep_expander_open("tt_entries_expanded"),
                 column_config={
                     "🗑": st.column_config.CheckboxColumn("🗑", default=False, width="small",
                                                           help="Tick to delete this row when you save."),
@@ -1502,12 +1490,12 @@ with tab_break:
     # grid above is grouped by right now.
     if not READONLY:
         st.divider()
-        # Same hazard and same fix as the entries editor above (see the comment over that
-        # expander): 1.51's st.expander has no key=/on_change=, so a rerun that re-applies a
-        # literal `expanded=False` snaps this panel shut too, and it writes straight into
-        # track_time.csv -- exactly the panel you don't want closing under you mid-review.
-        def _keep_push_open():
-            st.session_state["tt_push_expanded"] = True
+        # Same mechanism as the entries editor above: st.expander's hand-maintained flag is the
+        # only durable server-side memory of being open (page-switch cull + no persist_state=
+        # parameter). The grid's own on_change callback sets this flag before the script reruns,
+        # so the panel stays open through edits -- particularly important here, since edits write
+        # directly into track_time.csv (the time log) and you need to see what you're sending
+        # before the Save button takes effect.
 
         with st.expander(f"⬆ Send week of {week_label} to the time log"
                          + (f"  —  {n_to_push} row(s) to write" if n_to_push else "  —  up to date"),
@@ -1558,7 +1546,7 @@ with tab_break:
                 push_key = f"tt_push_{week_start.date()}_{push_sig}"
                 edited_preview = st.data_editor(
                     preview, num_rows="fixed", width="stretch", hide_index=True,
-                    key=push_key, on_change=_keep_push_open,
+                    key=push_key, on_change=lambda: _keep_expander_open("tt_push_expanded"),
                     disabled=["Status", "Project", "Category", "Major task", "Tracked",
                               "Which days", "In the log now"],
                     column_config={

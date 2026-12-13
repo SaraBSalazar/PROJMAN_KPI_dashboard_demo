@@ -3606,7 +3606,12 @@ def update_project_row(xlsx_path, sheet_name, project_tag, values):
 
     for col_name, value in values.items():
         if col_name in headers:
-            ws.cell(row=target_row, column=headers.index(col_name) + 1, value=value)
+            # openpyxl's own Worksheet.cell(value=...) treats value=None as "no value
+            # supplied" and leaves the existing cell untouched -- it can set or change a
+            # cell but can never clear one that way. Setting .value directly has no such
+            # special-case, so a deliberate None (clearing a date, or an edited-to-blank
+            # field) actually clears the cell instead of silently keeping the old value.
+            ws.cell(row=target_row, column=headers.index(col_name) + 1).value = value
     wb.save(xlsx_path)
 
 

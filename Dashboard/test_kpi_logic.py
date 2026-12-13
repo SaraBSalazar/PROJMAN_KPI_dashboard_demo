@@ -1483,6 +1483,60 @@ def test_fig_week_calendar():
     return results
 
 
+# --- update_project_row: set / change / clear a cell against a temp workbook -- regression
+# test for the silent-no-op bug (ws.cell(..., value=None) is indistinguishable from "no
+# value passed" in openpyxl, so a cleared field never actually wrote). -------------------
+
+def test_update_project_row_set_change_clear():
+    results = []
+
+    proj = pd.DataFrame([
+        {"Project tag": "STAT_001", "Short Description": "", "Begining": None,
+         "Register Project": pd.Timestamp("2026-01-01"), "Closing Day": None},
+        {"Project tag": "STAT_002", "Short Description": "old desc", "Begining": pd.Timestamp("2026-01-05"),
+         "Register Project": pd.Timestamp("2026-01-01"), "Closing Day": None},
+    ])
+    with tempfile.TemporaryDirectory() as tmp:
+        xlsx_path = Path(tmp) / "projects_test.xlsx"
+        with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+            proj.to_excel(writer, sheet_name="Projects", index=False)
+
+        # SET: a genuinely blank cell gets a real value written.
+        kd.update_project_row(xlsx_path, "Projects", "STAT_001",
+                               {"Begining": pd.Timestamp("2026-02-10")})
+        after_set = kd.load_projects(xlsx_path, "Projects")
+        row = after_set[after_set["Project tag"] == "STAT_001"].iloc[0]
+        results.append(check("update_project_row: set a blank date",
+                              pd.Timestamp(row["Begining"]).date(), pd.Timestamp("2026-02-10").date()))
+
+        # CHANGE: an already-populated cell gets overwritten with a new value.
+        kd.update_project_row(xlsx_path, "Projects", "STAT_002",
+                               {"Short Description": "new desc"})
+        after_change = kd.load_projects(xlsx_path, "Projects")
+        row = after_change[after_change["Project tag"] == "STAT_002"].iloc[0]
+        results.append(check("update_project_row: change an existing value",
+                              row["Short Description"], "new desc"))
+
+        # CLEAR: an already-populated date cell set to None must actually become blank --
+        # the bug this test exists to catch (it used to silently keep the old date).
+        kd.update_project_row(xlsx_path, "Projects", "STAT_002", {"Begining": None})
+        after_clear = kd.load_projects(xlsx_path, "Projects")
+        row = after_clear[after_clear["Project tag"] == "STAT_002"].iloc[0]
+        results.append(check("update_project_row: clear a populated date",
+                              pd.isna(row["Begining"]), True))
+
+        # A field blanked to "" (not None) still writes fine -- unaffected by this fix.
+        # (pandas' own read_excel reads a written "" back as NaN, same as any other blank
+        # cell in this codebase -- that's a read-side convention, not part of this bug.)
+        kd.update_project_row(xlsx_path, "Projects", "STAT_002", {"Short Description": ""})
+        after_blank = kd.load_projects(xlsx_path, "Projects")
+        row = after_blank[after_blank["Project tag"] == "STAT_002"].iloc[0]
+        results.append(check("update_project_row: blank a text field to empty string",
+                              pd.isna(row["Short Description"]), True))
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -1513,6 +1567,7 @@ def main():
     all_results += test_calendar_label()
     all_results += test_calendar_selection()
     all_results += test_fig_week_calendar()
+    all_results += test_update_project_row_set_change_clear()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)
