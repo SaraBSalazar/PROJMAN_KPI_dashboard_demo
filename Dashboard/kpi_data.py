@@ -4467,6 +4467,12 @@ MIN_DRAWN_MINUTES = 7
 # anything under this threshold can only be that rounding noise.
 LANE_OVERLAP_TOLERANCE_MINUTES = 1
 
+# Below MIN_DRAWN_MINUTES, the shortest a GAP-CAPPED block (see drawn_minutes) is worth
+# drawing at. A block capped to less than this reads as exactly the invisible-block problem
+# MIN_DRAWN_MINUTES exists to prevent, so under this floor the full pad wins instead and the
+# next block's lane splits off it -- same as every block did before drawn_minutes existed.
+MIN_DRAWN_GAP_MINUTES = 2
+
 
 def iso_stamp(ts):
     """A Timestamp -> the text the store holds. Seconds precision: the file is read by
@@ -4699,18 +4705,70 @@ def entry_segments(entries, week_start, now=None):
     return pack_lanes(segments)
 
 
+def drawn_minutes(segments):
+    """How tall (in minutes) each segment should actually be DRAWN -- floored to
+    MIN_DRAWN_MINUTES exactly as before, but no longer stretched past the start of the next
+    block in the SAME day when the two don't actually overlap. Three real, sequential entries
+    a minute or two apart (one stopping, the next starting) used to have the padding on the
+    first two pushed past the next one's own start, which pack_lanes reads as a double-booking
+    and splits into needlessly narrow lanes -- even though nothing here overlaps at all.
+
+    Left UNCHANGED, deliberately: a block whose very next neighbour starts within its own TRUE
+    span (a genuine overlap, however slight) still pads all the way to MIN_DRAWN_MINUTES, same
+    as every block always has -- that's the case pack_lanes' own LANE_OVERLAP_TOLERANCE_MINUTES
+    forgiveness and its chained-cluster packing already exist to handle (see pack_lanes'
+    docstring and its own test's chained-cluster case), and this fix is only about the GAP
+    case, where there is no overlap to protect against. And a gap-capped height under
+    MIN_DRAWN_GAP_MINUTES falls back to the full pad instead -- a lane split is a smaller loss
+    than a block too thin to see or hover.
+
+    `hours` (the true duration) is never touched by any of this -- only what pack_lanes packs
+    against and what the chart renders moves. Returns a Series aligned to `segments.index`;
+    needs `day`, `start_min`, `end_min`. The one place this padding is computed -- pack_lanes,
+    the tracked-block chart height and the planned-event wash's own height all call this,
+    rather than each repeating (and risking drifting apart on) the same gap logic."""
+    if segments.empty:
+        return pd.Series(dtype=float, index=segments.index)
+    out = pd.Series(index=segments.index, dtype=float)
+    for _day, day_rows in segments.groupby("day", sort=False):
+        starts = day_rows["start_min"].sort_values().to_numpy()
+        for idx, row in day_rows.iterrows():
+            start, true_end = row["start_min"], row["end_min"]
+            pad_end = start + MIN_DRAWN_MINUTES
+            later = starts[starts > start]
+            next_start = later.min() if len(later) else None
+            if next_start is None or next_start <= true_end or next_start >= pad_end:
+                # No neighbour at all, the full pad doesn't reach far enough to spill past
+                # the next block's start anyway, or the next block already genuinely overlaps
+                # this one (left alone -- see docstring) -- pad exactly as pack_lanes always has.
+                end = max(true_end, pad_end)
+            else:
+                # A true gap (no overlap) that the full pad would spill past -- cap the pad at
+                # the neighbour's own start, unless that leaves too thin a sliver to be worth it.
+                gap_end = next_start
+                end = gap_end if gap_end - start >= MIN_DRAWN_GAP_MINUTES else pad_end
+            out[idx] = end - start
+    return out
+
+
 def pack_lanes(segments):
     """Side-by-side lanes for blocks that overlap within the same day, the way a calendar
     app lays out a double-booked hour. A block overlapping nothing keeps the whole column
     (`lanes` = 1); a run of mutually-overlapping blocks splits its column `lanes` ways and
     each takes `lane`. Clusters are per day and chained -- A overlapping B and B overlapping
     C puts all three in one cluster even when A and C don't touch, which is what keeps every
-    block in the group the same width instead of two of them sharing an edge."""
+    block in the group the same width instead of two of them sharing an edge.
+
+    Packed against drawn_minutes' own padded height, not the true one -- see that function
+    for why (and for the one place that padding is computed, kept in step with what the
+    chart itself draws)."""
     segments = segments.copy()
     segments["lane"] = 0
     segments["lanes"] = 1
     if segments.empty:
         return segments
+
+    drawn = drawn_minutes(segments)
 
     for _day, day_rows in segments.groupby("day", sort=False):
         order = day_rows.sort_values(["start_min", "end_min"], kind="stable").index
@@ -4718,10 +4776,7 @@ def pack_lanes(segments):
         for idx in order:
             start = segments.loc[idx, "start_min"]
             true_end = segments.loc[idx, "end_min"]
-            # Packed against the DRAWN height, not the true one: two 1-minute entries a
-            # minute apart don't overlap in the data but do once both are floored to
-            # MIN_DRAWN_MINUTES, and lanes exist to stop drawn blocks covering each other.
-            end = max(true_end, start + MIN_DRAWN_MINUTES)
+            end = start + drawn.loc[idx]
             if cluster_end is not None and start >= cluster_end:
                 segments.loc[cluster, "lanes"] = len(lane_ends)
                 cluster, lane_ends, cluster_end = [], [], None

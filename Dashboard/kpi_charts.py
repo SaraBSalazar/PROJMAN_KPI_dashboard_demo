@@ -10,9 +10,8 @@ from plotly.subplots import make_subplots
 
 from kpi_data import (
     BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_GROUPS,
-    GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK,
-    MIN_DRAWN_MINUTES, MUTED,
-    pack_lanes,
+    GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK, MUTED,
+    drawn_minutes, pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
     _name_variants, effective_received_date, effective_workload_start, format_days, format_hm,
@@ -3423,10 +3422,11 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
     if not planned:
         return
     packed = pack_lanes(pd.DataFrame(planned))
+    planned_drawn = drawn_minutes(packed)
     wash, edge = _rgba(TL_INK_SECONDARY, 0.13), _rgba(TL_INK_SECONDARY, 0.40)
     label_min_minutes = max(LABEL_MIN_MINUTES_FLOOR,
                             math.ceil(PLANNED_LABEL_PX_NEEDED / max(px_per_min, 1e-9)))
-    for i, (_, row) in enumerate(packed.iterrows()):
+    for i, (idx, row) in enumerate(packed.iterrows()):
         lanes = max(int(row["lanes"]), 1)
         lane_width = PLANNED_WIDTH / lanes
         x0 = row["day"] - PLANNED_WIDTH / 2 + row["lane"] * lane_width
@@ -3437,7 +3437,7 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
             # drawn straight across a 14:00-16:00 meeting that the old bar trace had covered.
             type="rect", xref="x", yref="y", layer="between",
             x0=x0, x1=x0 + max(lane_width - LANE_GAP, 0.04),
-            y0=y0, y1=y0 + max(row["end_min"] - row["start_min"], MIN_DRAWN_MINUTES),
+            y0=y0, y1=y0 + planned_drawn.loc[idx],
             fillcolor=wash, line=dict(color=edge, width=1),
             # Truncated to what the lane can hold IN PIXELS, through the same _label_chars
             # the tracked blocks use -- measured off PLANNED_WIDTH, which is this layer's own
@@ -3541,10 +3541,12 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     group_order = []
     seg["_group"] = (seg[color_by].map(lambda v: str(v or "").strip() or "(unlabelled)")
                      if len(seg) else pd.Series(dtype=object))
-    # Floored so a two-minute entry is still a visible, hoverable block. Only the drawn
-    # height moves; `hours` -- what every total on the page is summed from -- stays exact.
+    # Floored so a two-minute entry is still a visible, hoverable block (and gap-aware -- see
+    # drawn_minutes -- so that flooring doesn't itself invent an overlap with a later,
+    # non-overlapping block and force both into narrower lanes than either needs). Only the
+    # drawn height moves; `hours` -- what every total on the page is summed from -- stays exact.
     if len(seg):
-        seg["_draw_min"] = (seg["end_min"] - seg["start_min"]).clip(lower=MIN_DRAWN_MINUTES)
+        seg["_draw_min"] = drawn_minutes(seg)
         lane_width = COLUMN_WIDTH / seg["lanes"].clip(lower=1)
         seg["_width"] = (lane_width - LANE_GAP).clip(lower=0.04)
         seg["_offset"] = -COLUMN_WIDTH / 2 + seg["lane"] * lane_width
