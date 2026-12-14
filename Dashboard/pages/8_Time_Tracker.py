@@ -322,10 +322,13 @@ def _seed(widget_key, **default):
 
 
 def _follow_timer(started_at):
-    """Point the calendar at the day a timer just started in -- but only when it is showing
-    a single day. In week view the day is already on screen, so nothing moves; that is the
-    behaviour Sara asked for, and it also leaves the week nav alone for anyone reviewing an
-    earlier week with the clock running.
+    """Point the calendar at the week -- and, in Day view, the day -- a timer just started in.
+
+    The WEEK always follows the timer, in both Week and Day view: a timer started while
+    browsing an old week used to leave the calendar parked there, with the running timer
+    nowhere on screen. The VIEW MODE itself still never changes on its own -- Week stays
+    Week, Day stays Day -- only the day within it follows in Day view, since the day is
+    already on screen in Week view and flipping modes was never asked for.
 
     Reads "tt_cal_view" directly -- the Show radio's own widget key, kept alive across a page
     switch by its `persist_state="session"` -- rather than a separate memory key: with that in
@@ -337,11 +340,10 @@ def _follow_timer(started_at):
     three places a timer starts (the block panel's "Start a new timer like this") runs well
     after that point in the script. THE WEEK NAV applies it at the top of the next run --
     which always comes, since every caller follows this with save_entries, and that reruns."""
-    if st.session_state.get("tt_cal_view") != "Day":
-        return
     started_at = pd.Timestamp(started_at)
-    st.session_state["tt_jump_day"] = int(started_at.weekday())
     st.session_state["tt_jump_to"] = started_at.normalize().date()
+    if st.session_state.get("tt_cal_view") == "Day":
+        st.session_state["tt_jump_day"] = int(started_at.weekday())
 
 
 _CLOCK_WITH_SEP = re.compile(r"^(\d{1,2})[:.](\d{2})\s*([ap]m?)?$", re.IGNORECASE)
@@ -835,9 +837,10 @@ if nav[1].button("▶", key="tt_next", help="Next week", width="stretch"):
     st.session_state[PICK] = st.session_state[PICK] + dt.timedelta(7)
 if nav[2].button("Today", key="tt_today", width="stretch"):
     st.session_state[PICK] = kd.week_start_of(NOW).date()
-# A timer started while the calendar was showing one day asks, through these two plain keys,
-# for the calendar to follow it (see _follow_timer). Both are consumed TOGETHER, right here,
-# rather than at their own widgets' usual spots (the week further down this tab) -- a
+# A timer that just started asks, through these two plain keys, for the calendar to follow it
+# to its week (always) and its day (only in Day view) -- see _follow_timer. Both are consumed
+# TOGETHER, right here, rather than at their own widgets' usual spots (the week further down
+# this tab, the day radio inside the Calendar tab further still) -- a
 # mid-script st.rerun() from something else (a button handler, a save) can land on the run
 # that was meant to consume both, reach this always-run script-root point, but never reach
 # the Calendar tab's own code further down. Popping tt_jump_to there while tt_jump_day's pop
