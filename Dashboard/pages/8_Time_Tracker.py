@@ -515,9 +515,7 @@ def render_block_editor(selected):
             index=options["major_tasks"].index(row["major_task"]) if row["major_task"] in options["major_tasks"] else None,
             placeholder="pick or type")
 
-        i1, i2 = st.columns(2)
-        sel_desc = i1.text_input("Description", value=str(row["description"]), key=f"tt_sel_e_desc_{ident}")
-        sel_notes = i2.text_input("Notes", value=str(row["notes"]), key=f"tt_sel_e_notes_{ident}")
+        sel_desc = st.text_input("Description", value=str(row["description"]), key=f"tt_sel_e_desc_{ident}")
 
         b1, b2, b3, _rest = st.columns([1.1, 1.5, 1, 2.5])
         if b1.button("💾 Save", key=f"tt_sel_save_{ident}", type="primary"):
@@ -532,7 +530,9 @@ def render_block_editor(selected):
                 updated = kd.add_entry(
                     updated, typed_start,
                     typed_end if not running_now else typed_start + pd.Timedelta(1, "m"),
-                    id=ident, description=sel_desc, notes=sel_notes, project=sel_project,
+                    # Notes has no input here any more -- carry the row's own stored note
+                    # through unchanged, rather than letting an unrelated edit blank it.
+                    id=ident, description=sel_desc, notes=row["notes"], project=sel_project,
                     category=sel_category, major_task=sel_task)
                 if running_now:
                     updated.loc[updated["id"] == ident, "end"] = ""  # reopened: still running
@@ -546,8 +546,7 @@ def render_block_editor(selected):
             _follow_timer(started_at)
             save_entries(
                 kd.start_entry(entries, started_at, description=sel_desc,
-                               project=sel_project, category=sel_category, major_task=sel_task,
-                               notes=sel_notes),
+                               project=sel_project, category=sel_category, major_task=sel_task),
                 "Timer started from that block.")
         if b3.button("🗑 Delete", key=f"tt_sel_delete_{ident}"):
             _clear_selection()
@@ -753,17 +752,13 @@ if not READONLY:
             start_clicked = c[4].button("▶ Start", type="secondary" if paused else "primary",
                                         key="tt_start", width="stretch")
 
-            note = st.text_input("Notes (optional)", key="tt_note",
-                                 placeholder="anything worth remembering about this stretch")
-
             if start_clicked:
                 _clear_paused()
                 started_at = pd.Timestamp.now().floor("s")
                 _follow_timer(started_at)
                 save_entries(
                     kd.start_entry(entries, started_at, description=desc,
-                                   project=project, category=category, major_task=task,
-                                   notes=note),
+                                   project=project, category=category, major_task=task),
                     "Timer started." + (" The one that was running was stopped."
                                         if running is not None else ""))
 
@@ -1285,7 +1280,6 @@ computer only, and never in the project folder.
                     "Category": tag_cells(editable["category"]),
                     "Major task": tag_cells(editable["major_task"]),
                     "Description": list(editable["description"]),
-                    "Notes": list(editable["notes"]),
                 }).reset_index(drop=True),
                 # dtype=object on the tag columns explicitly: on a week with no entries the blanks
                 # would otherwise come out all-NA float, which MultiselectColumn rejects.
@@ -1297,10 +1291,9 @@ computer only, and never in the project folder.
                     "Duration": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
                     **{col: pd.Series([[] for _ in range(N_BLANK_ROWS)], index=blanks, dtype=object)
                        for col in ("Project", "Category", "Major task")},
-                    **{col: pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object)
-                       for col in ("Description", "Notes")},
+                    "Description": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
                 })[["🗑", "Date", "Start", "End", "Duration", "Project", "Category", "Major task",
-                    "Description", "Notes"]],
+                    "Description"]],
             ])
 
             st.caption("Edit a stretch's times or tags, or fill a blank row at the bottom for one you "
@@ -1374,11 +1367,17 @@ computer only, and never in the project folder.
                         if end_dt <= start_dt:
                             end_dt = end_dt + pd.Timedelta(1, "D")
 
+                    # Notes has no input here any more (Description took over) -- an existing
+                    # row's own stored note must survive an unrelated edit to the same row,
+                    # rather than being blanked for want of a box to carry it through. A new
+                    # row has no original to carry, so it simply gets no note.
+                    orig_notes = "" if is_new else str(editable.iloc[i]["notes"] or "").strip()
+
                     rows.append({
                         "id": orig_ids[i] if not is_new else kd.new_entry_id(),
                         "start": kd.iso_stamp(start_dt), "end": kd.iso_stamp(end_dt),
                         "description": str(row["Description"] or "").strip(),
-                        "notes": str(row["Notes"] or "").strip(), **tags,
+                        "notes": orig_notes, **tags,
                     })
 
                 # Every row the editor was showing is replaced wholesale by what came back, so a
