@@ -321,6 +321,20 @@ def _seed(widget_key, **default):
     return {} if widget_key in st.session_state else default
 
 
+def _seed_clearable(widget_key, value, choices):
+    """Seed a selectbox's own session-state value, once, so it can be given `index=None`
+    unconditionally -- the only way `st.selectbox` offers its "x" clear affordance, same as
+    `value=None` is the only way `st.date_input` does (see date_or_none/_clearable_date,
+    2026-12-07). Passing a real `index=` hides the clear button for good, even once a value
+    is already sitting in session_state under this key -- confirmed by rendering, not assumed:
+    the affordance is gated on what this CALL passes, not on what state already holds.
+
+    A stored value absent from `choices` (blank, or a tag no longer offered) is left unseeded
+    -- the field opens empty/placeholder, same as the old conditional `index=` already gave."""
+    if widget_key not in st.session_state and value in choices:
+        st.session_state[widget_key] = value
+
+
 def _follow_timer(started_at):
     """Point the calendar at the week -- and, in Day view, the day -- a timer just started in.
 
@@ -502,18 +516,21 @@ def render_block_editor(selected):
 
         g1, g2, g3 = st.columns(3)
         project_choices = project_options(keep=[row["project"]])
+        project_key = f"tt_sel_e_project_{ident}"
+        _seed_clearable(project_key, row["project"], project_choices)
         sel_project = g1.selectbox(
-            "Project", project_choices, key=f"tt_sel_e_project_{ident}", accept_new_options=True,
-            index=project_choices.index(row["project"]) if row["project"] in project_choices else None,
-            format_func=pin_label, placeholder="pick or type")
+            "Project", project_choices, key=project_key, accept_new_options=True,
+            index=None, format_func=pin_label, placeholder="pick or type")
+        category_key = f"tt_sel_e_category_{ident}"
+        _seed_clearable(category_key, row["category"], options["categories"])
         sel_category = g2.selectbox(
-            "Category", options["categories"], key=f"tt_sel_e_category_{ident}", accept_new_options=True,
-            index=options["categories"].index(row["category"]) if row["category"] in options["categories"] else None,
-            placeholder="pick or type")
+            "Category", options["categories"], key=category_key, accept_new_options=True,
+            index=None, placeholder="pick or type")
+        task_key = f"tt_sel_e_task_{ident}"
+        _seed_clearable(task_key, row["major_task"], options["major_tasks"])
         sel_task = g3.selectbox(
-            "Major task", options["major_tasks"], key=f"tt_sel_e_task_{ident}", accept_new_options=True,
-            index=options["major_tasks"].index(row["major_task"]) if row["major_task"] in options["major_tasks"] else None,
-            placeholder="pick or type")
+            "Major task", options["major_tasks"], key=task_key, accept_new_options=True,
+            index=None, placeholder="pick or type")
 
         sel_desc = st.text_input("Description", value=str(row["description"]), key=f"tt_sel_e_desc_{ident}")
 
