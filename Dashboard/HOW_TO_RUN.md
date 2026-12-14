@@ -1,5 +1,34 @@
 # Running and sharing the dashboard
 
+## 0. One-time environment setup
+
+Use a dedicated environment rather than your system Python, so this repo's dependencies
+stay isolated from anything else on your machine. Either works:
+
+**conda**
+
+```
+conda create -n kpi_dashboard python=3.13
+conda activate kpi_dashboard
+cd Dashboard
+pip install -r requirements.txt
+playwright install chromium
+```
+
+**venv**
+
+```
+python -m venv .venv
+.venv\Scripts\activate
+cd Dashboard
+pip install -r requirements.txt
+playwright install chromium
+```
+
+`playwright install chromium` is only needed for the CV page's optional PDF export (see
+that section below) — the dashboard runs fine without it, that one button just degrades to
+a warning.
+
 ## 1. Just for you
 
 ```
