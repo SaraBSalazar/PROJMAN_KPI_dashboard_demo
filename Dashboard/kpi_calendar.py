@@ -147,7 +147,10 @@ def tracked_overlap(event, entries):
     covered = timedelta(0)
     for _, row in entries.iterrows():
         start, end = row.get("start_dt"), row.get("end_dt")
-        if start is None or end is None or str(end) == "NaT" or str(start) == "NaT":
+        # `x != x` is true for both a bare NaN and a pandas NaT, same as pd.isna(x) would say,
+        # without this (deliberately pandas-free, see the module docstring) module importing
+        # pandas just for that one check.
+        if start is None or end is None or start != start or end != end:
             continue
         lo = max(event["from"], start.to_pydatetime() if hasattr(start, "to_pydatetime") else start)
         hi = min(event["to"], end.to_pydatetime() if hasattr(end, "to_pydatetime") else end)

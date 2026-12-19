@@ -4471,7 +4471,11 @@ LANE_OVERLAP_TOLERANCE_MINUTES = 1
 # drawing at. A block capped to less than this reads as exactly the invisible-block problem
 # MIN_DRAWN_MINUTES exists to prevent, so under this floor the full pad wins instead and the
 # next block's lane splits off it -- same as every block did before drawn_minutes existed.
-MIN_DRAWN_GAP_MINUTES = 2
+# Lowered from 2 to 0.1 on 2026-12-18: real back-to-back entries routinely sit 4 sec-2 min
+# apart, and a 2-minute floor fell back to the full pad (and the resulting lane split) for
+# nearly every one of them. A lane split is the bigger loss, even when the capped block is
+# only a few seconds tall.
+MIN_DRAWN_GAP_MINUTES = 0.1
 
 
 def iso_stamp(ts):
@@ -4652,6 +4656,31 @@ def week_start_of(day):
     return day - pd.Timedelta(int(day.weekday()), "D")
 
 
+def _parse_stamps(entries, col):
+    """`entries[col]` as datetimes, parsed for the whole column at once.
+
+    Vectorised parsing is what makes entry_segments cheap enough to call three times a rerun,
+    but pandas infers ONE format for the column and coerces everything that doesn't match it
+    to NaT -- so a single row written in another shape (a hand-edit of time_entries.csv saved
+    by Excel, say) would silently vanish from the calendar with no error, where the per-row
+    scalar parse this replaced read it fine. Any row the fast path drops is therefore retried
+    on its own, which is both correct and still fast: on a log written entirely by iso_stamp
+    the retry set is empty.
+
+    A frame with no such column at all yields an all-NaT series, matching the `e.get(col)`
+    the loop in entry_segments used to do."""
+    if col not in entries.columns or not len(entries):
+        return pd.Series(pd.NaT, index=entries.index, dtype="datetime64[ns]")
+    raw = entries[col]
+    parsed = pd.to_datetime(raw, errors="coerce")
+    retry = parsed.isna() & raw.notna() & (raw.astype(str).str.strip() != "")
+    for pos in [i for i, bad in enumerate(retry) if bad]:
+        one = pd.to_datetime(raw.iloc[pos], errors="coerce")
+        if not pd.isna(one):
+            parsed.iloc[pos] = one
+    return parsed
+
+
 def entry_segments(entries, week_start, now=None):
     """One drawable block per (entry, day) for the week beginning `week_start`.
 
@@ -4671,19 +4700,46 @@ def entry_segments(entries, week_start, now=None):
     week_start = pd.Timestamp(week_start).normalize()
     week_end = week_start + pd.Timedelta(7, "D")
 
+    # Parsed ONCE for the whole frame (was per-row pd.to_datetime in the loop below -- the
+    # single largest cost here on the real time log) and used only to decide which rows are
+    # worth the per-row segment-splitting loop at all; reads entries["start"]/["end"] (the raw
+    # string columns TIME_ENTRY_COLS always carries), never the derived start_dt/end_dt, so this
+    # still works on both kd.load_time_entries' frame and a raw _stored()-shaped one -- and on
+    # one missing those columns entirely, which the per-row e.get("start") this replaced
+    # tolerated by simply skipping every row.
+    start_all = _parse_stamps(entries, "start")
+    end_all = _parse_stamps(entries, "end")
+    running_all = end_all.isna()
+
+    keep = start_all.notna()
+    if now is None:
+        # A still-running entry has nothing to draw without `now` to cap it at -- same as the
+        # original per-row `if running: continue`.
+        keep &= ~running_all
+        effective_end = end_all
+    else:
+        now_ts = pd.Timestamp(now)
+        maxed_with_now = start_all.where(start_all >= now_ts, now_ts)
+        effective_end = end_all.where(~running_all, maxed_with_now)
+    # The same overlap test the original loop applied per row: a segment is worth keeping only
+    # if it isn't entirely before the week or entirely at/after it. A running row excluded by
+    # the `now is None` branch above is harmless here too -- `keep` already carries that row as
+    # False regardless of what this test computes for it.
+    keep &= ~((effective_end <= week_start) | (start_all >= week_end))
+
+    # Iterated by POSITION, not by index label: the frame this is handed normally carries a
+    # unique RangeIndex, but entries.loc[label] on a duplicated index returns a frame rather
+    # than a row, which the per-row e.get(...) below would then choke on. iterrows(), which
+    # this replaced, never had that constraint, so neither should this.
+    start_vals, end_vals = start_all.to_numpy(), effective_end.to_numpy()
+    running_vals = running_all.to_numpy()
+
     rows = []
-    for _, e in entries.iterrows():
-        start = pd.to_datetime(e.get("start"), errors="coerce")
-        end = pd.to_datetime(e.get("end"), errors="coerce")
-        running = bool(pd.isna(end))
-        if pd.isna(start):
-            continue
-        if running:
-            if now is None:
-                continue
-            end = max(pd.Timestamp(now), start)
-        if end <= week_start or start >= week_end:
-            continue
+    for pos in [i for i, wanted in enumerate(keep) if wanted]:
+        e = entries.iloc[pos]
+        start = pd.Timestamp(start_vals[pos])
+        end = pd.Timestamp(end_vals[pos])
+        running = bool(running_vals[pos])
         seg_start, seg_end = max(start, week_start), min(end, week_end)
 
         day = seg_start.normalize()
@@ -4713,14 +4769,18 @@ def drawn_minutes(segments):
     first two pushed past the next one's own start, which pack_lanes reads as a double-booking
     and splits into needlessly narrow lanes -- even though nothing here overlaps at all.
 
-    Left UNCHANGED, deliberately: a block whose very next neighbour starts within its own TRUE
-    span (a genuine overlap, however slight) still pads all the way to MIN_DRAWN_MINUTES, same
-    as every block always has -- that's the case pack_lanes' own LANE_OVERLAP_TOLERANCE_MINUTES
+    Left UNCHANGED, deliberately: a block whose very next neighbour starts strictly before its
+    own TRUE end (a genuine overlap, however slight) still pads all the way to MIN_DRAWN_MINUTES,
+    same as every block always has -- that's the case pack_lanes' own LANE_OVERLAP_TOLERANCE_MINUTES
     forgiveness and its chained-cluster packing already exist to handle (see pack_lanes'
     docstring and its own test's chained-cluster case), and this fix is only about the GAP
-    case, where there is no overlap to protect against. And a gap-capped height under
-    MIN_DRAWN_GAP_MINUTES falls back to the full pad instead -- a lane split is a smaller loss
-    than a block too thin to see or hover.
+    case, where there is no overlap to protect against. An EXACT touch -- the next block
+    starting the same instant this one ends -- is zero overlap, not "genuine, however slight",
+    so it falls into the gap branch below rather than this one (2026-12-18 fix: this used to
+    be `<=`, which wrongly routed a touch through the full-pad branch and spilled it past the
+    very neighbour it was touching). And a gap-capped height under MIN_DRAWN_GAP_MINUTES falls
+    back to the full pad instead -- a lane split is a smaller loss than a block too thin to see
+    or hover.
 
     `hours` (the true duration) is never touched by any of this -- only what pack_lanes packs
     against and what the chart renders moves. Returns a Series aligned to `segments.index`;
@@ -4737,7 +4797,7 @@ def drawn_minutes(segments):
             pad_end = start + MIN_DRAWN_MINUTES
             later = starts[starts > start]
             next_start = later.min() if len(later) else None
-            if next_start is None or next_start <= true_end or next_start >= pad_end:
+            if next_start is None or next_start < true_end or next_start >= pad_end:
                 # No neighbour at all, the full pad doesn't reach far enough to spill past
                 # the next block's start anyway, or the next block already genuinely overlaps
                 # this one (left alone -- see docstring) -- pad exactly as pack_lanes always has.
@@ -4931,7 +4991,13 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
                 current = pd.to_numeric(timelog_df.loc[row_index, "Hours (exact)"], errors="coerce")
                 current = 0.0 if pd.isna(current) else float(current)
                 status = "same" if split_hm(current) == (hrs, mins) else "changed"
-                timesheet = _key_text(timelog_raw.loc[row_index, "Timesheet updated"])
+                # Not _key_text: a blank Timesheet cell round-trips through read_csv as NaN
+                # (a float, not an empty string), and _key_text's own `value or ""` treats
+                # NaN as truthy (bool(float("nan")) is True) and stringifies it to the
+                # literal text "nan" -- which would then get offered back as a real Timesheet
+                # value and, if left unticked, written onto the cell as the word "nan".
+                raw_timesheet = timelog_raw.loc[row_index, "Timesheet updated"]
+                timesheet = "" if pd.isna(raw_timesheet) else str(raw_timesheet).strip()
                 notes = _key_text(timelog_raw.loc[row_index, "Notes"])
             else:
                 status, row_index, current = "new", None, None

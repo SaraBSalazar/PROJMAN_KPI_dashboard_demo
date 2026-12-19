@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 
 import kpi_activity as ka
 import kpi_charts as kc
+import kpi_calendar as kcal
 import kpi_data as kd
 import kpi_gains_editor as kge
 
@@ -1536,6 +1537,453 @@ def test_update_project_row_set_change_clear():
 
     return results
 
+# --- kd.entry_segments: which WEEK (and day) an hour lands in -----------------------------
+
+def _entry_row(id, start, end, **fields):
+    row = {c: "" for c in kd.TIME_ENTRY_COLS}
+    row.update(id=id, start=start, end=end, **fields)
+    return row
+
+
+def test_entry_segments():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")  # Monday
+
+    entries = pd.DataFrame([
+        # Wholly inside the week (Tuesday).
+        _entry_row("a1", "2026-01-06T10:00:00", "2026-01-06T12:00:00", project="A"),
+        # Crosses midnight Tue -> Wed: one segment per day touched.
+        _entry_row("b1", "2026-01-06T23:00:00", "2026-01-07T01:00:00", project="B"),
+        # Crosses the Sunday -> Monday WEEK boundary: only the Monday portion is this week's.
+        _entry_row("c1", "2026-01-04T23:00:00", "2026-01-05T01:00:00", project="C"),
+        # Still running, started Tuesday.
+        _entry_row("d1", "2026-01-06T09:00:00", "", project="D"),
+        # Entirely outside the week (weeks earlier).
+        _entry_row("e1", "2025-12-20T09:00:00", "2025-12-20T10:00:00", project="E"),
+    ], columns=kd.TIME_ENTRY_COLS)
+
+    now = pd.Timestamp("2026-01-06T11:00:00")
+    seg_now = kd.entry_segments(entries, week_start, now=now)
+    by_id_day = {(r["id"], r["day"]): r for _, r in seg_now.iterrows()}
+
+    row = by_id_day[("a1", 1)]
+    results.append(check(
+        "entry_segments: wholly-inside entry lands on its own day with its own exact span",
+        (row["start_min"], row["end_min"], row["hours"]), (600.0, 720.0, 2.0)))
+
+    results.append(check(
+        "entry_segments: a midnight-crossing entry draws one segment per day touched",
+        sorted(k for k in by_id_day if k[0] == "b1"), [("b1", 1), ("b1", 2)]))
+    results.append(check(
+        "entry_segments: the midnight-crossing entry's Tuesday half runs to day's end",
+        (by_id_day[("b1", 1)]["start_min"], by_id_day[("b1", 1)]["end_min"]), (1380.0, 1440.0)))
+    results.append(check(
+        "entry_segments: the midnight-crossing entry's Wednesday half starts at 00:00",
+        (by_id_day[("b1", 2)]["start_min"], by_id_day[("b1", 2)]["end_min"]), (0.0, 60.0)))
+
+    row = by_id_day[("c1", 0)]
+    results.append(check(
+        "entry_segments: an entry crossing the Sun->Mon week boundary keeps only the "
+        "Monday portion, clipped to week_start",
+        (row["start_min"], row["end_min"], row["hours"]), (0.0, 60.0, 1.0)))
+    results.append(check(
+        "entry_segments: no segment is drawn for the Sunday (previous-week) portion",
+        ("c1", -1) in by_id_day, False))
+
+    row = by_id_day[("d1", 1)]
+    results.append(check(
+        "entry_segments: a running entry with now= set is drawn up to now, marked running",
+        (row["start_min"], row["end_min"], row["hours"], bool(row["running"])),
+        (540.0, 660.0, 2.0, True)))
+
+    results.append(check(
+        "entry_segments: an entirely-outside-the-week entry never appears",
+        any(k[0] == "e1" for k in by_id_day), False))
+
+    seg_no_now = kd.entry_segments(entries, week_start, now=None)
+    ids_no_now = set(seg_no_now["id"])
+    results.append(check(
+        "entry_segments: now=None excludes a still-running entry entirely -- it keeps the "
+        "unstopped time out of what the push can write",
+        "d1" in ids_no_now, False))
+    results.append(check(
+        "entry_segments: now=None still draws every finished entry normally",
+        {"a1", "b1", "c1"} <= ids_no_now, True))
+
+    # --- the three tolerances the vectorised rewrite initially lost -----------------------
+    # Parsing is done for the whole column at once for speed, which makes pandas infer ONE
+    # format and coerce everything else to NaT. A row saved in another shape (a hand-edit of
+    # time_entries.csv written back by Excel) must still be drawn, not silently dropped.
+    # Day 15 so the day-first reading is the only possible one -- a 06/01 would be read as
+    # 6 January or 1 June depending on the parser's mood, which is a separate question from
+    # the one this check is about.
+    mixed_week = pd.Timestamp("2026-01-12")  # Monday
+    mixed = pd.DataFrame([
+        _entry_row("iso", "2026-01-15T09:00:00", "2026-01-15T10:00:00"),
+        _entry_row("odd", "15/01/2026 11:00", "15/01/2026 12:00"),
+    ])
+    results.append(check(
+        "entry_segments: a row whose timestamps are in a different format than the rest of "
+        "the column is still drawn, not coerced away by the vectorised parse",
+        set(kd.entry_segments(mixed, mixed_week)["id"]), {"iso", "odd"}))
+
+    # iterrows() (what the vectorised version replaced) never minded a repeated index label;
+    # looking rows up by label would return a frame instead of a row and blow up.
+    dup = pd.DataFrame([
+        _entry_row("d_a", "2026-01-06T09:00:00", "2026-01-06T10:00:00"),
+        _entry_row("d_b", "2026-01-06T11:00:00", "2026-01-06T12:00:00"),
+    ], index=[0, 0])
+    results.append(check(
+        "entry_segments: a duplicated index is iterated by position, not label",
+        set(kd.entry_segments(dup, week_start)["id"]), {"d_a", "d_b"}))
+
+    # e.get("start") used to return None and skip the row; entries["start"] would raise.
+    results.append(check(
+        "entry_segments: a frame with no start/end columns yields no segments rather than "
+        "raising",
+        len(kd.entry_segments(pd.DataFrame({"id": ["x"]}), week_start)), 0))
+
+    return results
+
+
+# --- kd.drawn_minutes: padded drawing height, per its own five documented cases -----------
+
+def test_drawn_minutes():
+    results = []
+
+    segments = pd.DataFrame([
+        # Day 0: no neighbour at all -- pads to the full MIN_DRAWN_MINUTES (7).
+        dict(id="solo", day=0, start_min=0, end_min=5),
+        # Day 1: a genuine overlap (next block's start falls strictly before this one's TRUE
+        # end) -- full pad, unchanged, same as if there were no neighbour.
+        dict(id="ov_a", day=1, start_min=0, end_min=2),
+        dict(id="ov_b", day=1, start_min=1, end_min=6),
+        # Day 2: a true gap the full pad would spill past -- capped at the neighbour's start.
+        dict(id="gap_a", day=2, start_min=0, end_min=2),
+        dict(id="gap_b", day=2, start_min=5, end_min=10),
+        # Day 3: a gap-capped height below MIN_DRAWN_GAP_MINUTES (0.1, lowered from 2 on
+        # 2026-12-18) -- falls back to the full pad rather than drawing an unreadably thin
+        # sliver. 0.05min (3s) is below the floor; real back-to-back entries rarely get
+        # this thin, which is exactly why the floor could be lowered this far.
+        dict(id="thin_a", day=3, start_min=0, end_min=0.02),
+        dict(id="thin_b", day=3, start_min=0.05, end_min=10),
+        # Day 4: an EXACT touch (next block starts the same instant this one ends) -- zero
+        # overlap, so it's capped at the neighbour's own start like any other gap, not given
+        # the full pad as a "genuine overlap" would be (2026-12-18 fix: `next_start <= true_end`
+        # used to treat this boundary case as overlap and spill the pad past the touching
+        # neighbour).
+        dict(id="touch_a", day=4, start_min=0, end_min=5),
+        dict(id="touch_b", day=4, start_min=5, end_min=10),
+    ]).set_index("id")
+
+    drawn = kd.drawn_minutes(segments)
+
+    results.append(check("drawn_minutes: no neighbour -> pads to MIN_DRAWN_MINUTES",
+                          drawn.loc["solo"], 7.0))
+    results.append(check("drawn_minutes: genuine overlap -> full pad, unchanged",
+                          drawn.loc["ov_a"], 7.0))
+    results.append(check("drawn_minutes: true gap the pad would spill past -> capped at "
+                          "the neighbour's own start",
+                          drawn.loc["gap_a"], 5.0))
+    results.append(check("drawn_minutes: gap-capped height below MIN_DRAWN_GAP_MINUTES -> "
+                          "falls back to the full pad",
+                          drawn.loc["thin_a"], 7.0))
+    results.append(check("drawn_minutes: exact touch -> capped at the neighbour's own start, "
+                          "not given the full pad as a genuine overlap would be",
+                          drawn.loc["touch_a"], 5.0))
+
+    return results
+
+
+# --- kd.clip_segments: the Breakdown tab's day/time slicer, clipping not filtering --------
+
+def test_clip_segments():
+    results = []
+
+    # The docstring's own example: a 13:00-16:00 Friday block under a "Friday after 14:00"
+    # filter must yield two hours, not three (overlap) and not zero (containment).
+    segments = pd.DataFrame([
+        dict(id="f1", day=4, start_min=13 * 60, end_min=16 * 60, hours=3.0),
+    ])
+    clipped = kd.clip_segments(segments, days=[4], from_min=14 * 60, to_min=1440)
+    results.append(check(
+        "clip_segments: a 13:00-16:00 Friday block after 14:00 clips to exactly 2 hours",
+        (len(clipped), float(clipped.iloc[0]["hours"]),
+         clipped.iloc[0]["start_min"], clipped.iloc[0]["end_min"]),
+        (1, 2.0, 840.0, 960.0)))
+
+    # An inverted/empty time window has nothing in it -- comes back empty, not everything.
+    empty_window = kd.clip_segments(segments, days=[4], from_min=800, to_min=700)
+    results.append(check("clip_segments: an empty time window returns nothing",
+                          len(empty_window), 0))
+
+    # A day filter excluding the block's own day returns nothing either.
+    wrong_day = kd.clip_segments(segments, days=[0], from_min=0, to_min=1440)
+    results.append(check("clip_segments: a day filter excluding the block's day returns nothing",
+                          len(wrong_day), 0))
+
+    return results
+
+
+# --- kd.tracker_breakdown: two-level grouping, both levels ordered by hours descending ----
+
+def test_tracker_breakdown():
+    results = []
+
+    segments = pd.DataFrame([
+        dict(project="ProjA", category="Cat1", day=0, hours=3.0),
+        dict(project="ProjA", category="Cat2", day=1, hours=1.0),
+        dict(project="ProjB", category="Cat1", day=2, hours=5.0),
+        dict(project="", category="Cat1", day=3, hours=2.0),  # blank tag
+    ])
+
+    result = kd.tracker_breakdown(segments, "project", "category")
+    results.append(check(
+        "tracker_breakdown: groups ordered by hours descending, blank project -> '(unlabelled)'",
+        [g["label"] for g in result["groups"]], ["ProjB", "ProjA", "(unlabelled)"]))
+
+    proj_a = next(g for g in result["groups"] if g["label"] == "ProjA")
+    results.append(check("tracker_breakdown: children ordered by hours descending too",
+                          [c["label"] for c in proj_a["children"]], ["Cat1", "Cat2"]))
+    results.append(check("tracker_breakdown: total is the sum of every segment's hours",
+                          result["total"], 11.0))
+
+    result_no_l2 = kd.tracker_breakdown(segments, "project")
+    results.append(check("tracker_breakdown: no level2 -> every group's children stays empty",
+                          all(g["children"] == [] for g in result_no_l2["groups"]), True))
+    results.append(check("tracker_breakdown: no segments at all -> an empty result",
+                          kd.tracker_breakdown(pd.DataFrame(), "project"),
+                          {"groups": [], "day_totals": [0.0] * 7, "total": 0.0}))
+
+    return results
+
+
+# --- The entry mutators: start_entry / stop_entry / add_entry / split_entry ---------------
+
+def test_entry_mutators():
+    results = []
+
+    # start_entry stops whatever was running before appending the new one -- one timer at a
+    # time, the way a stopwatch works.
+    running = pd.DataFrame([_entry_row("run1", "2026-01-06T09:00:00", "", project="Old")],
+                           columns=kd.TIME_ENTRY_COLS)
+    now = pd.Timestamp("2026-01-06T10:00:00")
+    after_start = kd.start_entry(running, now, project="New")
+    old_row = after_start[after_start["id"] == "run1"].iloc[0]
+    results.append(check("start_entry: stops whatever was running, at `now`",
+                          old_row["end"], kd.iso_stamp(now)))
+    new_running = kd.running_entry(after_start)
+    results.append(check("start_entry: the new entry is the one left running",
+                          new_running["project"], "New"))
+
+    # stop_entry never writes an end before the start -- a `now` earlier than the start is
+    # clamped to the start rather than stored as a negative span.
+    late_start = pd.DataFrame([_entry_row("e2", "2026-01-06T10:00:00", "")],
+                              columns=kd.TIME_ENTRY_COLS)
+    earlier_now = pd.Timestamp("2026-01-06T09:00:00")
+    stopped = kd.stop_entry(late_start, earlier_now)
+    results.append(check("stop_entry: a `now` before the start is clamped to the start",
+                          stopped.iloc[0]["end"], kd.iso_stamp(pd.Timestamp("2026-01-06T10:00:00"))))
+
+    # add_entry: end <= start reads as crossing midnight, pushed to the next day.
+    added = kd.add_entry(pd.DataFrame(columns=kd.TIME_ENTRY_COLS),
+                         "2026-01-06T22:30:00", "2026-01-06T00:15:00", project="Night")
+    results.append(check("add_entry: end <= start is read as crossing midnight",
+                          added.iloc[-1]["end"], kd.iso_stamp(pd.Timestamp("2026-01-07T00:15:00"))))
+
+    # split_entry: the first piece keeps the original id; the last piece is left open when
+    # keep_running=True; every piece keeps the original's own tags.
+    whole = pd.DataFrame([_entry_row("s1", "2026-01-06T09:00:00", "2026-01-06T12:00:00",
+                                      project="Split")], columns=kd.TIME_ENTRY_COLS)
+    stretches = [(pd.Timestamp("2026-01-06T09:00:00"), pd.Timestamp("2026-01-06T10:00:00")),
+                 (pd.Timestamp("2026-01-06T11:00:00"), pd.Timestamp("2026-01-06T12:00:00"))]
+    split = kd.split_entry(whole, "s1", stretches, keep_running=True)
+    results.append(check("split_entry: one piece per surviving stretch", len(split), 2))
+    results.append(check("split_entry: the first piece keeps the original id",
+                          split.iloc[0]["id"], "s1"))
+    results.append(check("split_entry: the second piece gets a fresh id",
+                          split.iloc[1]["id"] != "s1", True))
+    results.append(check("split_entry: keep_running leaves the LAST piece open",
+                          split.iloc[-1]["end"], ""))
+    results.append(check("split_entry: the first (non-running) piece still has a real end",
+                          split.iloc[0]["end"] != "", True))
+    results.append(check("split_entry: every piece keeps the original's own tags",
+                          list(split["project"]), ["Split", "Split"]))
+
+    # No stretches at all -- nothing survived, so the entry is removed entirely.
+    removed = kd.split_entry(whole, "s1", [], keep_running=False)
+    results.append(check("split_entry: no stretches at all removes the entry",
+                          "s1" in set(removed["id"]), False))
+
+    return results
+
+
+# --- kpi_calendar's hand-rolled ICS parser: parse_calendar / events_in_week / planned_blocks --
+
+def test_ics_parser():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")  # Monday, week runs Jan 5-11 2026
+
+    # A plain timed event, mid-week.
+    ics_plain = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:plain-1\n"
+        "SUMMARY:Plain Meeting\n"
+        "DTSTART:20260106T100000\n"
+        "DTEND:20260106T110000\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, all_day = kcal.events_in_week(ics_plain, week_start)
+    results.append(check(
+        "events_in_week: a plain timed event is drawn as its one occurrence",
+        [(e["title"], e["from"], e["to"]) for e in timed],
+        [("Plain Meeting", datetime(2026, 1, 6, 10, 0), datetime(2026, 1, 6, 11, 0))]))
+    results.append(check("events_in_week: a plain timed event is never also listed all-day",
+                          all_day, []))
+
+    # An all-day event: goes to all_day, never to the drawn week.
+    ics_allday = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:allday-1\n"
+        "SUMMARY:Holiday\n"
+        "DTSTART;VALUE=DATE:20260107\n"
+        "DTEND;VALUE=DATE:20260108\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, all_day = kcal.events_in_week(ics_allday, week_start)
+    results.append(check("events_in_week: an all-day event is NOT drawn as a timed block",
+                          timed, []))
+    results.append(check("events_in_week: an all-day event's title is listed separately",
+                          all_day, ["Holiday"]))
+
+    # RRULE expanding to several occurrences in one week, each its OWN occurrence_key.
+    ics_daily = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:daily-1\n"
+        "SUMMARY:Standup\n"
+        "DTSTART:20260105T090000\n"
+        "DTEND:20260105T093000\n"
+        "RRULE:FREQ=DAILY;COUNT=3\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, _ = kcal.events_in_week(ics_daily, week_start)
+    results.append(check(
+        "events_in_week: RRULE expands to 3 occurrences inside the week",
+        [e["from"] for e in timed],
+        [datetime(2026, 1, 5, 9, 0), datetime(2026, 1, 6, 9, 0), datetime(2026, 1, 7, 9, 0)]))
+    results.append(check("events_in_week: every expanded occurrence gets its own occurrence_key",
+                          len({e["key"] for e in timed}), 3))
+    results.append(check(
+        "occurrence_key: the same uid at two different starts is two different keys",
+        kcal.occurrence_key("daily-1", datetime(2026, 1, 5, 9, 0))
+        != kcal.occurrence_key("daily-1", datetime(2026, 1, 6, 9, 0)), True))
+
+    # A RECURRENCE-ID override REPLACING the generated instance, not joining it.
+    ics_override = ics_daily.replace(
+        "END:VEVENT\nEND:VCALENDAR\n",
+        "END:VEVENT\n"
+        "BEGIN:VEVENT\n"
+        "UID:daily-1\n"
+        "SUMMARY:Standup (moved)\n"
+        "DTSTART:20260106T140000\n"
+        "DTEND:20260106T143000\n"
+        "RECURRENCE-ID:20260106T090000\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n")
+    timed, _ = kcal.events_in_week(ics_override, week_start)
+    at = {(e["from"], e["title"]) for e in timed}
+    results.append(check(
+        "events_in_week: a RECURRENCE-ID override replaces the generated instance, not joins it",
+        (datetime(2026, 1, 6, 9, 0), "Standup") in at, False))
+    results.append(check("events_in_week: the override's own moved time is drawn instead",
+                          (datetime(2026, 1, 6, 14, 0), "Standup (moved)") in at, True))
+    results.append(check("events_in_week: the other, un-overridden occurrences are untouched",
+                          sum(1 for e in timed if e["title"] == "Standup"), 2))
+
+    # EXDATE removes one occurrence from the series.
+    ics_exdate = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:exdate-1\n"
+        "SUMMARY:Standup2\n"
+        "DTSTART:20260105T090000\n"
+        "DTEND:20260105T093000\n"
+        "RRULE:FREQ=DAILY;COUNT=3\n"
+        "EXDATE:20260106T090000\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, _ = kcal.events_in_week(ics_exdate, week_start)
+    results.append(check(
+        "events_in_week: EXDATE drops that one occurrence from the series",
+        [e["from"] for e in timed],
+        [datetime(2026, 1, 5, 9, 0), datetime(2026, 1, 7, 9, 0)]))
+
+    # A CANCELLED event is dropped entirely.
+    ics_cancelled = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:cancelled-1\n"
+        "SUMMARY:Cancelled Meeting\n"
+        "DTSTART:20260106T100000\n"
+        "DTEND:20260106T110000\n"
+        "STATUS:CANCELLED\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, _ = kcal.events_in_week(ics_cancelled, week_start)
+    results.append(check("events_in_week: a CANCELLED event is dropped entirely",
+                          timed, []))
+
+    # A declined attendee is skipped when skip_declined is on, shown when it's off.
+    ics_declined = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:declined-1\n"
+        "SUMMARY:Declined Meeting\n"
+        "DTSTART:20260106T100000\n"
+        "DTEND:20260106T110000\n"
+        "ATTENDEE;PARTSTAT=DECLINED:mailto:sara@example.com\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, _ = kcal.events_in_week(
+        ics_declined, week_start, settings={"email": "sara@example.com", "skip_declined": True})
+    results.append(check("events_in_week: a declined event is skipped when skip_declined is on",
+                          timed, []))
+    timed_shown, _ = kcal.events_in_week(
+        ics_declined, week_start, settings={"email": "sara@example.com", "skip_declined": False})
+    results.append(check("events_in_week: skip_declined off still shows the declined event",
+                          len(timed_shown), 1))
+
+    # An event crossing midnight splits into two planned_blocks, one per day touched.
+    ics_midnight = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:midnight-1\n"
+        "SUMMARY:Overnight\n"
+        "DTSTART:20260106T230000\n"
+        "DTEND:20260107T010000\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    timed, _ = kcal.events_in_week(ics_midnight, week_start)
+    blocks = kcal.planned_blocks(timed, week_start)
+    results.append(check(
+        "planned_blocks: an event crossing midnight splits into 2 blocks, one per day",
+        [(b["day"], b["start_min"], b["end_min"]) for b in blocks],
+        [(1, 23 * 60, 1440), (2, 0, 60)]))
+
+    return results
+
+
+
 
 def main():
     all_results = []
@@ -1568,6 +2016,12 @@ def main():
     all_results += test_calendar_selection()
     all_results += test_fig_week_calendar()
     all_results += test_update_project_row_set_change_clear()
+    all_results += test_entry_segments()
+    all_results += test_drawn_minutes()
+    all_results += test_clip_segments()
+    all_results += test_tracker_breakdown()
+    all_results += test_entry_mutators()
+    all_results += test_ics_parser()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

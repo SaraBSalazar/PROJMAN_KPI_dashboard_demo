@@ -1,8 +1,9 @@
 # Lower bound = the version this was last tested against; upper bound = next major, since
 # a major bump is the one kind of update likely to break something here without warning.
-# streamlit 1.67+ specifically: the Time Tracker's calendar controls use
-# `persist_state="session"`, which earlier versions don't have.
-streamlit>=1.67,<2
+# streamlit 1.68+ specifically: the Time Tracker's calendar controls use
+# `persist_state="session"` (1.67+), and its two editing panels use
+# `st.expander(key=..., bind="query-params")`, which only exists from 1.68.
+streamlit>=1.68,<2
 pandas>=2.3,<3
 plotly>=6.3,<7
 openpyxl>=3.1,<4
