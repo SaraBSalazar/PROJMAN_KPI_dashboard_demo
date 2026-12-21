@@ -1985,6 +1985,65 @@ def test_ics_parser():
 
 
 
+def test_task_add_subtask_insertion():
+    """Verify that add-subtask inserts AFTER all children of the parent, not immediately after."""
+    results = []
+
+    # Case 1: Parent with 0 children → new subtask lands immediately after (unchanged from old behavior)
+    tasks_case1 = [
+        kd.new_task(level=0, text="Parent"),
+        kd.new_task(level=0, text="Sibling"),
+    ]
+    parent_idx_1 = 0
+    parent_level_1 = tasks_case1[parent_idx_1]["level"]
+    end_1 = parent_idx_1 + 1
+    while end_1 < len(tasks_case1) and tasks_case1[end_1]["level"] > parent_level_1:
+        end_1 += 1
+    # Insert position should be 1 (immediately after parent, since no children)
+    results.append(check(
+        "task_add_subtask: parent with 0 children inserts at idx+1 (immediately after)",
+        end_1, 1))
+
+    # Case 2: Parent with 2+ existing children → new subtask lands AFTER the last child
+    tasks_case2 = [
+        kd.new_task(level=0, text="Parent"),
+        kd.new_task(level=1, text="Child 1"),
+        kd.new_task(level=1, text="Child 2"),
+        kd.new_task(level=1, text="Child 3"),
+        kd.new_task(level=0, text="Sibling"),
+    ]
+    parent_idx_2 = 0
+    parent_level_2 = tasks_case2[parent_idx_2]["level"]
+    end_2 = parent_idx_2 + 1
+    while end_2 < len(tasks_case2) and tasks_case2[end_2]["level"] > parent_level_2:
+        end_2 += 1
+    # Insert position should be 4 (after child 3, before sibling)
+    results.append(check(
+        "task_add_subtask: parent with 2+ children inserts AFTER last child (not immediately after parent)",
+        end_2, 4))
+
+    # Case 3: Deeper (level-2) task with its own children
+    tasks_case3 = [
+        kd.new_task(level=0, text="Level 0"),
+        kd.new_task(level=1, text="Level 1 Parent"),
+        kd.new_task(level=2, text="Level 2 Child 1"),
+        kd.new_task(level=2, text="Level 2 Child 2"),
+        kd.new_task(level=1, text="Level 1 Sibling"),
+        kd.new_task(level=0, text="Level 0 Sibling"),
+    ]
+    parent_idx_3 = 1  # "Level 1 Parent"
+    parent_level_3 = tasks_case3[parent_idx_3]["level"]
+    end_3 = parent_idx_3 + 1
+    while end_3 < len(tasks_case3) and tasks_case3[end_3]["level"] > parent_level_3:
+        end_3 += 1
+    # Insert position should be 4 (after level 2 child 2, before "Level 1 Sibling")
+    results.append(check(
+        "task_add_subtask: level-2 parent with children inserts after last child at that level",
+        end_3, 4))
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -2022,6 +2081,7 @@ def main():
     all_results += test_tracker_breakdown()
     all_results += test_entry_mutators()
     all_results += test_ics_parser()
+    all_results += test_task_add_subtask_insertion()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

@@ -960,11 +960,14 @@ def save_project_tasks(all_tasks):
     return sync_tasks_excel(all_tasks, max_lag=TASKS_MIRROR_MAX_LAG)
 
 
-def new_task(level=0, text="", start=None, due=None):
+def new_task(level=0, text="", start=None, due=None, done_on=None):
     """A blank checklist task. `start` and `due` are the planned start and finish dates --
-    `due` keeps its original key so every date already stored stays exactly where it was."""
+    `due` keeps its original key so every date already stored stays exactly where it was.
+    `done_on` is the ACTUAL completion date, stamped only once `done` is ticked -- a task
+    marked done before this field existed has no record of when, so it stays None rather
+    than guessing one (see kpi_data.py / render_task_row)."""
     return {"id": uuid.uuid4().hex[:8], "text": text, "level": level, "done": False,
-            "start": start, "due": due}
+            "start": start, "due": due, "done_on": done_on}
 
 
 def rename_project_tasks(old_name, new_name):
@@ -999,6 +1002,12 @@ def task_due_date(task):
 def task_start_date(task):
     """The task's planned start date as a datetime.date, or None if unset/unparseable."""
     return _task_date(task, "start")
+
+
+def task_done_on_date(task):
+    """The task's ACTUAL completion date as a datetime.date, or None if unset/unparseable
+    (including the tasks already done before this field existed -- see new_task)."""
+    return _task_date(task, "done_on")
 
 
 def task_span(task):
@@ -1067,8 +1076,8 @@ def _sheet_name(project_name, used):
 def export_tasks_to_excel(all_tasks):
     """Mirror the per-project task checklists (held in TASKS_PATH as the source of truth)
     into TASKS_XLSX_PATH, one sheet per project, so the completion plan -- task, nesting
-    level, done flag, planned start and completion dates -- also lives somewhere
-    Excel-readable. Called
+    level, done flag, planned start/completion dates, and the actual completion date --
+    also lives somewhere Excel-readable. Called
     automatically from save_project_tasks on every edit, so the two files never drift."""
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
@@ -1076,7 +1085,8 @@ def export_tasks_to_excel(all_tasks):
 
     for project_name, tasks in all_tasks.items():
         ws = wb.create_sheet(_sheet_name(project_name, used_names))
-        ws.append(["Task", "Level", "Done", "Planned start date", "Planned completion date"])
+        ws.append(["Task", "Level", "Done", "Planned start date", "Planned completion date",
+                    "Actual completion date"])
         for t in tasks:
             indent = "    " * t.get("level", 0)
             ws.append([
@@ -1085,8 +1095,9 @@ def export_tasks_to_excel(all_tasks):
                 "Yes" if t.get("done") else "No",
                 t.get("start") or "",
                 t.get("due") or "",
+                t.get("done_on") or "",
             ])
-        for col, width in zip("ABCDE", (45, 8, 8, 20, 24)):
+        for col, width in zip("ABCDEF", (45, 8, 8, 20, 24, 24)):
             ws.column_dimensions[col].width = width
 
     if not wb.sheetnames:
@@ -1134,11 +1145,11 @@ def load_goals():
     for col in GOALS_EDIT_COLS:
         if col not in goals_df.columns:
             goals_df[col] = ""
-    # Status/Delivered to/Why deprecated are free text, never numeric -- but a column that's
-    # genuinely blank for EVERY row comes back from pandas as float64 (all NaN), and
-    # Streamlit's data_editor hard-errors trying to edit a float64 column through a
+    # Status/Delivered to/Why deprecated/Type/Field are free text, never numeric -- but a
+    # column that's genuinely blank for EVERY row comes back from pandas as float64 (all NaN),
+    # and Streamlit's data_editor hard-errors trying to edit a float64 column through a
     # TextColumn/SelectboxColumn config (same issue load_tools() guards against below).
-    for col in ("Status", "Delivered to", "Why deprecated"):
+    for col in ("Status", "Delivered to", "Why deprecated", "Type", "Field"):
         goals_df[col] = goals_df[col].astype(object).fillna("")
     # "Active"/"Delivered" are the two real booleans here, same reasoning as load_tools()'s cast.
     goals_df["Active"] = goals_df["Active"].fillna(True).astype(bool)
@@ -1152,20 +1163,15 @@ def load_goals():
     # a project) isn't fighting a datetime64 column.
     goals_df["Completed"] = [d.isoformat() if d else "" for d in goals_df["_completed"]]
 
-    goal_group_colors = {
-        "01": ("01 - Reach more research groups", "#2C6E7F"),
-        "03": ("03 - Development", "#2A9D8F"),
-    }
+    # "Last Updated" is a plain date stamp, no derived state attached -- same text-column
+    # shape as "Completed" above, just without a "_finished"-style flag riding on it.
+    last_updated = pd.to_datetime(goals_df["Last Updated"], errors="coerce")
+    goals_df["Last Updated"] = [d.date().isoformat() if pd.notna(d) else "" for d in last_updated]
 
-    def goal_group(goal):
-        return goal_group_colors.get(str(goal).strip()[:2], ("Optional - side project", "#8A979C"))
-
-    if len(goals_df):
-        goals_df["_group_label"], goals_df["_group_color"] = zip(*goals_df["Goal"].map(goal_group))
-    else:
-        # zip(*()) can't unpack into two names -- a tracker with no goals yet is valid.
-        goals_df["_group_label"], goals_df["_group_color"] = [], []
-
+    # Colour/legend grouping (by Field, or by Type -- caller's choice) is computed inside
+    # fig_goals_at_a_glance itself, not here: baking both sets of grouping columns into every
+    # load_goals() caller for a choice only the chart itself needs would be the wrong place
+    # to carry it.
     coord = pd.Series(list(zip(goals_df["Development"], goals_df["Impact"])), index=goals_df.index)
     group_sizes = coord.map(coord.value_counts())
     group_rank = coord.groupby(coord).cumcount()
@@ -1174,24 +1180,18 @@ def load_goals():
     goals_df["_x"] = goals_df["Development"] + jitter_radius * angle.apply(math.cos) * (group_sizes > 1)
     goals_df["_y"] = goals_df["Impact"] + jitter_radius * angle.apply(math.sin) * (group_sizes > 1)
 
-    def angle_to_textposition(rad):
-        sectors = [
-            "middle right", "top right", "top center", "top left",
-            "middle left", "bottom left", "bottom center", "bottom right",
-        ]
-        degrees = math.degrees(rad) % 360
-        return sectors[int(((degrees + 22.5) % 360) // 45)]
-
-    goals_df["_textpos"] = [
-        angle_to_textposition(a) if gs > 1 else "top center"
-        for a, gs in zip(angle, group_sizes)
-    ]
+    # No "_textpos" column any more: where each bubble's NAME is drawn is decided by
+    # kpi_charts._place_bubble_labels, at render time. It has to be -- the choice depends on
+    # how wide the label actually draws in PIXELS against the bubbles around it, which is
+    # chart geometry (font size, margins, axis range), not data. The old column picked a
+    # position from the jitter ANGLE alone, which knew nothing about what the label would
+    # land on top of.
     return goals_df
 
 
 GOALS_EDIT_COLS = [
-    "Goal", "Project", "Description", "Advantages", "Limitations", "Future gain",
-    "Development", "Impact", "Maintenance", "Visibility", "Completed",
+    "Goal", "Project", "Type", "Field", "Description", "Advantages", "Limitations", "Future gain",
+    "Development", "Impact", "Maintenance", "Visibility", "Completed", "Last Updated",
     "Status", "Delivered", "Delivered to", "Why deprecated", "Active",
 ]
 
@@ -1201,7 +1201,7 @@ GOALS_RATING_COLS = ["Development", "Impact", "Maintenance", "Visibility"]
 
 def save_goals(edited_df):
     """Overwrite the (only) sheet in Special_Projects_Ratings.xlsx with `edited_df`,
-    restricted to the real source columns (drops any derived _x/_y/_textpos/etc. columns
+    restricted to the real source columns (drops any derived _x/_y/etc. columns
     a caller might still be carrying). Rows without a project name are dropped and blank
     star ratings default to 1 so a freshly added row can't leave NaNs that break the
     bubble chart on the next load."""
@@ -1212,13 +1212,14 @@ def save_goals(edited_df):
     for col in GOALS_RATING_COLS:
         if col in out.columns:
             out[col] = pd.to_numeric(out[col], errors="coerce").fillna(1).clip(lower=1).astype(int)
-    if "Completed" in out.columns:
-        # Always written back as a plain ISO date (or blank), whatever the caller passed --
-        # a Timestamp, a date, a typed-in string in the ratings grid.
-        out["Completed"] = [
-            d.date().isoformat() if pd.notna(d) else ""
-            for d in pd.to_datetime(out["Completed"], errors="coerce")
-        ]
+    for date_col in ("Completed", "Last Updated"):
+        if date_col in out.columns:
+            # Always written back as a plain ISO date (or blank), whatever the caller passed --
+            # a Timestamp, a date, a typed-in string in the ratings grid.
+            out[date_col] = [
+                d.date().isoformat() if pd.notna(d) else ""
+                for d in pd.to_datetime(out[date_col], errors="coerce")
+            ]
     out.to_excel(GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
 
 
@@ -1392,6 +1393,7 @@ GAINS_SHEETS = ("Overview", "Gains", "Reuse", "Value", "Notes")
 GAINS_OVERVIEW_COLS = [
     "ID", "Category", "Goal", "Project", "Status", "Output level", "Expected gains",
     "Internal users", "External users", "Facility use / collaboration",
+    "Collaboration level",
     "Publication potential", "Market-equivalent value", "Use pattern",
     "ADA or Project organization only",
 ]
@@ -1422,6 +1424,29 @@ GAIN_AUDIENCE_FLAGS = [
 # are independent facts, and ticking one no longer touches the other.
 GAIN_ADA_FLAG_COL = "ADA or Project organization only"
 GAIN_ADA_OUTPUT_LEVELS = frozenset({"Internal ADA", "Internal Worker"})
+
+# A graded collaboration tag -- specifically, how a development's WORK WAS SPLIT WITHIN THE
+# ADA TEAM (your own share vs. a colleague's), never about an external facility or
+# collaborator. That is the opposite axis from the "Facility use / collaboration" boolean just
+# above (GAIN_AUDIENCE_FLAGS): that flag asks WHETHER an outside facility/collaboration
+# benefited at all; this one asks how an ADA teammate's own effort compared to yours, on an
+# already-internal piece of work. The two are independent and can both be true at once (an
+# externally-facing project that was ALSO mostly built by a colleague). Blank is the default
+# ("mostly mine" -- your own work), same fixed-vocabulary-with-a-blank-default shape as
+# TOOL_STATUS_OPTIONS, not a pick-or-type field like "Output level" -- there is no reason to
+# ever add a 4th grade here. "Minor contribution from me" is worded deliberately -- the "from
+# me" is load-bearing, not decoration: an earlier wording ("Minor contribution") read as
+# ambiguous about WHOSE contribution was minor (the project's overall contribution to ADA? an
+# external collaborator's?), when it always meant "my own involvement was short, an ADA
+# teammate did most of this" -- the opposite end of the scale from "Collaborative", not a
+# synonym for it. Edited from two places: render_reuse_editor's per-development form (Special
+# Projects/Tools cards) and render_audience_editor's batch grid (Gains & Outputs page) -- see
+# kpi_gains_editor.py. Also surfaced read-only on the Special Projects card, the "Goals at a
+# glance" bubble chart (opacity, a 3-tier gradient -- see fig_goals_at_a_glance), and the
+# "By type & field" breakdown section -- see collaboration_level_by_name below for the by-name
+# join all three read through.
+GAIN_COLLAB_COL = "Collaboration level"
+GAIN_COLLAB_LEVELS = ["", "Collaborative", "Minor contribution from me"]
 
 # The Gains sheet groups its gain columns under merged headers (row 2, not read as data since
 # the header row is 3) -- GAIN_GROUPS is the dashboard's own record of that grouping (hardcoded
@@ -1657,6 +1682,53 @@ def _ensure_ada_flag_column(overview):
     return overview
 
 
+def _ensure_collaboration_column(overview):
+    """Add GAIN_COLLAB_COL to an Overview DataFrame that predates it -- a ONE-TIME column add,
+    seeded blank (= "mostly mine" -- your own work, the default) for every existing row.
+    Unlike _ensure_ada_flag_column, there is no prior signal to derive a real default from --
+    "Facility use / collaboration" is a yes/no flag asking whether an EXTERNAL facility or
+    collaborator was involved at all, a different question from how an ADA TEAMMATE's effort
+    compared to yours on the work, so nothing here is read from it. Once the column exists
+    (even all-blank) it's left exactly as found."""
+    if GAIN_COLLAB_COL not in overview.columns:
+        overview[GAIN_COLLAB_COL] = ""
+    return overview
+
+
+def collaboration_level_by_name(overview):
+    """{every known name variant (_name_variants): "Collaboration level"} for every
+    development with its own row in the gains store's raw Overview sheet -- how that
+    development's work was split WITHIN THE ADA TEAM (your own share vs. an ADA teammate's),
+    never about an external facility/collaborator (that's the separate "Facility use /
+    collaboration" boolean). The SAME by-name matching kge._dev_row already does per card, done
+    once for the WHOLE sheet so a page can look up its own project names without re-resolving
+    aliases itself on every call.
+
+    Deliberately built from the raw Overview sheet (as load_gains_sheets, or kcache's cached
+    wrapper around it, already return it) rather than load_expected_gains's much heavier
+    `developments` frame (state decisions, lineage resolution, joins against tools.xlsx/
+    goals_df) -- a card/chart that only wants this one column shouldn't pay for all of that.
+
+    A name with no row in the sheet at all simply has no entry here -- collaboration_level_for
+    then returns "", same as render_reuse_editor already shows nothing for the identical
+    situation (no gains-store row yet) rather than erroring."""
+    out = {}
+    for _, row in overview.iterrows():
+        level = _clean_text(row.get(GAIN_COLLAB_COL, ""))
+        for variant in _name_variants(row["Project"]):
+            out[variant] = level
+    return out
+
+
+def collaboration_level_for(name, lookup):
+    """One name's "Collaboration level" out of collaboration_level_by_name's lookup dict, or
+    "" if this name -- under any of its own known spellings -- has no row in the gains store."""
+    for variant in _name_variants(name):
+        if variant in lookup:
+            return lookup[variant]
+    return ""
+
+
 def _read_gains_sheet(sheet_name, valid_ids):
     """Read one sub-sheet of the live gains.xlsx, then keep only rows whose ID is a real
     development ID from Overview -- a cheap guard against a stray row typed under the data,
@@ -1738,6 +1810,7 @@ def load_gains_sheets():
         df.columns = [str(c).strip() for c in df.columns]
     if "Overview" in sheets:
         sheets["Overview"] = _ensure_ada_flag_column(sheets["Overview"])
+        sheets["Overview"] = _ensure_collaboration_column(sheets["Overview"])
     return sheets
 
 
@@ -1989,8 +2062,13 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     overview.columns = [str(c).strip() for c in overview.columns]
     overview = overview[overview["ID"].astype(str).str.strip() != ""].reset_index(drop=True)
     overview = _ensure_ada_flag_column(overview)
+    overview = _ensure_collaboration_column(overview)
     for col in ["ID", "Category", "Goal", "Project", "Status", "Output level", "Expected gains"]:
         overview[col] = overview[col].astype(str).str.strip()
+    # fillna first, unlike the loop above -- a brand-new development row (add_development)
+    # that doesn't set this column lands here as NaN, and plain .astype(str) would turn that
+    # into the literal text "nan", which matches none of GAIN_COLLAB_LEVELS.
+    overview[GAIN_COLLAB_COL] = overview[GAIN_COLLAB_COL].fillna("").astype(str).str.strip()
     for col in GAIN_AUDIENCE_FLAGS + [GAIN_ADA_FLAG_COL]:
         overview[col] = overview[col].astype(str).str.strip().str.lower() == "x"
     # Fallback only -- nothing revisits "Use pattern" after add_development's one-time default,

@@ -9,13 +9,14 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from kpi_data import (
-    BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_GROUPS,
+    BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_COLLAB_COL,
+    GAIN_COLLAB_LEVELS, GAIN_GROUPS,
     GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK, MUTED,
     drawn_minutes, pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
     _name_variants, effective_received_date, effective_workload_start, format_days, format_hm,
-    format_week_label, project_hours_with_source, project_lookup_label,
+    format_week_label, predicted_end, project_hours_with_source, project_lookup_label,
 )
 
 # --- Light/dark theming ---------------------------------------------------------------------
@@ -1029,14 +1030,32 @@ def fig_consulting_overview(meetings):
     return fig
 
 
+# Plotly sizes a hover box to its longest line, with no max-width of its own, so a single
+# long sentence stretches the tooltip across the whole window and off the side of narrow
+# ones. Every hover line in this chart is therefore hard-wrapped to this many characters --
+# the hover's own width cap, in the only unit Plotly gives us any control over.
+HOVER_WRAP = 58
+
+
+def _hover_wrap(text):
+    """One hover line, wrapped so the tooltip can't grow wider than HOVER_WRAP characters."""
+    return "<br>".join(textwrap.wrap(str(text).strip(), width=HOVER_WRAP)) or str(text).strip()
+
+
 def _hover_description(text):
-    """Split on ';' into one hover line each, trimming whitespace and dropping empties."""
+    """Split on ';' into one hover line each, trimming whitespace and dropping empties.
+    Each resulting line is then wrapped, so one long unpunctuated sentence can't widen the
+    tooltip on its own."""
     parts = [p.strip() for p in str(text).split(";")]
-    return "<br>".join(p for p in parts if p)
+    return "<br>".join(_hover_wrap(p) for p in parts if p)
 
 
 def _hover_note(symbol, text, color):
-    return f'<span style="color:{color}">{symbol} {text}</span>'
+    """A coloured +/-/→ hover line. Wrapped like the description, and continuation lines are
+    indented past the symbol so a wrapped note still reads as one bullet rather than as
+    several."""
+    body = _hover_wrap(text).replace("<br>", "<br>&nbsp;&nbsp;")
+    return f'<span style="color:{color}">{symbol} {body}</span>'
 
 
 # --- Goals: the effort / impact matrix -----------------------------------------------------
@@ -1046,6 +1065,117 @@ def _hover_note(symbol, text, color):
 # bubble, jitter included, on one definite side instead of straddling a divider at 3.
 GOAL_SPLIT = 2.5
 
+# --- how a bubble's project name gets drawn ------------------------------------------------
+# Two independent parts, both deliberately data-INDEPENDENT (they must keep working when a
+# project is added, removed, or re-rated -- nothing here is tuned to a particular bubble):
+#
+# 1. WRAPPING. A long name on one line is what actually made labels collide here, not which
+#    side of the bubble they sat on: "Metabolomics Facility Dashboard" draws ~145px wide at
+#    font size 9, wider than the gap between neighbouring bubbles at this chart's real
+#    rendered width, so NO choice of textposition can keep it clear. Wrapping attacks the
+#    width itself, which every candidate position benefits from at once.
+# 2. PLACEMENT. Which of the four positions a wrapped label takes is then SOLVED per render
+#    by _place_bubble_labels below, scoring each candidate against the real geometry.
+#
+# The px constants are MEASURED, not estimated -- rendered via kaleido and read back as the
+# ink bounding box of real project names at this chart's own font size 9 (4.19-4.71 px/char
+# across the live names, rounded up to 4.8 so the solver errs toward over-reserving; line
+# pitch came out 11.7px and a single line's own ink height 10px). Guessed pixel constants
+# have twice shipped label bugs in this project -- see the calendar's own 2026-12-10 entries.
+GOAL_LABEL_WRAP = 16
+GOAL_LABEL_CHAR_PX = 4.8
+GOAL_LABEL_LINE_PX = 11.7
+GOAL_LABEL_FIRST_LINE_PX = 10.0
+GOAL_LABEL_GAP_PX = 3.0
+# The chart is drawn width="stretch", so lay out for the NARROWEST width we promise to look
+# right at -- the sidebar-open case, the same 820px floor the week calendar settled on for the
+# identical reason (2026-12-11). Laying out for a wider chart would let labels overlap the
+# moment the sidebar is opened, which is exactly the bug reported here.
+GOAL_MIN_CHART_PX = 820
+GOAL_CHART_HEIGHT_PX = 650
+GOAL_MARGIN_L, GOAL_MARGIN_R, GOAL_MARGIN_T, GOAL_MARGIN_B = 70, 150, 100, 60
+
+# Only the four positions that keep the label squared up with its bubble. The diagonal
+# sectors ("top right" and friends) are deliberately NOT offered: Plotly anchors a diagonal
+# label by its corner, so a multi-line one fans out at an angle and reads worse than either
+# of the two squared-up positions next to it.
+_GOAL_LABEL_CANDIDATES = ("top center", "bottom center", "middle right", "middle left")
+
+
+def _label_box(pos, cx, cy, rx, ry, w, h):
+    """Bounding box (x0, x1, y0, y1) in DATA units of a label drawn at `pos` against a bubble
+    centred (cx, cy) with radii (rx, ry), the label itself being w x h."""
+    if pos == "top center":
+        return cx - w / 2, cx + w / 2, cy + ry, cy + ry + h
+    if pos == "bottom center":
+        return cx - w / 2, cx + w / 2, cy - ry - h, cy - ry
+    if pos == "middle right":
+        return cx + rx, cx + rx + w, cy - h / 2, cy + h / 2
+    return cx - rx - w, cx - rx, cy - h / 2, cy + h / 2  # middle left
+
+
+def _box_overlap(a, b):
+    """Area the two boxes share, 0 when they don't touch."""
+    ax0, ax1, ay0, ay1 = a
+    bx0, bx1, by0, by1 = b
+    return (max(0.0, min(ax1, bx1) - max(ax0, bx0))
+            * max(0.0, min(ay1, by1) - max(ay0, by0)))
+
+
+def _outside_area(box, lo, hi):
+    """How much of `box` falls outside the square plot area -- the term that keeps a label
+    from running off the edge (or under the legend) regardless of where its bubble sits."""
+    x0, x1, y0, y1 = box
+    inside = _box_overlap(box, (lo, hi, lo, hi))
+    return max(0.0, (x1 - x0) * (y1 - y0) - inside)
+
+
+def _place_bubble_labels(points, obstacles, lo, hi):
+    """Choose a textposition for every bubble label, by solving rather than by rule.
+
+    `points` is a list of dicts carrying x, y, rx, ry (bubble radius, data units) and w, h
+    (the label's own drawn size, data units). Each label is scored at all four candidate
+    positions against: every OTHER bubble, every label already placed, the quadrant corner
+    annotations (`obstacles`), and the plot edges -- the lowest total overlap wins, with a
+    tiny tie-break that prefers the earlier candidate so an uncrowded chart still reads as
+    the familiar "name above the bubble".
+
+    This is the whole point of doing it here rather than with a positional rule: add a
+    project, change a rating, rename something longer, and the layout re-solves itself. A
+    rule like "left half labels right, right half labels left" is fixed to where today's
+    bubbles happen to sit and silently re-breaks the moment they move.
+
+    Bubbles are placed largest-first so the most prominent ones get the uncontested spots,
+    and ties fall back to input order, which keeps the result stable between renders.
+    """
+    placed = []
+    positions = [None] * len(points)
+    order = sorted(range(len(points)),
+                   key=lambda i: (-points[i]["rx"] * points[i]["ry"], i))
+    for i in order:
+        p = points[i]
+        area = max(p["w"] * p["h"], 1e-9)
+        best, best_score = _GOAL_LABEL_CANDIDATES[0], None
+        for rank, pos in enumerate(_GOAL_LABEL_CANDIDATES):
+            box = _label_box(pos, p["x"], p["y"], p["rx"], p["ry"], p["w"], p["h"])
+            # Running off the plot is weighted hardest: a clipped label loses information
+            # outright, where an overlap is merely ugly.
+            score = 3.0 * _outside_area(box, lo, hi) / area
+            for j, q in enumerate(points):
+                if j != i:
+                    score += _box_overlap(box, (q["x"] - q["rx"], q["x"] + q["rx"],
+                                                q["y"] - q["ry"], q["y"] + q["ry"])) / area
+            for other in placed:
+                score += _box_overlap(box, other) / area
+            for obs in obstacles:
+                score += _box_overlap(box, obs) / area
+            score += 0.001 * rank
+            if best_score is None or score < best_score:
+                best, best_score = pos, score
+        positions[i] = best
+        placed.append(_label_box(best, p["x"], p["y"], p["rx"], p["ry"], p["w"], p["h"]))
+    return positions
+
 # (label, what it means, low/high half on x, low/high half on y, tint hue)
 GOAL_QUADRANTS = [
     ("Quick wins", "little effort, big payoff — do these first",
@@ -1054,7 +1184,7 @@ GOAL_QUADRANTS = [
      "high", "high", "#1a6090"),
     ("Fill-ins", "little effort, small payoff — slot them around the real work",
      "low", "low", "#898781"),
-    ("Money pits", "heavy effort, small payoff — shrink the scope, rethink or drop",
+    ("Reconsider", "heavy effort, small payoff — shrink the scope, rethink or drop",
      "high", "low", "#c9701e"),
 ]
 
@@ -1069,12 +1199,56 @@ def goal_quadrant(development, impact):
     return ""
 
 
-def fig_goals_at_a_glance(goals_df):
-    """Finished projects (a date in the ratings sheet's Completed column) keep their goal
+def fig_goals_at_a_glance(goals_df, color_by="Type"):
+    """Finished projects (a date in the ratings sheet's Completed column) keep their group
     color but wear a green ring and a white check inside the bubble, so "what's done" reads
-    at a glance without adding a second color scale on top of the goal one."""
+    at a glance without adding a second color scale on top of the group one.
+
+    `color_by` picks which column groups/colours the bubbles -- "Type" (default, takes
+    priority over Field) or "Field".
+    Computed here, not precomputed by kd.load_goals(), since it's a chart-only choice: one
+    colour per DISTINCT value exactly as typed (e.g. "Multi-Omics" and "MultiOmics" are
+    different tags on purpose, never merged on a guessed spelling match), a blank value
+    getting its own grey "(no {col} set)" group rather than folding into a real one.
+
+    Collaboration level (kd.GAIN_COLLAB_COL -- how the work was split WITHIN THE ADA TEAM,
+    your own share vs. an ADA teammate's, not about an external facility or collaborator;
+    from the gains store's Overview sheet, joined in by the CALLER as `goals_df["_collab_level"]`
+    -- this function stays a pure rendering layer and never reads gains.xlsx itself) now draws
+    as a 3-tier opacity GRADIENT, not a two-tier on/off: blank (the default, "mostly mine")
+    draws at full opacity, "Collaborative" at a half-light middle tier, and "Minor contribution
+    from me" (your own involvement was short, an ADA teammate did most of this) at the
+    lightest tier -- the bubble recedes a little more at each step away from being a fully
+    owner-built result. `_collab_level` is optional -- a caller that hasn't joined it in (e.g.
+    export_snapshot.py's own call) gets every bubble at full opacity, same as before this
+    encoding existed."""
     finished = (goals_df["_finished"] if "_finished" in goals_df.columns
                 else pd.Series(False, index=goals_df.index))
+    collab_level = (goals_df["_collab_level"] if "_collab_level" in goals_df.columns
+                    else pd.Series("", index=goals_df.index))
+    FULL_OPACITY, COLLABORATIVE_OPACITY, MINOR_CONTRIBUTION_OPACITY = 0.8, 0.55, 0.35
+    _COLLAB_OPACITY = {
+        "Collaborative": COLLABORATIVE_OPACITY,
+        "Minor contribution from me": MINOR_CONTRIBUTION_OPACITY,
+    }
+    bubble_opacity = pd.Series(
+        [_COLLAB_OPACITY.get(c, FULL_OPACITY) for c in collab_level],
+        index=goals_df.index,
+    )
+
+    palette = TL_PALETTE_DARK if _DARK else TL_PALETTE
+    raw_groups = goals_df[color_by].astype(str).str.strip()
+    blank = raw_groups == ""
+    counts = raw_groups[~blank].value_counts()
+    group_order = sorted(counts.index, key=lambda v: -counts[v])
+    colors = {v: palette[i % len(palette)] for i, v in enumerate(group_order)}
+    no_value_label = f"(no {color_by.lower()} set)"
+    group_labels = pd.Series(
+        [no_value_label if b else v for b, v in zip(blank, raw_groups)], index=goals_df.index,
+    )
+    group_colors = pd.Series(
+        ["#8A979C" if b else colors[v] for b, v in zip(blank, raw_groups)], index=goals_df.index,
+    )
 
     def _finished_note(r):
         if not r.get("_finished"):
@@ -1101,20 +1275,36 @@ def fig_goals_at_a_glance(goals_df):
     # the goal-colored bubbles. Labels wear muted ink rather than the tint hue, which would
     # be unreadable against one of the two surfaces.
     axis_lo, axis_hi = 0, 6
+    # Data units <-> pixels, for the label solver below. Derived from the PLOT area (the
+    # declared size minus its own margins), never the full figure -- getting exactly this
+    # wrong by the margin height is what made every calendar label threshold 31% too
+    # permissive on 2026-12-10, so it is spelled out rather than approximated.
+    _px_per_x = (GOAL_MIN_CHART_PX - GOAL_MARGIN_L - GOAL_MARGIN_R) / (axis_hi - axis_lo)
+    _px_per_y = (GOAL_CHART_HEIGHT_PX - GOAL_MARGIN_T - GOAL_MARGIN_B) / (axis_hi - axis_lo)
     tint_alpha = 0.13 if _DARK else 0.10
+    quadrant_boxes = []
     for label, _meaning, qx, qy, tint in GOAL_QUADRANTS:
         x0, x1 = (axis_lo, GOAL_SPLIT) if qx == "low" else (GOAL_SPLIT, axis_hi)
         y0, y1 = (axis_lo, GOAL_SPLIT) if qy == "low" else (GOAL_SPLIT, axis_hi)
         fig.add_shape(type="rect", x0=x0, x1=x1, y0=y0, y1=y1, layer="below",
                       fillcolor=_rgba(tint, tint_alpha), line_width=0)
+        ann_x = (x0 + 0.12) if qx == "low" else (x1 - 0.12)
+        ann_y = (y1 - 0.12) if qy == "high" else (y0 + 0.12)
         fig.add_annotation(
-            x=(x0 + 0.12) if qx == "low" else (x1 - 0.12),
-            y=(y1 - 0.12) if qy == "high" else (y0 + 0.12),
+            x=ann_x, y=ann_y,
             xanchor="left" if qx == "low" else "right",
             yanchor="top" if qy == "high" else "bottom",
             text=f"<b>{label.upper()}</b>", showarrow=False,
             font=dict(color=MUTED, size=11),
         )
+        # Same corner label, as a box the label solver has to avoid -- otherwise a bubble in
+        # a corner quietly parks its name on top of "BIG BETS". Bold 11px is wider per
+        # character than the 9px bubble labels, hence the 1.45 factor on the measured width.
+        ann_w = len(label) * GOAL_LABEL_CHAR_PX * 1.45 / _px_per_x
+        ann_h = GOAL_LABEL_FIRST_LINE_PX * 1.2 / _px_per_y
+        ax0, ax1 = (ann_x, ann_x + ann_w) if qx == "low" else (ann_x - ann_w, ann_x)
+        ay0, ay1 = (ann_y - ann_h, ann_y) if qy == "high" else (ann_y, ann_y + ann_h)
+        quadrant_boxes.append((ax0, ax1, ay0, ay1))
     for axis in ("x", "y"):
         fig.add_shape(
             type="line", layer="below", line=dict(color=TL_BASELINE, width=1, dash="dot"),
@@ -1123,19 +1313,46 @@ def fig_goals_at_a_glance(goals_df):
         )
 
     max_visibility = goals_df["Visibility"].max()
-    for group_label in goals_df["_group_label"].unique():
-        sub = goals_df[goals_df["_group_label"] == group_label]
+
+    # Wrap every name, work out how big it actually draws, then solve all the placements at
+    # once -- across the WHOLE frame, before the per-group trace loop below, since a label's
+    # neighbours are whatever bubble is next to it on screen and have nothing to do with
+    # which colour group it happens to belong to.
+    wrapped = pd.Series([_wrap_label(p, width=GOAL_LABEL_WRAP) for p in goals_df["Project"]],
+                        index=goals_df.index)
+    label_points = []
+    for ident in goals_df.index:
+        lines = wrapped.loc[ident].split("<br>")
+        # Plotly's own area sizing, the same formula the ✓ glyph below is sized from.
+        diameter = max(8.0, 55.0 * math.sqrt(goals_df.loc[ident, "Visibility"]
+                                             / (2.0 * max_visibility)))
+        label_points.append(dict(
+            x=goals_df.loc[ident, "_x"], y=goals_df.loc[ident, "_y"],
+            rx=(diameter / 2 + GOAL_LABEL_GAP_PX) / _px_per_x,
+            ry=(diameter / 2 + GOAL_LABEL_GAP_PX) / _px_per_y,
+            w=max(len(ln) for ln in lines) * GOAL_LABEL_CHAR_PX / _px_per_x,
+            h=(GOAL_LABEL_FIRST_LINE_PX + (len(lines) - 1) * GOAL_LABEL_LINE_PX) / _px_per_y,
+        ))
+    textpos = pd.Series(
+        _place_bubble_labels(label_points, quadrant_boxes, axis_lo, axis_hi),
+        index=goals_df.index,
+    )
+
+    for label in group_labels.unique():
+        sub = goals_df[group_labels == label]
         sub_finished = finished.loc[sub.index]
         fig.add_trace(go.Scatter(
             x=sub["_x"], y=sub["_y"], mode="markers+text",
             marker=dict(size=sub["Visibility"], sizemode="area",
                         sizeref=2.0 * max_visibility / (55.0 ** 2), sizemin=8,
-                        color=sub["_group_color"].iloc[0], opacity=0.8,
+                        color=group_colors.loc[sub.index].iloc[0],
+                        opacity=list(bubble_opacity.loc[sub.index]),
                         line=dict(color=[TL_GOOD if f else "white" for f in sub_finished],
                                   width=[2.5 if f else 1.5 for f in sub_finished])),
-            text=sub["Project"], textposition=sub["_textpos"], textfont=dict(size=9, color=INK),
+            text=wrapped.loc[sub.index], textposition=textpos.loc[sub.index],
+            textfont=dict(size=9, color=INK),
             hovertext=hover_text.loc[sub.index], hoverinfo="text",
-            customdata=[[p] for p in sub["Project"]], name=group_label,
+            customdata=[[p] for p in sub["Project"]], name=label,
         ))
 
     # The check rides in its own text trace on top of the bubbles (a marker can't carry a
@@ -1162,6 +1379,24 @@ def fig_goals_at_a_glance(goals_df):
             marker=dict(size=13, color="rgba(0,0,0,0)", line=dict(color=TL_GOOD, width=2.5)),
             hoverinfo="skip",
         ))
+    # Opacity-encoding legend entries -- one per grade that actually draws faded, each only
+    # when at least one bubble carries it, same "never advertise an encoding that isn't on
+    # screen" rule the lineage tree's own legend groups follow. Both entries (not just the
+    # lightest) exist because this is now a 3-tier gradient, not an on/off flag -- without the
+    # middle entry, a "Collaborative" bubble's half-light opacity would have nothing on the
+    # legend explaining why it looks different from a full-opacity one.
+    if (collab_level == "Collaborative").any():
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name="Collaborative (half-light)",
+            marker=dict(size=13, color=MUTED, opacity=COLLABORATIVE_OPACITY),
+            hoverinfo="skip",
+        ))
+    if (collab_level == "Minor contribution from me").any():
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name="Minor contribution from me (lightest)",
+            marker=dict(size=13, color=MUTED, opacity=MINOR_CONTRIBUTION_OPACITY),
+            hoverinfo="skip",
+        ))
     fig.update_xaxes(title_text="Development effort (stars)", range=[axis_lo, axis_hi], dtick=1,
                       showgrid=True, gridcolor=GRID)
     fig.update_yaxes(title_text="Impact (stars)", range=[axis_lo, axis_hi], dtick=1,
@@ -1170,11 +1405,21 @@ def fig_goals_at_a_glance(goals_df):
     layout["title"]["text"] = (
         "Goals at a glance<br>"
         f"<span style='font-size:11px;color:{MUTED}'>Quadrants split low (1-2★) from high "
-        "(3-5★) effort and impact · bubble size = visibility · projects sharing a rating are "
-        "spread apart slightly</span>"
+        "(3-5★) effort and impact · bubble size = visibility · lighter = less of it was me "
+        "within ADA · projects sharing a rating are spread apart slightly</span>"
     )
-    fig.update_layout(**layout, legend=dict(title=dict(text="Goal")),
-                       margin=dict(l=70, r=30, t=100, b=60))
+    # Vertical, beside the plot area -- not a horizontal legend at paper y>1, which plants it
+    # in the header row right next to the two-line title/subtitle above. Same fix already
+    # applied to fig_reuse_both_directions/fig_audience_outputs (2026-12-07/08):
+    # that header-row spot visibly collides with the subtitle. itemsizing="constant" forces a
+    # uniform, larger legend swatch -- without it the data-driven marker size (sizemode="area")
+    # leaves the swatches small and unrelated to the real bubbles on screen.
+    fig.update_layout(
+        **layout,
+        legend=dict(title=dict(text=color_by), itemsizing="constant",
+                    x=1.02, y=1, xanchor="left", yanchor="top"),
+        margin=dict(l=70, r=150, t=100, b=60),
+    )
     return fig
 
 
@@ -1628,10 +1873,12 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
                                title="Predicted timeline — all special projects",
                                axis_range=None):
     """Overview companion to fig_task_timeline: one bar per special project, spanning its
-    first planned task date to its predicted completion (the latest date still outstanding),
-    labelled with done/total tasks. Status is encoded as complete / on track / overdue --
-    colour plus the label, never colour alone. Projects with no dated tasks are skipped,
-    since there is nothing to place on a date axis."""
+    first planned task date to its predicted completion (`kd.predicted_end` -- the same
+    figure the project card itself shows), labelled with done/total tasks. Status (complete /
+    on track / overdue) is encoded as the bar's hue, colour plus the label, never colour
+    alone; progress within that status is encoded separately as a solid fill over a paler
+    full-width track, so two "On track" projects at 0% and 50% done no longer look identical.
+    Projects with no dated tasks are skipped, since there is nothing to place on a date axis."""
     today = pd.Timestamp.now().normalize()
     names = list(project_names) if project_names is not None else list(all_tasks)
 
@@ -1656,10 +1903,25 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             continue
         # Where each task sits earliest: its start if planned, otherwise its finish date.
         anchors = [a if a is not None else b for _, a, b in dated]
-        dues = [b for _, _, b in dated if b is not None]
-        pending = [b for t, _, b in dated if b is not None and not t.get("done")]
-        total, done = len(tasks), sum(1 for t in tasks if t.get("done"))
-        predicted = max(pending) if pending else (max(dues) if dues else max(anchors))
+        # Counted over TOP-LEVEL tasks only ("big tasks") -- the checklist's own hierarchy
+        # already separates a project's headline items from their subtasks, and mixing
+        # subtasks into this count let the header disagree with other uses of done/total
+        # (the progress-fill width, the Complete/On track/Overdue status) below.
+        top_level = [t for t in tasks if t.get("level", 0) == 0]
+        total, done = len(top_level), sum(1 for t in top_level if t.get("done"))
+        # Same figure the project card itself shows (kd.predicted_end) -- falls back to the
+        # latest planned start when no task here has a due date at all (not currently live,
+        # but kept so a start-only project still lands on the axis instead of disappearing).
+        # predicted_end returns a plain date; this chart works in pd.Timestamp throughout.
+        card_predicted = predicted_end(tasks)
+        predicted = pd.Timestamp(card_predicted) if card_predicted else max(anchors)
+        start = min(anchors)
+        if start > predicted:
+            # A task dated to finish before it starts (or every due date sitting before the
+            # earliest planned start) would draw a negative-width bar -- show the span it
+            # actually covers rather than silently inverting it. Same guard fig_task_timeline
+            # already applies per-task.
+            start, predicted = predicted, start
         status = ("Complete" if done == total else
                   "Overdue" if predicted < today else "On track")
         rows.append({
@@ -1667,10 +1929,14 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             # Snap to whole months: a bar begins at the start of the month its first task
             # is planned to start in and runs to the end of the month it should finish in,
             # so every bar lines up with the month gridlines rather than an arbitrary day.
-            "start": month_start(min(anchors)), "end": month_end(predicted),
-            "first": min(anchors), "predicted": predicted,
+            "start": month_start(start), "end": month_end(predicted),
+            "first": start, "predicted": predicted,
             "done": done, "total": total, "status": status,
-            "tasks": sorted(dated, key=lambda r: r[1] if r[1] is not None else r[2]),
+            # Hover listing matches the header's top-level-only scope -- a dated subtask
+            # (e.g. FT Motif Search's own) no longer appears here even though it still
+            # contributes to the bar's date span via `anchors` above.
+            "tasks": sorted([(t, a, b) for t, a, b in dated if t.get("level", 0) == 0],
+                            key=lambda r: r[1] if r[1] is not None else r[2]),
         })
 
     fig = go.Figure()
@@ -1704,13 +1970,26 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
         sub = [r for r in rows if r["status"] == status]
         if not sub:
             continue
+        # Track + fill: a pale full-width bar (the whole predicted span) carries the status
+        # colour, the hover text and the done/total label exactly as a single bar did before;
+        # a solid bar of the same hue, drawn on top and scaled to each project's own done
+        # share, reads as progress within that status without adding a second colour channel.
         fig.add_trace(go.Bar(
             y=[_wrap_label(r["name"], 26) for r in sub], base=[r["start"] for r in sub],
             x=[(r["end"] - r["start"]).days * ms for r in sub], orientation="h", name=status,
-            marker=dict(color=color, cornerradius=4, line=dict(color=TL_SURFACE, width=2)),
+            marker=dict(color=_rgba(color, 0.28), cornerradius=4,
+                        line=dict(color=TL_SURFACE, width=2)),
             text=[f"{r['done']}/{r['total']}" for r in sub], textposition="outside",
             textfont=dict(size=11, color=TL_INK_SECONDARY), cliponaxis=False,
             hovertext=[hover_for(r) for r in sub], hoverinfo="text",
+        ))
+        fig.add_trace(go.Bar(
+            y=[_wrap_label(r["name"], 26) for r in sub], base=[r["start"] for r in sub],
+            x=[(r["end"] - r["start"]).days * ms * (r["done"] / r["total"] if r["total"] else 0)
+               for r in sub],
+            orientation="h", name=status, showlegend=False,
+            marker=dict(color=color, cornerradius=4, line=dict(color=TL_SURFACE, width=2)),
+            hoverinfo="skip",
         ))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
@@ -1777,7 +2056,8 @@ def fig_task_timeline(tasks, project_name):
         if start is not None and due is not None and start > due:
             start, due = due, start
         rows.append({"text": t.get("text") or "(untitled task)", "start": start, "due": due,
-                     "done": bool(t.get("done")), "anchor": start if start is not None else due})
+                     "done": bool(t.get("done")), "done_on": ts(t.get("done_on")),
+                     "anchor": start if start is not None else due})
 
     fig = go.Figure()
     if not rows:
@@ -1850,6 +2130,21 @@ def fig_task_timeline(tasks, project_name):
                 hoverinfo="text",
             ))
             shown.add(status)
+
+    # A done task's planned bar/dot stays in place (the plan as it was); a short vertical
+    # tick at its ACTUAL finish date sits beside it so the two can be compared at a glance.
+    # Not drawn at all for a done task with no done_on (ticked before this field existed --
+    # see kd.new_task / render_task_row -- there's nothing honest to plot).
+    finished = [r for r in rows if r["done"] and r["done_on"] is not None]
+    if finished:
+        fig.add_trace(go.Scatter(
+            x=[r["done_on"] for r in finished], y=[r["label"] for r in finished],
+            mode="markers", name="Actual finish", legendgroup="Actual finish", showlegend=True,
+            marker=dict(symbol="line-ns", size=22, line=dict(color=TL_INK_PRIMARY, width=3)),
+            hovertext=[f"<b>{r['text']}</b><br>finished {r['done_on'].strftime('%d %b %Y')}"
+                       for r in finished],
+            hoverinfo="text",
+        ))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
     fig.add_annotation(x=today, y=1.02, yref="paper", text="today", showarrow=False,
@@ -2514,6 +2809,21 @@ _LINEAGE_KIND_SYMBOLS = {
     "Tool / AI Skill": "diamond",   # also used for an "untracked" lineage parent -- see
                                      # _lineage_resolve_parent
 }
+# Marker symbol SUFFIX = collaboration level (kd.GAIN_COLLAB_COL -- how the work was split
+# WITHIN THE ADA TEAM, never about an external facility/collaborator), layered onto the kind
+# shape above rather than a 5th shape of its own -- blank/default ("mostly mine") keeps the
+# plain circle/diamond, "Collaborative" adds a cross through it, "Minor contribution from me"
+# an X. Plotly's circle/diamond families both support -cross/-x suffixes, so this reads
+# correctly for either kind. An untracked lineage parent (no row in this workbook) has no
+# grade of its own and always draws plain, same as it gets no state fill of its own (see
+# node_collab_level below). This encoding is a lower priority than the others on this chart
+# (deprioritized in favour of the card/bubble-chart/breakdown surfaces) -- kept only because
+# it was already working.
+_LINEAGE_COLLAB_SYMBOL_SUFFIX = {
+    "": "",
+    "Collaborative": "-cross",
+    "Minor contribution from me": "-x",
+}
 
 
 def _ordinal(n):
@@ -2594,17 +2904,24 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     cycle). A chain like "Request Triage Tool -> Template Library" reads as exactly two
     nodes, one column apart, joined by one arrow.
 
-    Two independent encodings, same "colour always means one thing" rule as the rest of this
-    page:
+    Three independent encodings on the node marker itself, same "colour always means one
+    thing" rule as the rest of this page:
       - SHAPE = kind (circle Special Project / diamond Tool-AI-Skill) -- _LINEAGE_KIND_SYMBOLS.
+      - SHAPE SUFFIX = collaboration level (kd.GAIN_COLLAB_COL, kd.GAIN_COLLAB_LEVELS) --
+        _LINEAGE_COLLAB_SYMBOL_SUFFIX layers a cross ("Collaborative") or an X ("Most
+        collaborative") through the kind shape above; blank/default draws the plain shape.
+        Only a TRACKED node (its own row in this workbook) has a grade -- an untracked lineage
+        parent always draws plain, same reason it gets no state fill of its own (see
+        node_collab_level).
       - FILL = state (`state_colors`, the page's theme-matched kd.GAIN_STATE_COLORS / _DARK
         dict) for a tracked development; HOLLOW (surface fill, neutral outline) for an
         "untracked" lineage parent (a real tool/Special Project named under some development's
         Came from that has no row of its own in this workbook, e.g. "variant-highlighter-skill"
         -- see _lineage_resolve_parent), which has no Delivered/In use/Potential state to show.
         Hollow rather than grey-filled on purpose -- see the marker trace below.
-    Both encodings are spelled out in the legend, in two titled groups ("Shape = kind" /
-    "Fill = state"), with only the states actually present in the tree listed.
+    All three are spelled out in the legend, in titled groups ("Shape = kind" / "Marker =
+    collaboration" / "Fill = state"), with only the states/levels actually present in the tree
+    listed.
     Edges carry the third encoding: ARROW COLOUR + HEAD = how the child came about --
     "evolved into" (the parent became the child and is usually retired: Request Triage Tool
     -> Template Library) or "output of" (the parent produced it and carries on:
@@ -2752,6 +3069,14 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             return kind, state
         return parent_info[node_id][1], parent_info[node_id][2]
 
+    def node_collab_level(node_id):
+        """kd.GAIN_COLLAB_COL for a TRACKED node's own marker symbol suffix -- "" (plain
+        shape) for an untracked lineage parent, which has no row in this workbook to grade,
+        same reason it has no state fill of its own."""
+        if node_id in dev_by_id:
+            return dev_by_id[node_id].get(GAIN_COLLAB_COL, "") or ""
+        return ""
+
     columns = {}
     for node_id in all_node_ids:
         columns.setdefault(depth_memo.get(node_id, 0), []).append(node_id)
@@ -2839,6 +3164,9 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             detail = f"<br>{retired_reason}" if retired_reason else ""
         else:
             detail = f"<br>{live}" if live else "<br>Not tracked in the gains workbook"
+        collab = node_collab_level(node_id)
+        if collab:
+            detail += f"<br>Collaboration: {collab}"
         hover = f"<b>{node_label(node_id)}</b><br>{kind}{detail}"
         node_groups[kind].append((node_id, hover))
 
@@ -2869,9 +3197,12 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
         line_colors = [TL_SURFACE if st else TL_BASELINE for st in states]
         line_widths = [1.5 if st else 2 for st in states]
         hovers = [h for _, h in entries]
+        symbols = [_LINEAGE_KIND_SYMBOLS[kind]
+                   + _LINEAGE_COLLAB_SYMBOL_SUFFIX.get(node_collab_level(node_id), "")
+                   for node_id, _ in entries]
         fig.add_trace(go.Scatter(
             x=xs, y=ys, mode="markers", name=kind, showlegend=False,
-            marker=dict(symbol=_LINEAGE_KIND_SYMBOLS[kind], size=16, color=colors,
+            marker=dict(symbol=symbols, size=16, color=colors,
                         line=dict(color=line_colors, width=line_widths)),
             hovertext=hovers, hoverinfo="text",
         ))
@@ -2901,6 +3232,22 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             legendgroup="kind", legendgrouptitle_text="Shape = kind",
             marker=dict(symbol=symbol, size=11, color=TL_INK_SECONDARY),
         ))
+
+    # A neutral "circle" swatch for both non-default grades -- the suffix reads the same way
+    # regardless of which kind shape it's layered onto, so the legend doesn't need one swatch
+    # per kind x grade combination. Listed only for grades actually present (same rule as the
+    # state/relation groups below), in kd.GAIN_COLLAB_LEVELS' own order.
+    collab_present = {node_collab_level(node_id) for node_id in all_node_ids}
+    for level in GAIN_COLLAB_LEVELS:
+        if not level or level not in collab_present:
+            continue
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name=level, showlegend=True,
+            legendgroup="collab", legendgrouptitle_text="Marker = collaboration",
+            marker=dict(symbol="circle" + _LINEAGE_COLLAB_SYMBOL_SUFFIX[level], size=11,
+                        color=TL_INK_SECONDARY),
+        ))
+
     states_present = {node_kind_state(node_id)[1] for node_id in all_node_ids}
     for state in STATE_ORDER:
         if state not in states_present:

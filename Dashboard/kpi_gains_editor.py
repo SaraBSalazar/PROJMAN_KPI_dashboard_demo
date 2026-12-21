@@ -146,7 +146,7 @@ def _own_default(widget_key, tokens, options):
 
 
 def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
-                output_tokens=()):
+                output_tokens=(), collab_level=None):
     """Write one Reuse row back. Both lists go into the SAME "Came from" cell -- user project
     ids and lineage parents are one column by design (kd._classify_lineage_token sorts them
     out on read), with the ids first so the cell still reads naturally in Excel.
@@ -154,7 +154,14 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
     "Came from (n)" is only touched when ids are actually listed. A handful of rows carry a
     typed count with no ids ("built out of 1 project, we never wrote down which" -- a real
     tracker collects a few of those), and clearing the list must not throw that
-    away -- it is real information this editor has no way to recover."""
+    away -- it is real information this editor has no way to recover.
+
+    `collab_level`, when given (not None), also writes kd.GAIN_COLLAB_COL onto this
+    development's OWN Overview row -- a graded tag that otherwise has nothing to do with Reuse,
+    folded into this one save because render_reuse_editor's per-card form is where it's edited
+    and both sheets go through the same atomic kd.save_gains_sheets call anyway. See
+    kd.GAIN_COLLAB_COL's own comment for the other place it's edited: render_audience_editor's
+    batch grid on the Gains & Outputs page."""
     sheets = kd.load_gains_sheets()
     reuse = sheets["Reuse"]
     mask = reuse["ID"] == dev_id
@@ -181,6 +188,10 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
     reuse.loc[mask, "User projects served (n)"] = (
         "Constant use" if constant_use else (len(serves_ids) if serves_ids else "")
     )
+    if collab_level is not None:
+        overview = sheets["Overview"]
+        overview[kd.GAIN_COLLAB_COL] = overview[kd.GAIN_COLLAB_COL].astype(object)
+        overview.loc[overview["ID"] == dev_id, kd.GAIN_COLLAB_COL] = collab_level
     kd.save_gains_sheets(sheets)
 
 
@@ -295,7 +306,7 @@ def add_development(name, category, goal, status, output_level):
     sheets["Overview"] = pd.concat([overview, pd.DataFrame([{
         "ID": dev_id, "Category": category, "Goal": goal, "Project": name,
         "Status": status, "Output level": output_level, "Expected gains": "",
-        "Use pattern": "Project-specific",
+        "Use pattern": "Project-specific", kd.GAIN_COLLAB_COL: "",
     }])], ignore_index=True)
     for sheet_name, extra in (("Gains", {"Project": name}),
                                ("Reuse", {"Development / tool": name})):
@@ -304,6 +315,37 @@ def add_development(name, category, goal, status, output_level):
             [df, pd.DataFrame([{"ID": dev_id, **extra}])], ignore_index=True)
     kd.save_gains_sheets(sheets)
     return dev_id
+
+
+def rename_development(old_name, new_name):
+    """Follow a live tool / Special Project's rename into the gains store.
+
+    The gains-store rows stay joined to a development by NAME, not by the id that would
+    survive a rename for free (_dev_row, via kd._name_variants) -- so without this, renaming a
+    project on its own sheet leaves its Overview/Gains/Reuse rows sitting on disk but
+    unreachable under the old name: its card's Reuse & lineage panel reports "no row yet", and
+    Data Health then offers to add a second, blank row under the new name, permanently
+    orphaning the first.
+
+    Only Overview's own "Project" cell is written here -- kd.save_gains_sheets already
+    re-syncs the Gains/Reuse/Value name columns from Overview by ID on every save, so writing
+    all four here would just repeat that.
+
+    Returns True if a matching row was found and renamed, False if this name has no row yet
+    (nothing to do -- same as kd.rename_project_tasks' own no-op shape). May raise
+    PermissionError if gains.xlsx is open in Excel/locked; callers already catch that for their
+    own save and can fold this one into the same message."""
+    old_name, new_name = str(old_name).strip(), str(new_name).strip()
+    if not new_name or old_name == new_name:
+        return False
+    sheets = kd.load_gains_sheets()
+    overview = sheets["Overview"]
+    row = _dev_row(old_name, overview)
+    if row is None:
+        return False
+    overview.loc[overview["ID"] == row["ID"], "Project"] = new_name
+    kd.save_gains_sheets(sheets)
+    return True
 
 
 def render_reuse_editor(name, key_prefix, readonly=False):
@@ -322,7 +364,9 @@ def render_reuse_editor(name, key_prefix, readonly=False):
     "tool3" -- left the previous development's picks on screen, ready to be saved onto the new
     one's row. Folding the id in means that is a different widget, which reads its default
     from the row it belongs to. (Same shape as the `_clearable_date` reseeding fix: whenever a
-    widget outlives the thing it is editing, say so in the key.)"""
+    widget outlives the thing it is editing, say so in the key.) The section's own open/closed
+    toggle below is keyed the same way, for the identical reason: a bare `key_prefix` would
+    leave THIS card open/closed based on what the PREVIOUS development's toggle was left at."""
     if readonly:
         return
     try:
@@ -335,183 +379,223 @@ def render_reuse_editor(name, key_prefix, readonly=False):
     overview = sheets["Overview"]
     row = _dev_row(name, overview)
 
-    with st.expander("🔗 Reuse & lineage"):
-        if row is None:
-            st.caption(f"**{name}** has no row in the gains store yet, so it doesn't appear on "
-                       "the Gains & Outputs page at all. Add one to start recording what it "
-                       "was built out of and what it delivers.")
-            st.caption("You can also add it from the Gains & Outputs page, where you can tick "
-                       "its gains at the same time.")
-            return
+    if row is None:
+        # Shown unconditionally, not behind the toggle below -- same shape as
+        # render_goal_editor's own "Edit this project" toggle, which only ever wraps the
+        # actual editable form and never a "nothing here yet" message.
+        st.caption(f"**{name}** has no row in the gains store yet, so it doesn't appear on "
+                   "the Gains & Outputs page at all. Add one to start recording what it "
+                   "was built out of and what it delivers.")
+        st.caption("You can also add it from the Gains & Outputs page, where you can tick "
+                   "its gains at the same time.")
+        return
 
-        dev_id = row["ID"]
-        # key_prefix alone is the CARD's identity, not the development's -- see the docstring.
-        wkey = f"{dev_id}_{key_prefix}"
-        reuse_row = sheets["Reuse"].loc[sheets["Reuse"]["ID"] == dev_id]
-        if not len(reuse_row):
-            st.caption("This development is in the gains store but has no Reuse row — open the "
-                       "Gains & Outputs page once to rebuild it.")
-            return
-        reuse_row = reuse_row.iloc[0]
+    dev_id = row["ID"]
+    # key_prefix alone is the CARD's identity, not the development's -- see the docstring.
+    wkey = f"{dev_id}_{key_prefix}"
+    reuse_row = sheets["Reuse"].loc[sheets["Reuse"]["ID"] == dev_id]
+    if not len(reuse_row):
+        # Same reasoning as the row-is-None message above: nothing to toggle open yet.
+        st.caption("This development is in the gains store but has no Reuse row — open the "
+                   "Gains & Outputs page once to rebuild it.")
+        return
+    reuse_row = reuse_row.iloc[0]
 
-        came_from = _split_tokens(reuse_row["Came from: user projects"])
-        serves = _split_tokens(reuse_row["User projects served: list"])
-        project_opts = _project_options(project_lookup)
-        parent_opts = _parent_options(overview, tools_df, dev_id)
-        # One cell, two kinds of token: anything matching a user-project id is a project, the
-        # rest is a lineage parent (same split kd._classify_lineage_token makes on read).
-        from_projects = [t for t in came_from if kd._USER_PROJECT_ID_RE.match(t)]
-        # Parent tokens can carry their relation in brackets ("SP01 (output)") -- split it
-        # off so the multiselect matches on the bare token, and so the relation picker below
-        # can start from what is already recorded.
-        parent_relations = dict(kd.split_lineage_relation(t) for t in came_from
-                                if not kd._USER_PROJECT_ID_RE.match(t))
-        from_parents = list(parent_relations)
-        already_output = [t for t, rel in parent_relations.items() if rel == kd.LINEAGE_OUTPUT]
+    toggle_key = f"reuse_toggle_{wkey}"
+    # Same close-after-save shape as render_goal_editor's own toggle, and for the identical
+    # reason: a plain `st.session_state[toggle_key] = False` inside the save branch below would
+    # raise StreamlitWidgetAlreadyInstantiatedError (the toggle has already rendered True
+    # earlier THIS run, which is the only way that branch is reached), and `.pop()` avoids the
+    # crash but leaves the toggle's own visual switch stuck showing "on" (confirmed in a real
+    # browser for render_goal_editor's toggle; see its own comment). So the close is a plain
+    # non-widget flag, consumed here -- as a real assignment, before the toggle's own
+    # instantiation -- on the very next run the save's rerun produces.
+    if st.session_state.pop(f"_close_{toggle_key}", False):
+        st.session_state[toggle_key] = False
 
-        # --- "Copy the parent's facts" (the button itself lives inside the form, below) ----
-        # Streamlit refuses any write to a widget's own session_state key once that widget has
-        # been instantiated in the same run, so the button cannot fill the multiselects it sits
-        # among. It parks what it found in `prefill_key` and reruns instead; this block, which
-        # runs BEFORE the widgets are created, is where the parked values land in them. The
-        # Delivered half can't go into a multiselect at all (it isn't in the gains store), so
-        # it waits in `carry_key` instead and is applied automatically on Save -- no separate
-        # confirmation step, since Delivered here just means "copy what the parent already
-        # had," not a judgment call about THIS development.
-        prefill_key, carry_key = f"_reuse_prefill_{wkey}", f"_reuse_carry_{wkey}"
-        pending = st.session_state.pop(prefill_key, None)
-        if pending:
-            for widget_key, own, ids in (
-                (f"rf_{wkey}", from_projects, pending["projects"]),
-                (f"rs_{wkey}", serves, pending["serves"]),
-            ):
-                # Added to what's already there, never replacing it: the child's own facts
-                # stay, the parent's are folded in alongside them. "Already there" is the
-                # widget's committed value when it has one -- but a widget inside a form only
-                # commits on submit, so until the first save it has none, and the row's own
-                # saved tokens (the same list `default=` below is built from) are what must be
-                # kept. Setting the key at all makes Streamlit ignore that `default`, so
-                # getting this wrong would silently DROP whatever the row already had.
-                base = st.session_state.get(widget_key)
-                if base is None:
-                    base = _labels_for(own, project_opts)
-                labels = [l for l in _labels_for(ids, project_opts) if l in project_opts]
-                st.session_state[widget_key] = list(dict.fromkeys(list(base) + labels))
-            st.caption(pending["note"])
+    # A toggle, not an expander -- matches render_goal_editor's own "✏️ Edit this project"
+    # control, one consistent "open an editable section" idiom on this card instead of two
+    # different widget styles for the same job.
+    if not st.toggle("🔗 Reuse & lineage", key=toggle_key):
+        return
 
-        with st.form(f"reuse_{wkey}"):
-            st.caption(f"Recorded against **{dev_id}** in the gains store.")
-            picked_from = st.multiselect(
-                "Built out of — user projects", list(project_opts),
-                default=_own_default(f"rf_{wkey}", from_projects, project_opts),
-                key=f"rf_{wkey}",
-                help="The user projects whose work this was built out of. Each one also counts "
-                     "toward 'built out of real user projects' on the Gains page.",
-            )
-            picked_parents = st.multiselect(
-                "Grew out of — another tool or special project", list(parent_opts),
-                default=_labels_for(from_parents, parent_opts), key=f"rp_{wkey}",
-                help="Names the parent this one came out of. This is what draws the Lineage "
-                     "tree, and it also counts as proof the parent is in use.",
-            )
-            picked_outputs = st.multiselect(
-                "…and which of those is this an OUTPUT of, rather than an evolution of?",
-                list(parent_opts), default=_labels_for(already_output, parent_opts),
-                key=f"ro_{wkey}",
-                help="Leave empty when this development REPLACED its parent (the parent is "
-                     "usually retired afterwards) — that's an evolution, the lineage tree's "
-                     "default. Tick a parent here when it produced this one and carries on "
-                     "itself, like the variant-highlighter-skill producing the Dataset "
-                     "Browser. The tree draws the two with different arrows. Anything "
-                     "picked here that isn't picked above is ignored.",
-            )
-            copy_clicked = st.form_submit_button(
-                "⤵️ Copy the parent's facts into this row")
-            st.caption("Merges what the parent this one EVOLVED from was built out of and "
-                       "benefits into the lists here (added to what's already picked, never "
-                       "replacing it), and copies its Delivered status — and who to, if it "
-                       "said — straight onto this row once you save, no extra confirmation. A "
-                       "one-off snapshot, not a live link, so re-click it if the parent "
-                       "changes later. A parent ticked as an output just above is skipped: it "
-                       "carries on itself, so its facts stay its own.")
-            carry = st.session_state.get(carry_key)
-            picked_serves = st.multiselect(
-                "Benefits — user projects that build on it", list(project_opts),
-                default=_own_default(f"rs_{wkey}", serves, project_opts),
-                key=f"rs_{wkey}",
-                help="Listing even one here is enough to move this development out of "
-                     "'Potential' on the Gains page.",
-            )
-            constant = st.checkbox(
-                "Constant use — used daily / by everyone, not tied to countable projects",
-                value=bool(reuse_row["User projects served (n)"] == "Constant use"),
-                key=f"rc_{wkey}",
-            )
-            saved = st.form_submit_button("💾 Save reuse & lineage")
-            if copy_clicked:
-                evolved = [parent_opts.get(p, p) for p in picked_parents
-                           if p not in picked_outputs]
-                if not evolved:
-                    st.warning("Nothing to copy from — pick a parent under \"Grew out of\" "
-                               "first, and leave it unticked as an output.")
-                else:
-                    facts = _parent_carryover(evolved, overview, sheets["Reuse"],
-                                              tools_df, goals_df)
-                    from_whom = ", ".join(facts["names"])
-                    found = []
-                    if facts["projects"]:
-                        found.append(f"{len(facts['projects'])} built-out-of project(s)")
-                    if facts["serves"]:
-                        found.append(f"{len(facts['serves'])} benefiting project(s)")
-                    if facts["delivered"]:
-                        found.append("Delivered")
-                    if not found:
-                        st.info(f"**{from_whom}** has nothing recorded to carry over yet — no "
-                                "user projects on either side, and not marked Delivered.")
-                        st.session_state.pop(carry_key, None)
-                    else:
-                        st.session_state[prefill_key] = {
-                            "projects": facts["projects"], "serves": facts["serves"],
-                            "note": f"Copied from **{from_whom}**: {', '.join(found)}. "
-                                    "Review the lists below, then save.",
-                        }
-                        if facts["delivered"]:
-                            st.session_state[carry_key] = {"delivered_to": facts["delivered_to"],
-                                                            "from_whom": from_whom}
-                        else:
-                            st.session_state.pop(carry_key, None)
-                    st.rerun()
-            if saved:
-                try:
-                    _save_reuse(
-                        dev_id,
-                        [project_opts.get(p, p) for p in picked_from],
-                        [parent_opts.get(p, p) for p in picked_parents],
-                        [project_opts.get(p, p) for p in picked_serves],
-                        constant,
-                        output_tokens={parent_opts.get(p, p) for p in picked_outputs},
-                    )
-                except PermissionError:
-                    st.error(_LOCKED_MSG)
-                else:
-                    note = ""
-                    if carry:
-                        try:
-                            written = _save_delivered(name, carry["delivered_to"],
-                                                      tools_df, goals_df)
-                        except PermissionError:
-                            note = (" Couldn't copy over Delivered, though — tools.xlsx / "
-                                    "Special_Projects_Ratings.xlsx is open in Excel (or locked "
-                                    "by OneDrive). Close it and click \"Copy the parent's "
-                                    "facts\" again.")
-                        else:
-                            note = (f" Marked Delivered in {written}, from {carry['from_whom']}."
-                                    if written else
-                                    f" Couldn't copy over Delivered — \"{name}\" has no row "
-                                    "in tools.xlsx or Special_Projects_Ratings.xlsx.")
+    came_from = _split_tokens(reuse_row["Came from: user projects"])
+    serves = _split_tokens(reuse_row["User projects served: list"])
+    project_opts = _project_options(project_lookup)
+    parent_opts = _parent_options(overview, tools_df, dev_id)
+    # One cell, two kinds of token: anything matching a user-project id is a project, the
+    # rest is a lineage parent (same split kd._classify_lineage_token makes on read).
+    from_projects = [t for t in came_from if kd._USER_PROJECT_ID_RE.match(t)]
+    # Parent tokens can carry their relation in brackets ("SP01 (output)") -- split it
+    # off so the multiselect matches on the bare token, and so the relation picker below
+    # can start from what is already recorded.
+    parent_relations = dict(kd.split_lineage_relation(t) for t in came_from
+                            if not kd._USER_PROJECT_ID_RE.match(t))
+    from_parents = list(parent_relations)
+    already_output = [t for t, rel in parent_relations.items() if rel == kd.LINEAGE_OUTPUT]
+
+    # --- "Copy the parent's facts" (the button itself lives inside the form, below) ----
+    # Streamlit refuses any write to a widget's own session_state key once that widget has
+    # been instantiated in the same run, so the button cannot fill the multiselects it sits
+    # among. It parks what it found in `prefill_key` and reruns instead; this block, which
+    # runs BEFORE the widgets are created, is where the parked values land in them. The
+    # Delivered half can't go into a multiselect at all (it isn't in the gains store), so
+    # it waits in `carry_key` instead and is applied automatically on Save -- no separate
+    # confirmation step, since Delivered here just means "copy what the parent already
+    # had," not a judgment call about THIS development.
+    prefill_key, carry_key = f"_reuse_prefill_{wkey}", f"_reuse_carry_{wkey}"
+    pending = st.session_state.pop(prefill_key, None)
+    if pending:
+        for widget_key, own, ids in (
+            (f"rf_{wkey}", from_projects, pending["projects"]),
+            (f"rs_{wkey}", serves, pending["serves"]),
+        ):
+            # Added to what's already there, never replacing it: the child's own facts
+            # stay, the parent's are folded in alongside them. "Already there" is the
+            # widget's committed value when it has one -- but a widget inside a form only
+            # commits on submit, so until the first save it has none, and the row's own
+            # saved tokens (the same list `default=` below is built from) are what must be
+            # kept. Setting the key at all makes Streamlit ignore that `default`, so
+            # getting this wrong would silently DROP whatever the row already had.
+            base = st.session_state.get(widget_key)
+            if base is None:
+                base = _labels_for(own, project_opts)
+            labels = [l for l in _labels_for(ids, project_opts) if l in project_opts]
+            st.session_state[widget_key] = list(dict.fromkeys(list(base) + labels))
+        st.caption(pending["note"])
+
+    with st.form(f"reuse_{wkey}"):
+        st.caption(f"Recorded against **{dev_id}** in the gains store.")
+        picked_from = st.multiselect(
+            "Built out of — user projects", list(project_opts),
+            default=_own_default(f"rf_{wkey}", from_projects, project_opts),
+            key=f"rf_{wkey}",
+            help="The user projects whose work this was built out of. Each one also counts "
+                 "toward 'built out of real user projects' on the Gains page.",
+        )
+        picked_parents = st.multiselect(
+            "Grew out of — another tool or special project", list(parent_opts),
+            default=_labels_for(from_parents, parent_opts), key=f"rp_{wkey}",
+            help="Names the parent this one came out of. This is what draws the Lineage "
+                 "tree, and it also counts as proof the parent is in use.",
+        )
+        picked_outputs = st.multiselect(
+            "…and which of those is this an OUTPUT of, rather than an evolution of?",
+            list(parent_opts), default=_labels_for(already_output, parent_opts),
+            key=f"ro_{wkey}",
+            help="Leave empty when this development REPLACED its parent (the parent is "
+                 "usually retired afterwards) — that's an evolution, the lineage tree's "
+                 "default. Tick a parent here when it produced this one and carries on "
+                 "itself, like the variant-highlighter-skill producing the Dataset "
+                 "Browser. The tree draws the two with different arrows. Anything "
+                 "picked here that isn't picked above is ignored.",
+        )
+        copy_clicked = st.form_submit_button(
+            "⤵️ Copy the parent's facts into this row")
+        st.caption("Merges what the parent this one EVOLVED from was built out of and "
+                   "benefits into the lists here (added to what's already picked, never "
+                   "replacing it), and copies its Delivered status — and who to, if it "
+                   "said — straight onto this row once you save, no extra confirmation. A "
+                   "one-off snapshot, not a live link, so re-click it if the parent "
+                   "changes later. A parent ticked as an output just above is skipped: it "
+                   "carries on itself, so its facts stay its own.")
+        carry = st.session_state.get(carry_key)
+        picked_serves = st.multiselect(
+            "Benefits — user projects that build on it", list(project_opts),
+            default=_own_default(f"rs_{wkey}", serves, project_opts),
+            key=f"rs_{wkey}",
+            help="Listing even one here is enough to move this development out of "
+                 "'Potential' on the Gains page.",
+        )
+        constant = st.checkbox(
+            "Constant use — used daily / by everyone, not tied to countable projects",
+            value=bool(reuse_row["User projects served (n)"] == "Constant use"),
+            key=f"rc_{wkey}",
+        )
+        current_collab = _clean(row.get(kd.GAIN_COLLAB_COL))
+        collab_level = st.selectbox(
+            "Collaboration level (within ADA)", kd.GAIN_COLLAB_LEVELS,
+            index=kd.GAIN_COLLAB_LEVELS.index(current_collab)
+                if current_collab in kd.GAIN_COLLAB_LEVELS else 0,
+            key=f"cl_{wkey}", format_func=lambda s: s or "(mostly mine)",
+            help="How this development's WORK WAS SPLIT between ADA teammates -- did a "
+                 "colleague in ADA do a large share of it, or was it mostly your own? "
+                 "This is a different question from the \"Facility use / collaboration\" "
+                 "audience flag (edited on the Gains & Outputs page), which only marks "
+                 "whether an EXTERNAL facility or collaborator benefited at all -- not "
+                 "about teammates, and not about how the work itself was divided.",
+        )
+        saved = st.form_submit_button("💾 Save reuse & lineage")
+        if copy_clicked:
+            evolved = [parent_opts.get(p, p) for p in picked_parents
+                       if p not in picked_outputs]
+            if not evolved:
+                st.warning("Nothing to copy from — pick a parent under \"Grew out of\" "
+                           "first, and leave it unticked as an output.")
+            else:
+                facts = _parent_carryover(evolved, overview, sheets["Reuse"],
+                                          tools_df, goals_df)
+                from_whom = ", ".join(facts["names"])
+                found = []
+                if facts["projects"]:
+                    found.append(f"{len(facts['projects'])} built-out-of project(s)")
+                if facts["serves"]:
+                    found.append(f"{len(facts['serves'])} benefiting project(s)")
+                if facts["delivered"]:
+                    found.append("Delivered")
+                if not found:
+                    st.info(f"**{from_whom}** has nothing recorded to carry over yet — no "
+                            "user projects on either side, and not marked Delivered.")
                     st.session_state.pop(carry_key, None)
-                    st.success(f"Saved to gains.xlsx.{note} Reloading...")
-                    st.rerun()
+                else:
+                    st.session_state[prefill_key] = {
+                        "projects": facts["projects"], "serves": facts["serves"],
+                        "note": f"Copied from **{from_whom}**: {', '.join(found)}. "
+                                "Review the lists below, then save.",
+                    }
+                    if facts["delivered"]:
+                        st.session_state[carry_key] = {"delivered_to": facts["delivered_to"],
+                                                        "from_whom": from_whom}
+                    else:
+                        st.session_state.pop(carry_key, None)
+                st.rerun()
+        if saved:
+            try:
+                _save_reuse(
+                    dev_id,
+                    [project_opts.get(p, p) for p in picked_from],
+                    [parent_opts.get(p, p) for p in picked_parents],
+                    [project_opts.get(p, p) for p in picked_serves],
+                    constant,
+                    output_tokens={parent_opts.get(p, p) for p in picked_outputs},
+                    collab_level=collab_level,
+                )
+            except PermissionError:
+                st.error(_LOCKED_MSG)
+            else:
+                note = ""
+                if carry:
+                    try:
+                        written = _save_delivered(name, carry["delivered_to"],
+                                                  tools_df, goals_df)
+                    except PermissionError:
+                        note = (" Couldn't copy over Delivered, though — tools.xlsx / "
+                                "Special_Projects_Ratings.xlsx is open in Excel (or locked "
+                                "by OneDrive). Close it and click \"Copy the parent's "
+                                "facts\" again.")
+                    else:
+                        note = (f" Marked Delivered in {written}, from {carry['from_whom']}."
+                                if written else
+                                f" Couldn't copy over Delivered — \"{name}\" has no row "
+                                "in tools.xlsx or Special_Projects_Ratings.xlsx.")
+                st.session_state.pop(carry_key, None)
+                st.success(f"Saved to gains.xlsx.{note} Reloading...")
+                # Close the panel so a successful save is unambiguous -- same shape as
+                # render_goal_editor's own toggle (see its comment, and the one above this
+                # function's own toggle instantiation, for why this can't just assign
+                # toggle_key directly here).
+                st.session_state[f"_close_{toggle_key}"] = True
+                st.rerun()
 
 
 # --- The Gains page's own grid and tables --------------------------------------------------
@@ -601,6 +685,14 @@ def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
     development ids (the Gains & Outputs page's retired/dormant split calling this twice), and
     saving still writes back against the FULL Overview sheet, matched by ID -- rows this call
     doesn't show are never touched. `widget_key_suffix` keeps the two calls' widget keys apart.
+
+    Also carries "Collaboration level" (kd.GAIN_COLLAB_COL) alongside Output level -- how this
+    development's work was split WITHIN THE ADA TEAM (your own share vs. a colleague's), a
+    graded fixed-vocabulary tag (kd.GAIN_COLLAB_LEVELS) that is a completely different question
+    from the "Facility use / collaboration" boolean flag above it (that one's about an EXTERNAL
+    facility/collaborator, not an ADA teammate). Same selectbox shape as Output level's own
+    column, but a FIXED options list rather than one derived from what's already on the sheet --
+    there is no reason for a 4th grade to ever exist here.
     """
     overview_full = sheets["Overview"]
     overview = overview_full[overview_full["ID"].isin(row_ids)].reset_index(drop=True) \
@@ -611,6 +703,7 @@ def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
     for flag in flags:
         display[flag] = [_clean(v).lower() == "x" for v in overview.get(flag, "")]
     display["Output level"] = [_clean(v) for v in overview["Output level"]]
+    display[kd.GAIN_COLLAB_COL] = [_clean(v) for v in overview.get(kd.GAIN_COLLAB_COL, "")]
 
     # Same row-identity-keying fix as render_gain_toggles' own key: st.data_editor tracks
     # edits by row POSITION, not ID, so a key that stays put while the shown row set shifts
@@ -626,6 +719,12 @@ def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
             **{f: st.column_config.CheckboxColumn(f, width="small") for f in flags},
             "Output level": st.column_config.SelectboxColumn(
                 "Output level", options=output_levels, width="small"),
+            kd.GAIN_COLLAB_COL: st.column_config.SelectboxColumn(
+                "Collaboration (ADA)", options=kd.GAIN_COLLAB_LEVELS, width="small",
+                help="How the work was split BETWEEN ADA TEAMMATES -- blank = mostly your own "
+                     "work. A different question from the \"Facility use / collaboration\" "
+                     "flag to its left, which is about an external facility/collaborator, not "
+                     "a teammate."),
         },
     )
     if st.button("💾 Save audience & outputs", key=f"save_audience_toggles{widget_key_suffix}"):
@@ -640,6 +739,10 @@ def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
         for i, dev_id in enumerate(overview["ID"]):
             output_col[pos_by_id[dev_id]] = _clean(edited["Output level"].iloc[i])
         out["Output level"] = output_col
+        collab_col = out[kd.GAIN_COLLAB_COL].astype(object).tolist()
+        for i, dev_id in enumerate(overview["ID"]):
+            collab_col[pos_by_id[dev_id]] = _clean(edited[kd.GAIN_COLLAB_COL].iloc[i])
+        out[kd.GAIN_COLLAB_COL] = collab_col
         sheets["Overview"] = out
         try:
             kd.save_gains_sheets(sheets)

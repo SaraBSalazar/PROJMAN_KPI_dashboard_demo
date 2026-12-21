@@ -197,6 +197,16 @@ def render_tool_editor(tools_df, row):
                         st.error("Couldn't save — tools.xlsx is open in Excel (or locked by "
                                  "OneDrive). Close it and save again.")
                     else:
+                        if clean_name != current:
+                            try:
+                                kge.rename_development(current, clean_name)
+                            except PermissionError:
+                                st.session_state["gains_rename_warning"] = (
+                                    f"Tool saved, but couldn't rename \"{current}\" to "
+                                    f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
+                                    "locked by OneDrive). Close it, then re-save this tool's "
+                                    "name once more so its gains-store row follows."
+                                )
                         # The grid below caches its own edits against the old values.
                         st.session_state.pop("tools_editor", None)
                         st.success("Saved to tools.xlsx. Reloading...")
@@ -217,6 +227,19 @@ except PermissionError:
     st.error("Couldn't read tools.xlsx — it's open in Excel (or locked by OneDrive). "
              "Close it and refresh this page.")
     st.stop()
+
+gains_rename_warning = st.session_state.pop("gains_rename_warning", None)
+if gains_rename_warning:
+    st.warning(gains_rename_warning, icon="⚠️")
+tools_deleted_warning = st.session_state.pop("tools_deleted_warning", None)
+if tools_deleted_warning:
+    st.warning(
+        "Removed from tools.xlsx: " + ", ".join(tools_deleted_warning)
+        + ". Their gains-store row(s), if any, were left exactly as they were -- deleting a "
+        "tool here doesn't touch gains.xlsx one way or the other. Go to **Gains & Outputs** "
+        "if you want to decide what happens to that history.",
+        icon="⚠️",
+    )
 
 if not len(tools_df):
     st.info("tools.xlsx has no rows yet — add your first tool below.")
@@ -319,9 +342,31 @@ else:
         # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet -- give
         # it one right away, same as every pre-existing tool now has (see pages/9_Data_Health.py's
         # backfill), so this gap can't reopen one new tool at a time.
-        old_names = set(tools_df["Name"].astype(str).str.strip())
+        #
+        # Genuinely new vs. a renamed existing row vs. a deleted one all come from the grid's
+        # OWN edited_rows/added_rows/deleted_rows (st.session_state["tools_editor"]), not from
+        # diffing Name sets before/after -- a before/after diff can't tell a rename apart from a
+        # brand-new tool that happens to share no name with anything on the sheet, and treating
+        # a rename as "new" gave the same development a second, blank gains.xlsx row under its
+        # new name while the first sat orphaned under the old one (see
+        # kge.rename_development's own docstring).
+        editor_state = st.session_state.get("tools_editor", {})
+        orig_names = tools_df["Name"].astype(str).str.strip()
+        renames = []
+        for pos, changes in (editor_state.get("edited_rows") or {}).items():
+            if "Name" not in changes or pos not in orig_names.index:
+                continue
+            old, new = orig_names.loc[pos], str(changes["Name"]).strip()
+            if old and new and old != new:
+                renames.append((old, new))
         new_names = [
-            n for n in edited["Name"].astype(str).str.strip() if n and n not in old_names
+            str((r or {}).get("Name", "")).strip()
+            for r in (editor_state.get("added_rows") or [])
+        ]
+        new_names = [n for n in new_names if n]
+        deleted_names = [
+            orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
+            if pos in orig_names.index and orig_names.loc[pos]
         ]
         try:
             kd.save_tools(edited)
@@ -329,6 +374,13 @@ else:
             st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
                      "Close it and click Save again; your edits are still in the table above.")
         else:
+            for old, new in renames:
+                try:
+                    kge.rename_development(old, new)
+                except PermissionError:
+                    st.warning(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
+                               "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
+                               "Rename it there by hand once it's closed.")
             for name in new_names:
                 try:
                     kge.add_development(name, "Tools", "", "", "")
@@ -336,5 +388,11 @@ else:
                     st.warning(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
                                "it's open in Excel (or locked by OneDrive). Add it from the "
                                "card's Reuse & lineage section once it's closed.")
+            # Deleting a tool here never touches gains.xlsx -- whether an orphaned gains-store
+            # row should then be removed or kept as history is the user's call, not a default
+            # to guess at (unlike a rename or a genuinely new row, both of which have one
+            # obviously-right thing to do).
+            if deleted_names:
+                st.session_state["tools_deleted_warning"] = deleted_names
             st.success("Saved. Reloading...")
             st.rerun()
