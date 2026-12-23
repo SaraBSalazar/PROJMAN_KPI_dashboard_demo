@@ -354,20 +354,43 @@ def occurrence_key(uid, local_start):
 
 def events_in_week(ics_text, week_start, settings=None):
     """The calendar's timed events for the Monday-start week, as dicts with `title`, `from`,
-    `to` (naive local) and `hours`, earliest first -- plus, separately, the titles of any
-    all-day events touching the week.
+    `to` (naive local) and `hours`, earliest first -- plus, separately, any all-day events
+    touching the week.
 
     All-day events are kept OUT of the drawn week on purpose: a birthday or a public holiday
     is not a seven-hour block of planned work, and drawing it as one would swamp the grid.
     They are named in a line underneath instead.
 
-    Returns (timed_events, all_day_titles)."""
+    Returns (timed_events, all_day_events). The second is one dict per (occurrence, day it
+    touches) -- {"uid", "title", "key", "day", "from", "to"} -- `day` being 0-6, Monday-first,
+    relative to week_start, the same convention planned_blocks uses, and `key` an
+    occurrence_key matching what a timed event gets. A multi-day all-day event (DTEND is
+    EXCLUSIVE, so a span of Mon-Wed touches Mon and Tue, not Wed) produces one entry PER DAY
+    it touches inside the week, not one entry per event -- a recurring all-day event landing
+    on two different days in the same week is genuinely two rows here. A caller that wants
+    one title per event rather than per day needs to de-duplicate by title itself (see the
+    Time Tracker's own caption, which does exactly that).
+
+    This parses `ics_text` on every call -- fine for the common single-week case, but a caller
+    that needs several weeks off the SAME calendar download (the Planner's month view, which
+    asks for one week per grid row) should call parse_calendar(ics_text) itself ONCE and pass
+    the result to events_in_week_for below instead, rather than re-parsing the whole calendar
+    once per week."""
+    return events_in_week_for(parse_calendar(ics_text), week_start, settings)
+
+
+def events_in_week_for(raw, week_start, settings=None):
+    """Same contract as events_in_week (see its own docstring for the return shape), but takes
+    an ALREADY-PARSED event list -- parse_calendar's own return -- instead of raw ics text.
+    events_in_week is just this with that parse step folded in, for the common case of only
+    ever needing one week; call this one directly when several weeks are wanted off a single
+    calendar download, so the (potentially large) ics text is parsed exactly once rather than
+    once per week."""
     settings = settings or load_settings()
     week_start = datetime.combine(_as_date(week_start), time.min)
     week_end = week_start + timedelta(7)
     me = (settings.get("email") or "").strip().lower()
 
-    raw = parse_calendar(ics_text)
     # An edited single occurrence arrives as its own VEVENT carrying RECURRENCE-ID; it
     # REPLACES the generated instance rather than joining it, or the meeting shows twice.
     overrides = {(e["uid"], _to_local_naive(e["recurrence_id"]))
@@ -388,7 +411,31 @@ def events_in_week(ics_text, week_start, settings=None):
             if event["rrule"] and (event["uid"], local_start) in overrides:
                 continue
             if event["all_day"]:
-                all_day.append(event["title"] or "(no title)")
+                title = event["title"] or "(no title)"
+                key = occurrence_key(event["uid"], local_start)
+                day = max(local_start, week_start)
+                stop = min(local_end, week_end)
+                if stop <= day:
+                    # A zero-length all-day event (DTEND == DTSTART -- some exporters emit
+                    # these for malformed or imported entries) would otherwise vanish from
+                    # the week entirely: the day..stop walk below needs stop > day to run at
+                    # all. _instances already guarantees a MISSING DTEND defaults to
+                    # start + 1 day (see its own comment), so this is the one shape left that
+                    # reaches here with none. `day` is already clamped inside
+                    # [week_start, week_end) by the window check above (local_end <= week_start
+                    # or local_start >= week_end already continued past this event otherwise),
+                    # so giving it one day here cannot invent a day outside the week. A genuine
+                    # multi-day span is completely unaffected -- it already has stop > day and
+                    # never reaches this branch, so a Mon->Wed span still touches only Mon/Tue.
+                    stop = day + timedelta(1)
+                while day < stop:
+                    day_idx = (day - week_start).days
+                    if 0 <= day_idx <= 6:
+                        all_day.append({
+                            "uid": event["uid"], "title": title, "key": key,
+                            "day": day_idx, "from": local_start, "to": local_end,
+                        })
+                    day += timedelta(1)
                 continue
             timed.append({
                 "uid": event["uid"], "title": event["title"] or "(no title)",
@@ -398,7 +445,8 @@ def events_in_week(ics_text, week_start, settings=None):
             })
 
     timed.sort(key=lambda e: (e["from"], e["title"]))
-    return timed, sorted(dict.fromkeys(all_day))
+    all_day.sort(key=lambda e: (e["day"], e["title"]))
+    return timed, all_day
 
 
 def _as_date(value):

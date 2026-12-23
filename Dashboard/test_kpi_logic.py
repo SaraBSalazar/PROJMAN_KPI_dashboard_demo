@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import kpi_activity as ka
 import kpi_charts as kc
@@ -1428,6 +1428,17 @@ def test_calendar_selection():
         "calendar_selection: an empty dict resolves to no selection",
         kc.calendar_selection({}), None))
 
+    # A "planner"-tagged point is the Planner page's own block -- it must resolve, same as
+    # "tracked", now that fig_week_calendar can draw either kind.
+    results.append(check(
+        "calendar_selection: a well-formed planner point resolves to ('planner', id)",
+        kc.calendar_selection(event_with_customdata(["planner", "pb7"])),
+        ("planner", "pb7")))
+    results.append(check(
+        "calendar_selection: customdata with an unknown kind resolves to no selection",
+        kc.calendar_selection(event_with_customdata(["bogus", "e42"])),
+        None))
+
     return results
 
 
@@ -1480,6 +1491,874 @@ def test_fig_week_calendar():
     results.append(check(
         "fig_week_calendar: an empty week still returns a figure with no traces",
         len(empty_fig.data), 0))
+
+    # kind="planner": every drawn bar's own customdata is tagged "planner" instead of the
+    # default "tracked", so a click on a Planner-drawn block resolves through the same
+    # calendar_selection() whitelist as a Time Tracker block.
+    fig_planner = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                       kind="planner")
+    planner_tags = {cd[0] for trace in fig_planner.data for cd in trace.customdata}
+    results.append(check(
+        "fig_week_calendar: kind='planner' tags every bar's customdata as 'planner'",
+        planner_tags, {"planner"}))
+
+    # show_title=False: a caller drawing its own heading (the Planner's week view) suppresses
+    # the in-figure title+subtitle entirely and shrinks the top margin to just what the day
+    # headers need (MARGIN_TOP_NO_TITLE), instead of the title-sized MARGIN_TOP.
+    fig_no_title = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                        show_title=False)
+    results.append(check(
+        "fig_week_calendar: show_title=False draws no title text",
+        fig_no_title.layout.title.text, ""))
+    results.append(check(
+        "fig_week_calendar: show_title=False draws no subtitle either",
+        fig_no_title.layout.title.subtitle.text, None))
+    results.append(check(
+        "fig_week_calendar: show_title=False shrinks margin.t to MARGIN_TOP_NO_TITLE",
+        fig_no_title.layout.margin.t, kc.MARGIN_TOP_NO_TITLE))
+    results.append(check(
+        "fig_week_calendar: show_title default (True) keeps the title and MARGIN_TOP",
+        (fig.layout.title.text != "", fig.layout.margin.t), (True, kc.MARGIN_TOP)))
+
+    # The empty-week placeholder respects show_title too -- no title there either, and a
+    # smaller top margin than the title-case placeholder since there are no day headers to
+    # reserve room for (the axes are hidden in this branch regardless).
+    empty_no_title = kc.fig_week_calendar(
+        kd.pack_lanes(pd.DataFrame(columns=segments.columns)), "2026-12-07", show_title=False)
+    results.append(check(
+        "fig_week_calendar: the empty-week placeholder also suppresses the title when asked",
+        empty_no_title.layout.title.text, ""))
+    results.append(check(
+        "fig_week_calendar: the empty-week placeholder's margin.t shrinks too",
+        empty_no_title.layout.margin.t < empty_fig.layout.margin.t, True))
+
+    # kind="planner": the day header counts a meeting's own hours too -- the Planner's week
+    # view wants "already spoken for", not "tracked". kind="tracked" (the Time Tracker's own
+    # calls, untouched) must keep ignoring them -- this is the acceptance test for that.
+    meeting_only = [{"day": 2, "start_min": 9 * 60, "end_min": 10 * 60 + 30, "hours": 1.5,
+                     "title": "Team sync"}]
+    fig_tracked_meeting = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                               planned=meeting_only, kind="tracked")
+    fig_planner_meeting = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                               planned=meeting_only, kind="planner")
+    results.append(check(
+        "fig_week_calendar: kind='tracked' leaves a meeting-only day's header at '—'",
+        fig_tracked_meeting.layout.xaxis.ticktext[2].endswith(">—</span>"), True))
+    results.append(check(
+        "fig_week_calendar: kind='planner' counts a meeting's hours into a day header even "
+        "with no planner block of its own that day",
+        "1h30min" in fig_planner_meeting.layout.xaxis.ticktext[2], True))
+
+    # A day carrying BOTH a segment and a meeting sums the two -- kind='planner' only.
+    meeting_same_day = [{"day": 0, "start_min": 11 * 60, "end_min": 12 * 60 + 30, "hours": 1.5,
+                         "title": "Team sync"}]
+    fig_planner_both = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                            planned=meeting_same_day, kind="planner")
+    fig_tracked_both = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                            planned=meeting_same_day, kind="tracked")
+    results.append(check(
+        "fig_week_calendar: kind='planner' sums a day's own segment and meeting hours together",
+        "2h30min" in fig_planner_both.layout.xaxis.ticktext[0], True))
+    results.append(check(
+        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) leaves that same day's header at "
+        "just its own segment hours, the meeting excluded",
+        "2h30min" not in fig_tracked_both.layout.xaxis.ticktext[0]
+        and "1h</span>" in fig_tracked_both.layout.xaxis.ticktext[0], True))
+
+    # kind="planner" + show_title=True (unreachable from today's UI -- the Planner always
+    # passes show_title=False -- but the populated subtitle has to be correct regardless of
+    # who calls it): the subtitle must say "planned", never "tracked", and must not double-
+    # count a calendar block's hours (once into the day-header total via day_totals, again
+    # by summing the whole `planned` list unconditionally the way the kind="tracked" branch
+    # does).
+    fig_planner_titled = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                              planned=meeting_same_day, kind="planner",
+                                              show_title=True)
+    planner_subtitle = fig_planner_titled.layout.title.subtitle.text
+    results.append(check(
+        "fig_week_calendar: kind='planner' + show_title=True never says 'tracked'",
+        "tracked" in planner_subtitle, False))
+    results.append(check(
+        "fig_week_calendar: kind='planner' subtitle leads with the blocks' own hours "
+        "(segments), not the day-header total that already folds the meeting in",
+        f"{kd.format_hm(float(segments['hours'].sum()))} planned" in planner_subtitle, True))
+    results.append(check(
+        "fig_week_calendar: kind='planner' subtitle names the calendar's own hours once, "
+        "not added a second time on top of an already-combined total",
+        planner_subtitle.count("1h30min"), 1))
+    results.append(check(
+        "fig_week_calendar: kind='planner' subtitle names the calendar hours as 'from your "
+        "calendar', in planner vocabulary",
+        "from your calendar" in planner_subtitle, True))
+    # The kind="tracked" subtitle (the only path this used to run through) must be completely
+    # unchanged by any of the above -- re-assert its exact pre-existing shape.
+    tracked_subtitle = fig.layout.title.subtitle.text
+    results.append(check(
+        "fig_week_calendar: kind='tracked' (default) subtitle is untouched -- still "
+        "'X tracked · N entries', no 'planned' block count language",
+        ("tracked" in tracked_subtitle, "entries" in tracked_subtitle), (True, True)))
+
+    return results
+
+
+# --- the planned wash, now carrying two kinds -----------------------------------------------
+# The grey wash behind the tracked blocks draws the work calendar's own events AND the
+# Planner's own timed blocks, from ONE list, told apart by an optional "kind" on each block.
+# Three things have to hold: a block that doesn't say is still read as a calendar event (that
+# is every block kpi_calendar.planned_blocks has ever produced), the two kinds are visibly
+# distinct, and -- the reason they share a list at all -- they lane-pack AGAINST each other.
+
+def _wash(day, h0, h1, title, kind=None):
+    b = {"day": day, "start_min": h0 * 60, "end_min": h1 * 60,
+         "hours": h1 - h0, "title": title}
+    if kind is not None:
+        b["kind"] = kind
+    return b
+
+
+def _wash_shapes(fig):
+    """Only the wash's own rects -- fig_week_calendar also adds day-separator line shapes."""
+    return [sh for sh in fig.layout.shapes if sh.type == "rect"]
+
+
+def test_planned_wash_kinds():
+    results = []
+
+    results.append(check(
+        "_planned_kind: a block with no 'kind' key reads as 'calendar'",
+        kc._planned_kind(_wash(0, 9, 10, "x")), "calendar"))
+    results.append(check(
+        "_planned_kind: an explicit kind is read back verbatim",
+        kc._planned_kind(_wash(0, 9, 10, "x", kind="planner")), "planner"))
+    results.append(check(
+        "_planned_kind: None is as safe as a block with no 'kind' key",
+        kc._planned_kind(None), "calendar"))
+    results.append(check(
+        "_planned_kinds: no wash at all contributes no swatch",
+        kc._planned_kinds([]), set()))
+    results.append(check(
+        "_planned_kinds: a block with no 'kind' reads as a calendar event",
+        kc._planned_kinds([_wash(0, 9, 10, "Group meeting")]), {"calendar"}))
+    results.append(check(
+        "_planned_kinds: a mixed list reports both",
+        kc._planned_kinds([_wash(0, 9, 10, "Group meeting"),
+                           _wash(1, 9, 10, "Write-up", kind="planner")]),
+        {"calendar", "planner"}))
+    results.append(check(
+        "_planned_kinds: an unknown kind is reported as itself, not silently folded away",
+        kc._planned_kinds([_wash(0, 9, 10, "x", kind="something-else")]), {"something-else"}))
+
+    segments = _tiny_segments()
+    mixed = [_wash(0, 14, 15, "Group meeting"),
+             _wash(0, 16, 17, "Write the report", kind="planner")]
+    fig = kc.fig_week_calendar(segments, "2026-12-07", color_by="category", planned=mixed)
+    shapes = _wash_shapes(fig)
+    results.append(check(
+        "wash: one shape per planned block, whatever its kind",
+        len(shapes), 2))
+
+    # ONE swatch per kind -- not one for the whole layer (which is what showlegend=(i == 0)
+    # gave when the wash only ever drew calendar events, so whichever kind happened to be
+    # drawn first would have named both).
+    named = [(sh.name, sh.legendgroup) for sh in shapes if sh.showlegend]
+    results.append(check(
+        "wash: exactly one legend swatch per kind, each in its own legendgroup",
+        sorted(named),
+        sorted([("Planned (calendar)", "__planned_calendar__"),
+                ("Planned (your plan)", "__planned_planner__")])))
+    results.append(check(
+        "wash: the calendar's swatch still sorts ahead of the planner's",
+        [sh.legendrank for sh in shapes if sh.showlegend], [500, 501]))
+
+    # A second block of a kind already in the legend joins silently rather than adding a
+    # duplicate swatch.
+    two_each = mixed + [_wash(1, 14, 15, "Another meeting"),
+                        _wash(1, 16, 17, "More writing", kind="planner")]
+    fig_two = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                   planned=two_each)
+    results.append(check(
+        "wash: four blocks of two kinds still draw only two swatches",
+        sum(1 for sh in _wash_shapes(fig_two) if sh.showlegend), 2))
+
+    # Told apart by FILL and EDGE, not by two low-opacity greys.
+    cal_sh = next(sh for sh in shapes if sh.name == "Planned (calendar)")
+    plan_sh = next(sh for sh in shapes if sh.name == "Planned (your plan)")
+    results.append(check(
+        "wash: the two kinds do not share a fill",
+        cal_sh.fillcolor != plan_sh.fillcolor, True))
+    results.append(check(
+        "wash: the calendar's edge stays solid",
+        cal_sh.line.dash, "solid"))
+    results.append(check(
+        "wash: a planner block's edge is dashed",
+        plan_sh.line.dash, kc.PLANNER_EDGE_DASH))
+    results.append(check(
+        "wash: a planner block's label takes the accent ink, not the calendar's grey",
+        (plan_sh.label.font.color, cal_sh.label.font.color),
+        (kc.TL_ACCENT, kc.TL_INK_SECONDARY)))
+
+    # A block with no "kind" at all -- every block kpi_calendar.planned_blocks produces --
+    # must still be styled and named as a calendar event, and so must an unknown one.
+    for label, blocks in (("no 'kind' key", [_wash(0, 14, 15, "Group meeting")]),
+                          ("an unknown kind", [_wash(0, 14, 15, "?", kind="mystery")])):
+        only = _wash_shapes(kc.fig_week_calendar(segments, "2026-12-07",
+                                                 color_by="category", planned=blocks))[0]
+        results.append(check(
+            f"wash: {label} falls back to the calendar's own styling",
+            (only.fillcolor, only.line.dash), (cal_sh.fillcolor, "solid")))
+
+    # The whole reason the two kinds share ONE list rather than taking a parameter each: a
+    # planner block and a meeting at the same hour have to lane-pack against each other, or
+    # they paint over one another.
+    clash = [_wash(2, 10, 11, "Group meeting"),
+             _wash(2, 10, 11, "Write the report", kind="planner")]
+    packed = kd.pack_lanes(pd.DataFrame(clash))
+    results.append(check(
+        "wash: a planner block and a meeting at the same hour take different lanes",
+        (sorted(packed["lane"]), list(packed["lanes"])), ([0, 1], [2, 2])))
+    clash_shapes = _wash_shapes(kc.fig_week_calendar(segments, "2026-12-07",
+                                                    color_by="category", planned=clash))
+    results.append(check(
+        "wash: and so are drawn side by side, not stacked on the same x",
+        clash_shapes[0].x0 != clash_shapes[1].x0, True))
+
+    # A list mixing an unlabelled block (what kpi_calendar.planned_blocks produces) with an
+    # explicitly-tagged planner one is the case that caught the nan bug: pandas fills the
+    # missing "kind" with NaN, and `nan or ""` is the nan itself, so the fallback has to be
+    # pd.isna rather than truthiness or those blocks group under a literal "nan".
+    results.append(check(
+        "wash: an unlabelled block in a MIXED list still groups as 'calendar', not 'nan'",
+        sorted(sh.legendgroup for sh in shapes),
+        ["__planned_calendar__", "__planned_planner__"]))
+    both_spellings = [_wash(0, 14, 15, "Group meeting"),
+                      _wash(1, 14, 15, "Another meeting", kind="calendar"),
+                      _wash(2, 14, 15, "Write the report", kind="planner")]
+    results.append(check(
+        "wash: an unlabelled block and an explicit kind='calendar' one share ONE swatch",
+        sorted(sh.name for sh in _wash_shapes(
+            kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                 planned=both_spellings)) if sh.showlegend),
+        ["Planned (calendar)", "Planned (your plan)"]))
+
+    # showlegend has to count SWATCHES, not "is there a wash at all". With one tracked colour
+    # group this made no difference (1 + 1 and 1 + True both clear the > 1 bar, and HEAD drew
+    # the legend here too) -- the case it changes is a week with NO tracked blocks at all,
+    # where the wash is the only thing on screen and used to count as a single item.
+    one_group = _tiny_segments().iloc[:1]
+    results.append(check(
+        "wash: one colour group plus a wash draws the legend, as it always has",
+        kc.fig_week_calendar(one_group, "2026-12-07", color_by="category",
+                             planned=[_wash(0, 14, 15, "Group meeting")]).layout.showlegend,
+        True))
+    empty = _tiny_segments().iloc[:0]
+    results.append(check(
+        "wash: nothing tracked and BOTH wash kinds on screen earns a legend",
+        kc.fig_week_calendar(empty, "2026-12-07", color_by="category",
+                             planned=mixed).layout.showlegend, True))
+    results.append(check(
+        "wash: nothing tracked and only one wash kind does not",
+        kc.fig_week_calendar(empty, "2026-12-07", color_by="category",
+                             planned=[_wash(0, 14, 15, "Group meeting")]).layout.showlegend,
+        False))
+
+    # kind="planner" day-total: a MIXED planned list (both kinds, per fig_week_calendar's own
+    # contract) must count a "calendar"-kind block's hours into the day header, but SKIP a
+    # "planner"-kind one -- that one is already in `segments`, so adding it again here would
+    # double it. Day 0 already carries 1h of segment (_tiny_segments' e1); a 1h calendar event
+    # plus a 1h planner-kind block on the same day must total 2h, never 3h.
+    mixed_day0 = [_wash(0, 11, 12, "Group meeting"),
+                 _wash(0, 14, 15, "Planner block", kind="planner")]
+    fig_mixed_planner = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                             planned=mixed_day0, kind="planner")
+    results.append(check(
+        "fig_week_calendar: kind='planner' day header counts a calendar-kind block once and "
+        "skips a planner-kind one entirely (already counted via segments)",
+        fig_mixed_planner.layout.xaxis.ticktext[0].endswith("2h</span>"), True))
+    results.append(check(
+        "fig_week_calendar: kind='planner' day header does NOT double it to 3h",
+        "3h" in fig_mixed_planner.layout.xaxis.ticktext[0], False))
+    # kind="tracked" over the SAME mixed list must be completely unaffected -- it never adds
+    # any planned hours into day_totals regardless of kind (the whole block is gated on
+    # kind == "planner").
+    fig_mixed_tracked = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                                             planned=mixed_day0, kind="tracked")
+    results.append(check(
+        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) ignores the mixed planned list "
+        "entirely in its day header, same as before this fix",
+        fig_mixed_tracked.layout.xaxis.ticktext[0].endswith("1h</span>"), True))
+
+    return results
+
+
+# --- kc.fig_planner_month: the Planner's month grid ----------------------------------------
+# Three things decide what a month cell shows, and all three are pure: how the 6x7 grid is
+# padded out around a month that does not start on a Monday, how a day's five kinds of content
+# (her own TIMED blocks, her UNTIMED ones, task dates, a predicted end, calendar events) are
+# ordered into chips, and where the per-cell cap cuts that list. Each is tested on its own
+# here; the rendering itself (does a chip overflow its box, is the predicted mark telling apart
+# from a due mark) is a looking-at-pixels question and was checked by rendering.
+
+def test_month_grid_days():
+    results = []
+
+    # December 2026 starts on a TUESDAY -- one leading blank, 31 days, 5 rows.
+    dec = kc.month_grid_days("2026-12-01")
+    results.append(check("month_grid_days: Dec 2026 is 5 rows", len(dec), 5))
+    results.append(check("month_grid_days: Dec 2026 has 1 leading blank",
+                         dec[0].index(date(2026, 12, 1)), 1))
+    results.append(check("month_grid_days: Dec 2026's last row trails 3 blanks",
+                         dec[-1].count(None), 3))
+
+    # January 2027 starts on a FRIDAY -- four leading blanks, still 5 rows.
+    jan = kc.month_grid_days("2027-01-01")
+    results.append(check("month_grid_days: Jan 2027 is 5 rows", len(jan), 5))
+    results.append(check("month_grid_days: Jan 2027 has 4 leading blanks",
+                         jan[0][:4], [None] * 4))
+
+    # August 2027 starts on a SUNDAY -- the worst case: six leading blanks push a 31-day month
+    # into a SIXTH row, which is what the chart's own height has to be computed from.
+    aug = kc.month_grid_days("2027-08-01")
+    results.append(check("month_grid_days: a Sunday-start month needs 6 rows", len(aug), 6))
+    results.append(check("month_grid_days: a Sunday-start month has 6 leading blanks",
+                         aug[0][:6], [None] * 6))
+    results.append(check("month_grid_days: the 1st lands in the last column",
+                         aug[0][6], date(2027, 8, 1)))
+
+    # Every row is exactly seven slots, every real day appears exactly once and in order, and
+    # nothing from a neighbouring month leaks in.
+    flat = [d for row in aug for d in row]
+    real = [d for d in flat if d is not None]
+    results.append(check("month_grid_days: every row is 7 slots",
+                         {len(row) for row in aug}, {7}))
+    results.append(check("month_grid_days: holds the month's days once each, in order",
+                         real, [date(2027, 8, i) for i in range(1, 32)]))
+
+    # Any date INSIDE the month gives the same grid as the 1st -- planner_month_cells takes
+    # "any date inside that month" the same way, and the two must not disagree.
+    results.append(check("month_grid_days: a mid-month date gives the same grid",
+                         kc.month_grid_days("2027-01-19"), jan))
+
+    # A February with no padding at all on the left (2027-02-01 is a Monday).
+    feb = kc.month_grid_days(date(2027, 2, 1))
+    results.append(check("month_grid_days: a Monday-start month has no leading blank",
+                         feb[0][0], date(2027, 2, 1)))
+
+    return results
+
+
+def _cell(**kw):
+    base = {"date": date(2027, 1, 7), "timed_hours": 0.0, "block_count": 0, "untimed": []}
+    base.update(kw)
+    return base
+
+
+def _untimed(text, project="", special_project=""):
+    return {"id": "pb" + text[:2], "text": text, "project": project, "category": "",
+            "major_task": "", "tool": "", "special_project": special_project,
+            "sp_task_id": "", "done_entry_id": ""}
+
+
+def _timed_item(text, time, project="", special_project=""):
+    return {"id": "pb" + text[:2], "text": text, "time": time, "project": project,
+            "category": "", "major_task": "", "tool": "", "special_project": special_project,
+            "sp_task_id": "", "done_entry_id": ""}
+
+
+def _marker(kind, text, project="FT Motif Search"):
+    return {"date": date(2027, 1, 7), "kind": kind, "project": project,
+            "task_id": "" if kind == "predicted" else "t1", "text": text}
+
+
+def test_month_cell_chips():
+    results = []
+
+    # The order IS the drop priority: her own blocks -- TIMED and UNTIMED, neither outranking
+    # the other -- come first, then her task dates, then a project's predicted end, then other
+    # people's calendar events last. Fed in deliberately scrambled relative to that.
+    cell = _cell(untimed=[_untimed("draft the deck", special_project="FT Motif Search")],
+                timed=[_timed_item("read thesis", "10:00", special_project="FT Motif Search")])
+    markers = [_marker("due", "finish the draft"), _marker("predicted", "FT Motif Search"),
+               _marker("start", "begin the draft")]
+    chips = kc._month_cell_chips(cell, markers, ["Group meeting"])
+    results.append(check(
+        "_month_cell_chips: her timed block first, then untimed, then task dates, then "
+        "predicted end, then events",
+        [c["kind"] for c in chips],
+        ["timed", "untimed", "due", "start", "predicted", "event"]))
+    results.append(check(
+        "_month_cell_chips: a timed chip's own text carries its clock time",
+        chips[0]["text"], "10:00 read thesis"))
+    results.append(check(
+        "_month_cell_chips: a predicted chip is labelled with the PROJECT, not a task",
+        chips[4]["text"], "FT Motif Search"))
+    # Dues ahead of starts, in task_markers' own incoming order -- when the cap bites it is the
+    # kick-off that gets deferred, not the deadline.
+    results.append(check(
+        "_month_cell_chips: each task-date chip carries its own glyph",
+        [c["glyph"] for c in chips[2:4]],
+        [kc.MONTH_GLYPH_DUE, kc.MONTH_GLYPH_START]))
+    results.append(check(
+        "_month_cell_chips: neither a timed nor an untimed block carries a glyph (their own "
+        "fill is the mark)",
+        [chips[0]["glyph"], chips[1]["glyph"]], ["", ""]))
+    results.append(check(
+        "_month_cell_chips: a calendar event has no project, so it gets no project hue",
+        chips[5]["project"], ""))
+
+    # Hue follows the SPECIAL project when a block has one, else the plain project -- the same
+    # "special leads" priority _calendar_label uses for a week-calendar block's own face. Holds
+    # for a TIMED item exactly the same as an untimed one, since both go through the same
+    # _month_project_of.
+    both = kc._month_cell_chips(
+        _cell(untimed=[_untimed("a", project="ADAorg", special_project="FT Motif Search"),
+                       _untimed("b", project="ADAorg")],
+             timed=[_timed_item("c", "09:00", project="ADAorg", special_project="FT Motif Search")]),
+        [], [])
+    results.append(check("_month_cell_chips: special project wins the hue when both are set",
+                         [c["project"] for c in both], ["FT Motif Search", "FT Motif Search", "ADAorg"]))
+
+    # A day with only timed blocks (no untimed) still draws them, in the order they were given
+    # -- planner_month_cells itself is what sorts them chronologically before they get here.
+    timed_only = kc._month_cell_chips(
+        _cell(timed=[_timed_item("standup", "09:00"), _timed_item("retro", "16:00")]), [], [])
+    results.append(check(
+        "_month_cell_chips: a day with only timed blocks draws them, in the order given",
+        [c["text"] for c in timed_only], ["09:00 standup", "16:00 retro"]))
+
+    results.append(check("_month_cell_chips: a day with nothing on it has no chips",
+                         kc._month_cell_chips(_cell(), [], []), []))
+
+    # A day whose only content is the AGGREGATE timed total has no chips either -- the day's
+    # total timed load is drawn as a number, never as a chip, so it must not consume a chip row
+    # on its own; only an actual item in cell["timed"] does that (see the case just above).
+    results.append(check(
+        "_month_cell_chips: timed_hours/block_count alone (no timed items) produce no chip",
+        kc._month_cell_chips(_cell(timed_hours=2.5, block_count=1), [], []), []))
+
+    # A 'done' marker sits in the SAME tier as start/due (after untimed, before events) and
+    # carries its own glyph -- a done task reads as completed, not as a still-live due date.
+    done_chips = kc._month_cell_chips(_cell(), [_marker("due", "finish"), _marker("done", "wrap up")],
+                                      ["Group meeting"])
+    results.append(check(
+        "_month_cell_chips: a 'done' marker sits alongside start/due, ahead of events",
+        [c["kind"] for c in done_chips], ["due", "done", "event"]))
+    results.append(check(
+        "_month_cell_chips: a 'done' chip carries its own check-mark glyph",
+        done_chips[1]["glyph"], kc.MONTH_GLYPH_DONE))
+
+    return results
+
+
+def test_month_chip_cap():
+    results = []
+
+    chips = [{"kind": "untimed", "text": str(i), "glyph": "", "project": ""} for i in range(8)]
+
+    shown, dropped = kc._month_chip_cap(chips[:3], cap=4)
+    results.append(check("_month_chip_cap: under the cap, everything is shown",
+                         (len(shown), dropped), (3, 0)))
+
+    shown, dropped = kc._month_chip_cap(chips[:4], cap=4)
+    results.append(check("_month_chip_cap: exactly at the cap, nothing is deferred",
+                         (len(shown), dropped), (4, 0)))
+
+    # Over the cap, the last chip ROW is given up to the "+k more" line itself -- so 5 chips
+    # at a cap of 4 draws 3 and defers 2, not 4 and 1.
+    shown, dropped = kc._month_chip_cap(chips[:5], cap=4)
+    results.append(check("_month_chip_cap: over the cap, a row is given up to the '+k more'",
+                         (len(shown), dropped), (3, 2)))
+    shown, dropped = kc._month_chip_cap(chips, cap=4)
+    results.append(check("_month_chip_cap: shown + deferred always accounts for every chip",
+                         len(shown) + dropped, len(chips)))
+    results.append(check("_month_chip_cap: what is shown is the FRONT of the list",
+                         [c["text"] for c in shown], ["0", "1", "2"]))
+
+    # The two together are what makes the drop order real: a crowded day keeps her own untimed
+    # blocks and defers other people's calendar events, never the other way round.
+    crowded = kc._month_cell_chips(
+        _cell(untimed=[_untimed("mine 1"), _untimed("mine 2"), _untimed("mine 3")]),
+        [_marker("due", "a deadline")],
+        ["Group meeting", "Seminar"])
+    shown, dropped = kc._month_chip_cap(crowded)
+    results.append(check(
+        "chip cap: a crowded day keeps her own blocks and defers the calendar events",
+        ([c["kind"] for c in shown], dropped), (["untimed"] * 3, 3)))
+
+    # Same drop order holds when the three surviving blocks are a MIX of timed and untimed, not
+    # only untimed -- her timed blocks are no less "hers" than her untimed ones and must survive
+    # the cap the same way, ahead of her own task date and both calendar events.
+    mixed_crowded = kc._month_cell_chips(
+        _cell(untimed=[_untimed("mine 1"), _untimed("mine 2")],
+             timed=[_timed_item("standup", "09:00")]),
+        [_marker("due", "a deadline")],
+        ["Group meeting", "Seminar"])
+    shown, dropped = kc._month_chip_cap(mixed_crowded)
+    results.append(check(
+        "chip cap: a crowded day keeps a MIX of her timed and untimed blocks over the rest",
+        ([c["kind"] for c in shown], dropped), (["timed", "untimed", "untimed"], 3)))
+
+    return results
+
+
+def test_month_selection():
+    results = []
+
+    def event_with_customdata(customdata):
+        return {"selection": {"points": [{"customdata": customdata}]}}
+
+    results.append(check(
+        "month_selection: a well-formed month_day point resolves to that date",
+        kc.month_selection(event_with_customdata(["month_day", "2027-01-15"])),
+        date(2027, 1, 15)))
+
+    # The week calendar's own kinds must NOT resolve here -- month_selection is a sibling of
+    # calendar_selection, not a widening of it.
+    results.append(check(
+        "month_selection: a 'tracked' payload resolves to no selection",
+        kc.month_selection(event_with_customdata(["tracked", "e42"])), None))
+    results.append(check(
+        "month_selection: a 'planner' payload resolves to no selection",
+        kc.month_selection(event_with_customdata(["planner", "pb7"])), None))
+
+    # Strict ISO only: pandas would read a bare "2027" as 1 January, which is a guess, and a
+    # guess here opens the wrong day and whatever is planned lands on it.
+    results.append(check(
+        "month_selection: a bare year is not guessed at as 1 January",
+        kc.month_selection(event_with_customdata(["month_day", "2027"])), None))
+    results.append(check(
+        "month_selection: an unparseable date resolves to no selection",
+        kc.month_selection(event_with_customdata(["month_day", "not-a-date"])), None))
+    results.append(check(
+        "month_selection: an empty date resolves to no selection",
+        kc.month_selection(event_with_customdata(["month_day", ""])), None))
+    results.append(check(
+        "month_selection: missing customdata resolves to no selection",
+        kc.month_selection({"selection": {"points": [{}]}}), None))
+    results.append(check(
+        "month_selection: no points at all resolves to no selection",
+        kc.month_selection({"selection": {"points": []}}), None))
+    results.append(check(
+        "month_selection: a falsy event resolves to no selection", kc.month_selection(None), None))
+
+    return results
+
+
+def test_fig_planner_month():
+    results = []
+
+    # No planner blocks at all -- which is also the live state of the store today, so this is
+    # the shape the chart is first seen in rather than a contrived one.
+    cells = kd.planner_month_cells(None, "2027-01-01")
+    results.append(check("fig_planner_month: the fixture month has 31 day cells",
+                         len(cells), 31))
+
+    markers = [_marker("due", "finish the draft"), _marker("predicted", "FT Motif Search")]
+
+    # The empty case first, because it is the one anyone sees on day one: planner_blocks.csv
+    # starts out with no rows at all, and the grid still has to draw.
+    blank = kc.fig_planner_month(cells, [], "2027-01-01")
+    day_points = [t for t in blank.data if t.customdata is not None]
+    results.append(check("fig_planner_month: an empty month still draws one point per day",
+                         len(day_points[0].x), 31))
+    results.append(check("fig_planner_month: an empty month draws no legend swatches",
+                         blank.layout.showlegend, False))
+    results.append(check("fig_planner_month: the title names the month",
+                         blank.layout.title.text, "January 2027"))
+
+    fig = kc.fig_planner_month(cells, markers, "2027-01-01",
+                               events={"2027-01-07": ["Group meeting"]})
+    bar = [t for t in fig.data if t.customdata is not None][0]
+
+    # Every clickable point is a REAL day of the month, tagged for month_selection, and the
+    # padding cells contribute none of them.
+    kinds = {cd[0] for cd in bar.customdata}
+    results.append(check("fig_planner_month: every clickable point is tagged 'month_day'",
+                         kinds, {"month_day"}))
+    results.append(check("fig_planner_month: the clickable points are the month's own days",
+                         [cd[1] for cd in bar.customdata],
+                         [date(2027, 1, i).isoformat() for i in range(1, 32)]))
+
+    # A click on one of those points resolves back to the day it was drawn for -- the two
+    # halves of the contract, checked against each other rather than separately.
+    results.append(check(
+        "fig_planner_month: a point's own customdata round-trips through month_selection",
+        kc.month_selection({"selection": {"points": [{"customdata": list(bar.customdata[6])}]}}),
+        date(2027, 1, 7)))
+
+    # x spans Monday..Sunday and y spans exactly the rows the padding calculation asked for.
+    results.append(check("fig_planner_month: the x-range spans Monday..Sunday",
+                         list(fig.layout.xaxis.range), [-0.5, 6.5]))
+    results.append(check("fig_planner_month: the y-range is the row count, top-down",
+                         list(fig.layout.yaxis.range), [5, 0]))
+
+    # Padding cells are shapes with no label and no fill -- structurally incapable of
+    # reporting a click, which is the point.
+    padding = [s for s in fig.layout.shapes if s.fillcolor == "rgba(0,0,0,0)"
+               and s.label.text in (None, "")]
+    # Jan 2027 is 4 + 31 = exactly 35 slots, so it has four leading blanks and NO trailing one.
+    results.append(check("fig_planner_month: Jan 2027 draws its 4 leading blanks and no more",
+                         len(padding), 4))
+    # August 2027 is the other end of the same calculation -- a Sunday start pushes it to six
+    # rows, so it draws six leading blanks and five trailing ones.
+    aug = kc.fig_planner_month(kd.planner_month_cells(None, "2027-08-01"), [], "2027-08-01")
+    aug_padding = [s for s in aug.layout.shapes if s.fillcolor == "rgba(0,0,0,0)"
+                   and s.label.text in (None, "")]
+    results.append(check("fig_planner_month: a Sunday-start month draws 6 + 5 blanks",
+                         len(aug_padding), 11))
+    results.append(check("fig_planner_month: a six-row month is a row taller",
+                         aug.layout.height - fig.layout.height, kc.MONTH_CELL_PX))
+
+    # A day past the cap gets a "+k more" annotation rather than silently losing anything.
+    crowded_cells = [dict(c) for c in cells]
+    for cell in crowded_cells:
+        if cell["date"] == date(2027, 1, 7):
+            cell["untimed"] = [_untimed(f"block {i}") for i in range(6)]
+    crowded = kc.fig_planner_month(crowded_cells, markers, "2027-01-01")
+    more = [a for a in crowded.layout.annotations if str(a.text).startswith("+")]
+    # 1 predicted + 6 untimed + 1 due = 8 chips on that day; 3 are drawn and 5 deferred.
+    results.append(check("fig_planner_month: an over-capped day gets one '+k more' line",
+                         [a.text for a in more], ["+5 more"]))
+
+    # This same fixture is also the one place in this suite where THREE chips of the SAME
+    # legend key actually get drawn (the cap keeps her 3 highest-priority untimed blocks, all
+    # "untimed") -- the real test of "the rest join silently" the single-chip-per-group
+    # fixture above could not exercise.
+    untimed_shapes = [s for s in crowded.layout.shapes
+                      if s.label and s.label.text and s.legendgroup == "__month_untimed__"]
+    results.append(check(
+        "fig_planner_month: a crowded day draws 3 same-kind chips sharing ONE legendgroup",
+        len({s.legendgroup for s in untimed_shapes}), 1))
+    results.append(check(
+        "fig_planner_month: of those 3, exactly the FIRST carries showlegend=True",
+        [bool(s.showlegend) for s in untimed_shapes], [True, False, False]))
+
+    # Both accepted `events` shapes reach the same place, and events=None is fine.
+    as_list = kc.fig_planner_month(cells, markers, "2027-01-01",
+                                   events=[{"date": "2027-01-07", "title": "Group meeting"}])
+    event_chips = lambda f: sorted(s.label.text for s in f.layout.shapes
+                                   if s.label.text and s.label.text.startswith(kc.MONTH_GLYPH_EVENT))
+    results.append(check("fig_planner_month: a list of {date,title} draws the same event chip",
+                         event_chips(as_list), event_chips(fig)))
+    results.append(check("fig_planner_month: events=None simply draws no event chips",
+                         event_chips(kc.fig_planner_month(cells, markers, "2027-01-01")), []))
+
+    # --- legend: driven by the chip SHAPES themselves, not a parallel set of dummy Scatter
+    # traces -- a legend that LOOKS complete but toggles nothing was the exact bug this round
+    # fixed (see _add_planned_layer's own identical mechanism, already verified to toggle for
+    # real). One shape per legend key carries showlegend=True and the swatch's name/colour; the
+    # rest of that key's chips join its legendgroup silently, so a click on the ONE visible
+    # swatch hides every chip sharing the group -- across the WHOLE figure, not just one cell.
+    chip_shapes = [s for s in fig.layout.shapes if s.label and s.label.text]
+    results.append(check(
+        "fig_planner_month: no dummy legend-only trace remains -- fig.data is only the "
+        "clickable day trace",
+        len(fig.data), 1))
+    results.append(check(
+        "fig_planner_month: every drawn chip shape carries a legendgroup",
+        all(s.legendgroup for s in chip_shapes), True))
+    by_group = {}
+    for s in chip_shapes:
+        by_group.setdefault(s.legendgroup, []).append(s)
+    results.append(check(
+        "fig_planner_month: exactly one shape per legendgroup is showlegend=True -- the rest "
+        "join it silently rather than each claiming their own swatch",
+        {group: sum(1 for s in shapes if s.showlegend) for group, shapes in by_group.items()},
+        {group: 1 for group in by_group}))
+    # This fixture draws a due, a predicted end and an event chip -- three distinct legend
+    # groups, which is what makes the "exactly one true per group" check above non-trivial
+    # (a single-group fixture could pass it by accident).
+    results.append(check(
+        "fig_planner_month: this fixture actually exercises more than one legend group",
+        len(by_group) > 1, True))
+
+    # --- selected=: lives on the ONE clickable trace, as [index] or UNSET (never []) --------
+    # This trace draws one point per real day, in the SAME order the grid is walked (row-major,
+    # Monday-first) -- so index 6 is the 7th real day drawn, which is 2027-01-07 (there is no
+    # padding ahead of it this month -- Jan 2027 opens on a Friday, so day 1 is index 0's x/base
+    # position, not the array index; what matters here is that the list itself has 31 entries,
+    # one per actual day, and the 7th entry is the 7th).
+    no_sel = kc.fig_planner_month(cells, markers, "2027-01-01")
+    bar_none = [t for t in no_sel.data if t.customdata is not None][0]
+    results.append(check("fig_planner_month: selected=None leaves selectedpoints unset",
+                         bar_none.selectedpoints, None))
+
+    picked = kc.fig_planner_month(cells, markers, "2027-01-01", selected=date(2027, 1, 7))
+    bar_picked = [t for t in picked.data if t.customdata is not None][0]
+    jan7_index = [cd[1] for cd in bar_picked.customdata].index(date(2027, 1, 7).isoformat())
+    results.append(check(
+        "fig_planner_month: a selected date IN the month sets selectedpoints=[its own index]",
+        bar_picked.selectedpoints, (jan7_index,)))
+
+    # A date belonging to a DIFFERENT month (the ordinary case when paging) must leave
+    # selectedpoints UNSET -- never [] , which on the one clickable trace means "everything
+    # here is deliberately unselected" and dims the whole grid.
+    stale = kc.fig_planner_month(cells, markers, "2027-01-01", selected=date(2027, 2, 7))
+    bar_stale = [t for t in stale.data if t.customdata is not None][0]
+    results.append(check(
+        "fig_planner_month: a selected date NOT in this month leaves selectedpoints unset",
+        bar_stale.selectedpoints, None))
+
+    # --- the selection RING: the dim alone barely moves a pixel (the cell fill is a 5% tint,
+    # and the chips the eye actually reads are shapes that take no part in selection at all),
+    # so a selected day also gets a positive mark -- a layout shape identified here by its own
+    # distinguishing line width, not by position, since that is the one property nothing else
+    # on this chart shares.
+    def _ring_shapes(fig):
+        return [s for s in fig.layout.shapes if s.line.width == kc.MONTH_SELECTED_RING_WIDTH]
+
+    results.append(check(
+        "fig_planner_month: selected=None draws no selection ring at all",
+        len(_ring_shapes(no_sel)), 0))
+    results.append(check(
+        "fig_planner_month: a selected date IN the month draws exactly one ring",
+        len(_ring_shapes(picked)), 1))
+    results.append(check(
+        "fig_planner_month: the ring sits in TL_INK_PRIMARY, matching the week calendar's own",
+        _ring_shapes(picked)[0].line.color, kd.TL_INK_PRIMARY))
+    results.append(check(
+        "fig_planner_month: a stale out-of-month selection draws no ring either",
+        len(_ring_shapes(stale)), 0))
+
+    # A caller may hand over anything _as_date can read, not only a bare datetime.date.
+    as_timestamp = kc.fig_planner_month(cells, markers, "2027-01-01",
+                                        selected=pd.Timestamp("2027-01-07"))
+    bar_ts = [t for t in as_timestamp.data if t.customdata is not None][0]
+    results.append(check(
+        "fig_planner_month: selected= also accepts a pd.Timestamp, not only a bare date",
+        bar_ts.selectedpoints, (jan7_index,)))
+
+    # --- colors=: a supplied {project: hex} map wins; an absent name falls back ------------
+    def _chips_in_cell(fig, grid_month, target_date):
+        """Every chip SHAPE drawn in one specific day's own cell -- located by grid position
+        (row/col), not by parsing label text, so this doesn't accidentally pick up another
+        day's chip that happens to start with the same glyph."""
+        grid = kc.month_grid_days(grid_month)
+        row = col = None
+        for r, week in enumerate(grid):
+            for c, d in enumerate(week):
+                if d == target_date:
+                    row, col = r, c
+        half = kc.MONTH_CELL_WIDTH / 2
+        out = []
+        for s in fig.layout.shapes:
+            if not (s.label and s.label.text):
+                continue
+            same_col = round(float(s.x0) + half - kc.MONTH_CHIP_INSET) == col
+            same_row = row <= float(s.y0) < row + 1
+            if same_col and same_row:
+                out.append(s)
+        return out
+
+    # This function's own `markers` fixture is both for 2027-01-07, one predicted-end and one
+    # due, both "FT Motif Search". The DUE chip must take the mapped hex -- the PREDICTED one
+    # is deliberately exempt (it is drawn grey regardless of project, since it is DERIVED, not
+    # entered -- untouched by this prompt's scope fence), so it is excluded from this check.
+    mapped = {"FT Motif Search": "#ff00ff"}
+    with_map = kc.fig_planner_month(cells, markers, "2027-01-01", colors=mapped)
+    jan7_due_edges = {s.line.color for s in _chips_in_cell(with_map, "2027-01-01", date(2027, 1, 7))
+                      if s.label.text.startswith(kc.MONTH_GLYPH_DUE)}
+    results.append(check(
+        "fig_planner_month: colors= is honoured for the mapped project's due chip",
+        jan7_due_edges, {"#ff00ff"}))
+
+    # A SECOND project, present this month but absent from the map, must still render --
+    # falling back to the same TL_INK_SECONDARY every OTHER untracked-project chip already
+    # falls back to, rather than crashing or guessing a new hue. Placed on the same day
+    # (2027-01-07) as the two FT Motif Search chips, so one cell's own chips carry both.
+    other_markers = markers + [_marker("due", "a different project's deadline",
+                                       project="Some Other Project")]
+    with_fallback = kc.fig_planner_month(cells, other_markers, "2027-01-01", colors=mapped)
+    fallback_edges = {s.line.color
+                      for s in _chips_in_cell(with_fallback, "2027-01-01", date(2027, 1, 7))}
+    results.append(check(
+        "fig_planner_month: a project absent from colors= falls back rather than crashing",
+        fallback_edges, {"#ff00ff", kd.TL_INK_SECONDARY}))
+
+    # The default (colors=None) is unaffected -- every chip's own colour, not just the
+    # figure's shape, matches a call made with no `colors=` argument at all (the exact
+    # pre-existing behaviour this parameter must not disturb).
+    no_arg = kc.fig_planner_month(cells, markers, "2027-01-01")
+    explicit_none = kc.fig_planner_month(cells, markers, "2027-01-01", colors=None)
+    chip_edges_all = lambda f: [s.line.color for s in f.layout.shapes if s.label.text]
+    results.append(check(
+        "fig_planner_month: colors=None draws every chip in the same colour as no argument",
+        chip_edges_all(explicit_none), chip_edges_all(no_arg)))
+    results.append(check(
+        "_month_hue_map: still derives a hue per project name when colors= is not supplied",
+        "FT Motif Search" in kc._month_hue_map(cells, markers), True))
+
+    # A project appearing ONLY via a TIMED item (never an untimed one, never a task marker)
+    # must still get its own derived hue -- missing this was a real bug caught by rendering the
+    # real planner store: a timed block's project fell back to TL_INK_SECONDARY regardless of
+    # what colour the SAME project's untimed blocks got, breaking the "same project, same
+    # colour" promise this function exists to keep.
+    timed_only_cells = [dict(c) for c in cells]
+    for cell in timed_only_cells:
+        if cell["date"] == date(2027, 1, 7):
+            cell["timed"] = [_timed_item("standup", "09:00", project="Only Timed Project")]
+    results.append(check(
+        "_month_hue_map: also derives a hue for a project appearing only via a TIMED item",
+        "Only Timed Project" in kc._month_hue_map(timed_only_cells, markers), True))
+
+    # --- today=: a tinted background + bolder day number, DISTINCT from the selection ring ---
+    # Identified the same way the ring is -- by its own distinguishing line width, which is
+    # deliberately a DIFFERENT number from MONTH_SELECTED_RING_WIDTH so the two can never be
+    # confused with one another, by a test or by a glance.
+    results.append(check(
+        "fig_planner_month: the today mark's own ring width differs from the selection ring's",
+        kc.MONTH_TODAY_RING_WIDTH == kc.MONTH_SELECTED_RING_WIDTH, False))
+
+    def _today_shapes(fig):
+        return [s for s in fig.layout.shapes if s.line.width == kc.MONTH_TODAY_RING_WIDTH]
+
+    no_today = kc.fig_planner_month(cells, markers, "2027-01-01", today=date(2027, 2, 7))
+    results.append(check(
+        "fig_planner_month: a today= NOT in this month (the ordinary case when paging) draws "
+        "no today mark at all",
+        len(_today_shapes(no_today)), 0))
+
+    with_today = kc.fig_planner_month(cells, markers, "2027-01-01", today=date(2027, 1, 7))
+    results.append(check(
+        "fig_planner_month: a today= IN this month draws exactly one today mark",
+        len(_today_shapes(with_today)), 1))
+    results.append(check(
+        "fig_planner_month: the today mark's colour is TL_ACCENT, not TL_INK_PRIMARY",
+        _today_shapes(with_today)[0].line.color, kc._rgba(kc.TL_ACCENT, 0.55)))
+
+    # The day number itself is bolder and accent-coloured on today, same size/colour as any
+    # other day everywhere else -- checked against the very next day (Jan 8), which has none
+    # of the marks above.
+    def _day_number(fig, day_text):
+        return next(a for a in fig.layout.annotations if a.text == f"<b>{day_text}</b>")
+
+    today_num, plain_num = _day_number(with_today, 7), _day_number(with_today, 8)
+    results.append(check(
+        "fig_planner_month: today's own day number is drawn in TL_ACCENT",
+        today_num.font.color, kc.TL_ACCENT))
+    results.append(check(
+        "fig_planner_month: a plain day's number stays TL_INK_SECONDARY",
+        plain_num.font.color, kd.TL_INK_SECONDARY))
+    results.append(check(
+        "fig_planner_month: today's own day number draws larger than a plain day's",
+        today_num.font.size > plain_num.font.size, True))
+
+    # Today AND selected on the SAME day: both marks draw, distinguishably -- "where I am" and
+    # "what I clicked" are different facts and must not collapse into one.
+    both = kc.fig_planner_month(cells, markers, "2027-01-01", today=date(2027, 1, 7),
+                                selected=date(2027, 1, 7))
+    results.append(check(
+        "fig_planner_month: today AND selected on the same day draws exactly one of each mark",
+        (len(_today_shapes(both)), len(_ring_shapes(both))), (1, 1)))
+
+    # A month that does NOT contain the real current date (the default today=None) draws
+    # nothing extra -- confirmed against the live clock rather than assumed, since every other
+    # fixture in this function already lives in 2027, nowhere near the real date this suite
+    # runs on.
+    default_today = kc.fig_planner_month(cells, markers, "2027-01-01")
+    results.append(check(
+        "fig_planner_month: today=None (the default) draws no today mark for a month that "
+        "doesn't contain the real current date",
+        len(_today_shapes(default_today)), 0))
 
     return results
 
@@ -1858,7 +2737,75 @@ def test_ics_parser():
     results.append(check("events_in_week: an all-day event is NOT drawn as a timed block",
                           timed, []))
     results.append(check("events_in_week: an all-day event's title is listed separately",
-                          all_day, ["Holiday"]))
+                          [e["title"] for e in all_day], ["Holiday"]))
+    results.append(check(
+        "events_in_week: a one-day all-day event gets a single day index",
+        [e["day"] for e in all_day], [2]))  # Jan 7 2026, two days after the Monday week_start
+
+    # A multi-day all-day event: DTEND is EXCLUSIVE, so Jan 5 (Mon) .. Jan 8 (Thu) touches
+    # Monday, Tuesday and Wednesday -- not Thursday -- and gets one entry per day touched.
+    ics_allday_multi = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:allday-multi-1\n"
+        "SUMMARY:Holidays\n"
+        "DTSTART;VALUE=DATE:20260105\n"
+        "DTEND;VALUE=DATE:20260108\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    _, all_day_multi = kcal.events_in_week(ics_allday_multi, week_start)
+    results.append(check(
+        "events_in_week: a multi-day all-day event gets one entry per day touched, "
+        "not the exclusive DTEND day",
+        [(e["day"], e["title"]) for e in all_day_multi],
+        [(0, "Holidays"), (1, "Holidays"), (2, "Holidays")]))
+    results.append(check(
+        "events_in_week: a multi-day all-day event's per-day entries share one occurrence_key",
+        len({e["key"] for e in all_day_multi}), 1))
+
+    # A zero-length all-day event (DTEND == DTSTART -- a malformed/imported entry some
+    # exporters emit) used to vanish entirely: day = max(start, week_start), stop =
+    # min(end, week_end) landed equal, so `while day < stop` never ran even once. It should
+    # still get its own single day instead of disappearing from the week.
+    ics_allday_zero = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:allday-zero-1\n"
+        "SUMMARY:Zero-length\n"
+        "DTSTART;VALUE=DATE:20260106\n"
+        "DTEND;VALUE=DATE:20260106\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    _, all_day_zero = kcal.events_in_week(ics_allday_zero, week_start)
+    results.append(check(
+        "events_in_week: a zero-length all-day event (DTEND == DTSTART) still gets its own "
+        "single day, rather than vanishing",
+        [(e["day"], e["title"]) for e in all_day_zero], [(1, "Zero-length")]))
+    results.append(check(
+        "events_in_week: the multi-day case right above still touches only Mon/Tue/Wed, not "
+        "the exclusive DTEND day -- the zero-length fix doesn't widen a real span",
+        [(e["day"], e["title"]) for e in all_day_multi],
+        [(0, "Holidays"), (1, "Holidays"), (2, "Holidays")]))
+
+    # The same multi-day event, but starting before the week and ending after it -- only the
+    # days actually inside the week get an entry.
+    ics_allday_overhang = (
+        "BEGIN:VCALENDAR\n"
+        "BEGIN:VEVENT\n"
+        "UID:allday-overhang-1\n"
+        "SUMMARY:Long break\n"
+        "DTSTART;VALUE=DATE:20260102\n"
+        "DTEND;VALUE=DATE:20260113\n"
+        "END:VEVENT\n"
+        "END:VCALENDAR\n"
+    )
+    _, all_day_overhang = kcal.events_in_week(ics_allday_overhang, week_start)
+    results.append(check(
+        "events_in_week: a multi-day all-day event spanning past both ends of the week only "
+        "gets entries for the days actually inside it",
+        [e["day"] for e in all_day_overhang], [0, 1, 2, 3, 4, 5, 6]))
 
     # RRULE expanding to several occurrences in one week, each its OWN occurrence_key.
     ics_daily = (
@@ -2044,6 +2991,495 @@ def test_task_add_subtask_insertion():
     return results
 
 
+# --- kd's new PLANNER store: planner_blocks.csv ------------------------------------------
+
+def _planner_row(id, start, end, all_day=False, **fields):
+    row = {col: "" for col in kd.PLANNER_BLOCK_COLS}
+    row.update(id=id, start=start, end=end, all_day=all_day, **fields)
+    return row
+
+
+def test_planner_store_round_trip():
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        old_planner, old_entries = kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH
+        kd.PLANNER_PATH = Path(tmp) / "planner_blocks.csv"
+        kd.TIME_ENTRIES_PATH = Path(tmp) / "time_entries.csv"
+        try:
+            # A missing file is an empty planner, never an error -- same stance as
+            # load_time_entries, and the whole reason it's safe to never create this file
+            # by hand.
+            empty = kd.load_planner_blocks()
+            results.append(check("load_planner_blocks: a missing file is an empty planner, "
+                                  "not an error", len(empty), 0))
+            results.append(check("load_planner_blocks: a missing file still carries every "
+                                  "PLANNER_BLOCK_COLS column",
+                                  all(c in empty.columns for c in kd.PLANNER_BLOCK_COLS), True))
+
+            blocks = pd.DataFrame([
+                _planner_row("pb_timed", "2026-02-02T09:00:00", "2026-02-02T10:00:00",
+                             all_day=False, project="A"),
+                _planner_row("pb_untimed", "2026-02-03T00:00:00", "",
+                             all_day=True, project="B"),
+            ], columns=kd.PLANNER_BLOCK_COLS)
+            kd.save_planner_blocks(blocks)
+            reloaded = kd.load_planner_blocks()
+            by_id = {r["id"]: r for _, r in reloaded.iterrows()}
+
+            results.append(check("planner store round-trip: all_day column is a real bool "
+                                  "dtype, not text", reloaded["all_day"].dtype == bool, True))
+            results.append(check("planner store round-trip: a timed block's all_day is False",
+                                  bool(by_id["pb_timed"]["all_day"]), False))
+            results.append(check("planner store round-trip: an untimed block's all_day is True",
+                                  bool(by_id["pb_untimed"]["all_day"]), True))
+            results.append(check("planner store round-trip: start/end text is preserved "
+                                  "exactly",
+                                  (by_id["pb_timed"]["start"], by_id["pb_timed"]["end"]),
+                                  ("2026-02-02T09:00:00", "2026-02-02T10:00:00")))
+            results.append(check("planner store round-trip: an untimed block's end stays "
+                                  "blank", by_id["pb_untimed"]["end"], ""))
+        finally:
+            kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH = old_planner, old_entries
+    return results
+
+
+def test_planner_done_derivation():
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        old_planner, old_entries = kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH
+        kd.PLANNER_PATH = Path(tmp) / "planner_blocks.csv"
+        kd.TIME_ENTRIES_PATH = Path(tmp) / "time_entries.csv"
+        try:
+            entries = pd.DataFrame(
+                [_entry_row("te_real", "2026-02-02T09:00:00", "2026-02-02T10:00:00")],
+                columns=kd.TIME_ENTRY_COLS)
+            kd.save_time_entries(entries)
+
+            blocks = pd.DataFrame([
+                _planner_row("pb_done", "2026-02-02T09:00:00", "2026-02-02T10:00:00",
+                             done_entry_id="te_real"),
+                _planner_row("pb_not_done", "2026-02-03T09:00:00", "2026-02-03T10:00:00",
+                             done_entry_id="te_missing"),
+                _planner_row("pb_blank", "2026-02-04T09:00:00", "2026-02-04T10:00:00",
+                             done_entry_id=""),
+            ], columns=kd.PLANNER_BLOCK_COLS)
+            kd.save_planner_blocks(blocks)
+
+            reloaded = kd.load_planner_blocks()
+            by_id = {r["id"]: r for _, r in reloaded.iterrows()}
+            results.append(check(
+                "load_planner_blocks: done_entry_id pointing at a REAL entry reads as done",
+                bool(by_id["pb_done"]["done"]), True))
+            results.append(check(
+                "load_planner_blocks: done_entry_id pointing at a MISSING entry reads as "
+                "not-done -- deleting the tracked entry un-marks the block, not a lie",
+                bool(by_id["pb_not_done"]["done"]), False))
+            results.append(check(
+                "load_planner_blocks: a blank done_entry_id reads as not-done",
+                bool(by_id["pb_blank"]["done"]), False))
+        finally:
+            kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH = old_planner, old_entries
+    return results
+
+
+def test_planner_segments():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")  # Monday
+
+    blocks = pd.DataFrame([
+        # Timed, crosses midnight Tue -> Wed.
+        _planner_row("pb_mid", "2026-01-06T23:00:00", "2026-01-07T01:00:00",
+                     all_day=False, sp_task_id="tsk123", done_entry_id="te_xyz"),
+        # Timed, entirely outside the week.
+        _planner_row("pb_out", "2025-12-20T09:00:00", "2025-12-20T10:00:00", all_day=False),
+        # Untimed -- must never appear in planner_segments (timed-only).
+        _planner_row("pb_untimed", "2026-01-06T00:00:00", "", all_day=True),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+
+    seg = kd.planner_segments(blocks, week_start)
+    by_id_day = {(r["id"], r["day"]): r for _, r in seg.iterrows()}
+
+    results.append(check(
+        "planner_segments: a midnight-crossing timed block draws one segment per day touched",
+        sorted(k for k in by_id_day if k[0] == "pb_mid"), [("pb_mid", 1), ("pb_mid", 2)]))
+    results.append(check(
+        "planner_segments: a block entirely outside the week never appears",
+        any(k[0] == "pb_out" for k in by_id_day), False))
+    results.append(check(
+        "planner_segments: an untimed (all_day) block never appears -- timed only",
+        any(k[0] == "pb_untimed" for k in by_id_day), False))
+
+    row1 = by_id_day[("pb_mid", 1)]
+    results.append(check(
+        "planner_segments: sp_task_id/done_entry_id survive the TIME_ENTRY_COLS projection "
+        "(merged back on by id, since entry_segments itself drops them)",
+        (row1["sp_task_id"], row1["done_entry_id"]), ("tsk123", "te_xyz")))
+    row2 = by_id_day[("pb_mid", 2)]
+    results.append(check(
+        "planner_segments: sp_task_id/done_entry_id carry onto EVERY day a split block "
+        "touches, not just the first",
+        (row2["sp_task_id"], row2["done_entry_id"]), ("tsk123", "te_xyz")))
+
+    return results
+
+
+def test_planner_all_day_items():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")  # Monday
+
+    blocks = pd.DataFrame([
+        _planner_row("pb_untimed", "2026-01-07T00:00:00", "", all_day=True,
+                     description="Conference", project="Outreach"),
+        _planner_row("pb_timed", "2026-01-06T09:00:00", "2026-01-06T10:00:00", all_day=False),
+        _planner_row("pb_other_week", "2025-12-29T00:00:00", "", all_day=True),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+
+    items = kd.planner_all_day_items(blocks, week_start)
+    by_id = {i["id"]: i for i in items}
+
+    results.append(check(
+        "planner_all_day_items: an untimed block appears, day-indexed Monday-first",
+        by_id["pb_untimed"]["day"], 2))
+    results.append(check(
+        "planner_all_day_items: its text falls back through description first",
+        by_id["pb_untimed"]["text"], "Conference"))
+    results.append(check(
+        "planner_all_day_items: a TIMED block never appears here (planner_segments' own)",
+        "pb_timed" in by_id, False))
+    results.append(check(
+        "planner_all_day_items: a block outside the week never appears",
+        "pb_other_week" in by_id, False))
+
+    return results
+
+
+def test_planner_wash_blocks():
+    results = []
+    week_start = pd.Timestamp("2026-01-05")  # Monday
+    blocks = pd.DataFrame([
+        _planner_row("pb_w1", "2026-01-06T09:00:00", "2026-01-06T10:00:00",
+                     all_day=False, project="Washed"),
+        _planner_row("pb_untimed", "2026-01-06T00:00:00", "", all_day=True),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+
+    wash = kd.planner_wash_blocks(blocks, week_start)
+    results.append(check("planner_wash_blocks: one dict per TIMED block, untimed excluded",
+                          [b["id"] for b in wash], ["pb_w1"]))
+    results.append(check("planner_wash_blocks: every block is tagged kind='planner'",
+                          all(b["kind"] == "planner" for b in wash), True))
+    results.append(check(
+        "planner_wash_blocks: day/start_min/end_min/title match kpi_calendar.planned_blocks' "
+        "own shape",
+        (wash[0]["day"], wash[0]["start_min"], wash[0]["end_min"], wash[0]["title"]),
+        (1, 540.0, 600.0, "Washed")))
+    return results
+
+
+def test_convert_planner_block_to_entry():
+    """Replicates pages/10_Planner.py's own _log_block_as_entry step by step (that function
+    can't be imported here -- it's page-local, written over st.* calls/session_state -- so
+    this exercises the exact same kd calls in the exact same order: add_entry + save_time_
+    entries first, then update_planner_block(done_entry_id=...) + save_planner_blocks second)."""
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        old_planner, old_entries = kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH
+        kd.PLANNER_PATH = Path(tmp) / "planner_blocks.csv"
+        kd.TIME_ENTRIES_PATH = Path(tmp) / "time_entries.csv"
+        try:
+            pre_existing = pd.DataFrame(
+                [_entry_row("te_pre", "2026-03-01T08:00:00", "2026-03-01T09:00:00")],
+                columns=kd.TIME_ENTRY_COLS)
+            kd.save_time_entries(pre_existing)
+
+            blocks = pd.DataFrame([
+                _planner_row("pb_a", "2026-03-02T09:00:00", "2026-03-02T09:30:00"),
+                _planner_row("pb_convert", "2026-03-02T10:00:00", "2026-03-02T11:30:00",
+                             project="DNA_031", category="Analysis", major_task="QC",
+                             tool="Plan", special_project="FT Motif Search",
+                             description="Clean up the sample sheet", sp_task_id="t_7"),
+                _planner_row("pb_c", "2026-03-02T13:00:00", "2026-03-02T13:30:00"),
+            ], columns=kd.PLANNER_BLOCK_COLS)
+            kd.save_planner_blocks(blocks)
+
+            # Step 1: the entry, with the block's own start/end and every tag -- a fixed id
+            # so step 2 can point done_entry_id at it directly, same as the page's own
+            # kd.new_entry_id() does before the two writes. Note: this demo's own
+            # kd.add_entry filters **fields down to TIME_ENTRY_COLS, which has no tool/
+            # special_project column -- so those two kwargs are silently dropped here, same
+            # as every other place in this codebase that passes them to a demo entry write.
+            new_id = "te_converted"
+            live = kd.load_time_entries()
+            updated_entries = kd.add_entry(
+                live, "2026-03-02T10:00:00", "2026-03-02T11:30:00", id=new_id,
+                project="DNA_031", category="Analysis", major_task="QC", tool="Plan",
+                special_project="FT Motif Search", description="Clean up the sample sheet")
+            kd.save_time_entries(updated_entries)
+
+            entries_after = kd.load_time_entries()
+            results.append(check(
+                "convert: exactly ONE new entry appended (pre-existing + converted)",
+                len(entries_after), 2))
+            new_row = entries_after[entries_after["id"] == new_id].iloc[0]
+            results.append(check(
+                "convert: the new entry carries the block's own start/end to the second",
+                (new_row["start"], new_row["end"]),
+                ("2026-03-02T10:00:00", "2026-03-02T11:30:00")))
+            results.append(check(
+                "convert: the project/category/major_task/description tags carried over "
+                "unchanged (tool/special_project have no column on this demo's time entries "
+                "and are silently dropped, not an error)",
+                (new_row["project"], new_row["category"], new_row["major_task"],
+                 new_row["description"]),
+                ("DNA_031", "Analysis", "QC", "Clean up the sample sheet")))
+
+            # Step 2: mark the block done -- by id, not by position, so the OTHER two blocks
+            # (and this one's own sp_task_id) are untouched.
+            updated_blocks = kd.update_planner_block(blocks, "pb_convert", done_entry_id=new_id)
+            kd.save_planner_blocks(updated_blocks)
+
+            reloaded = kd.load_planner_blocks()
+            by_id = {r["id"]: r for _, r in reloaded.iterrows()}
+            results.append(check(
+                "convert: the converted block stays on the planner and reads done",
+                bool(by_id["pb_convert"]["done"]), True))
+            results.append(check(
+                "convert: the OTHER two blocks are untouched and still read not-done",
+                (bool(by_id["pb_a"]["done"]), bool(by_id["pb_c"]["done"])), (False, False)))
+            results.append(check(
+                "convert: the converted block's own tags/sp_task_id survive the mark-done "
+                "write unchanged",
+                (by_id["pb_convert"]["project"], by_id["pb_convert"]["sp_task_id"]),
+                ("DNA_031", "t_7")))
+            results.append(check(
+                "convert: row order/count on the planner is unchanged -- marking done is a "
+                "field update, not a reorder",
+                list(reloaded["id"]), ["pb_a", "pb_convert", "pb_c"]))
+
+            # Un-marking is automatic: delete the tracked entry and the block reads not-done
+            # again on the next load, with no stored boolean to clean up (Rule: done is
+            # ALWAYS derived from done_entry_id, never stored).
+            kd.save_time_entries(kd.delete_entries(kd.load_time_entries(), [new_id]))
+            reloaded_after_delete = kd.load_planner_blocks()
+            by_id2 = {r["id"]: r for _, r in reloaded_after_delete.iterrows()}
+            results.append(check(
+                "convert: deleting the tracked entry un-marks the block (done is derived, "
+                "never stored)",
+                bool(by_id2["pb_convert"]["done"]), False))
+        finally:
+            kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH = old_planner, old_entries
+    return results
+
+
+def test_planner_month_cells():
+    results = []
+    blocks = pd.DataFrame([
+        _planner_row("pb_m1", "2026-02-10T09:00:00", "2026-02-10T11:00:00", all_day=False,
+                    description="Standup"),
+        _planner_row("pb_m2", "2026-02-15T00:00:00", "", all_day=True, description="Holiday"),
+        # Crosses midnight -- one block, but it has to contribute a TIMED item to EACH day it
+        # actually touches, not just a total on the day it started.
+        _planner_row("pb_mid", "2026-02-20T23:00:00", "2026-02-21T01:00:00", all_day=False,
+                    description="Night shift"),
+        # Outside the month (January) -- must not leak into February's cells.
+        _planner_row("pb_out", "2026-01-31T09:00:00", "2026-01-31T10:00:00", all_day=False,
+                    description="Should not appear"),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+
+    # Any day inside February -- the 15th, not the 1st -- still returns the WHOLE month.
+    cells = kd.planner_month_cells(blocks, pd.Timestamp("2026-02-15"))
+    by_date = {c["date"]: c for c in cells}
+
+    results.append(check(
+        "planner_month_cells: spans the whole month regardless of which day was passed",
+        (min(by_date), max(by_date)), (date(2026, 2, 1), date(2026, 2, 28))))
+    results.append(check("planner_month_cells: a timed block's hours land on its own day",
+                          by_date[date(2026, 2, 10)]["timed_hours"], 2.0))
+    results.append(check("planner_month_cells: a timed block counts once on its own day",
+                          by_date[date(2026, 2, 10)]["block_count"], 1))
+    # New: a TIMED block also lands in the day's own "timed" list (not just the aggregate
+    # totals above), carrying the clock time of its portion on that day.
+    results.append(check(
+        "planner_month_cells: a timed block lands in that day's own 'timed' list, with its "
+        "own clock time",
+        [(i["text"], i["time"]) for i in by_date[date(2026, 2, 10)]["timed"]],
+        [("Standup", "09:00")]))
+    results.append(check(
+        "planner_month_cells: an untimed block lands in that day's own untimed list",
+        [i["text"] for i in by_date[date(2026, 2, 15)]["untimed"]], ["Holiday"]))
+
+    # A block crossing midnight: one item per day it touches, each reading THAT day's own
+    # portion's clock time -- 23:00 on the day it starts, 00:00 on the day it continues into
+    # (the honest reading of a portion that starts at that day's own midnight), and its hours
+    # split 1h/1h between the two days rather than landing wholesale on either one.
+    results.append(check(
+        "planner_month_cells: a block crossing midnight lands on BOTH days it touches",
+        ([i["time"] for i in by_date[date(2026, 2, 20)]["timed"]],
+         [i["time"] for i in by_date[date(2026, 2, 21)]["timed"]]),
+        (["23:00"], ["00:00"])))
+    results.append(check(
+        "planner_month_cells: the same midnight-crossing block's text is identical on both days",
+        (by_date[date(2026, 2, 20)]["timed"][0]["text"],
+         by_date[date(2026, 2, 21)]["timed"][0]["text"]),
+        ("Night shift", "Night shift")))
+    results.append(check(
+        "planner_month_cells: a midnight-crossing block's hours split across the two days",
+        (by_date[date(2026, 2, 20)]["timed_hours"], by_date[date(2026, 2, 21)]["timed_hours"]),
+        (1.0, 1.0)))
+
+    # A block outside the month never leaks in -- neither into the aggregate totals (already
+    # checked) nor into the day's own "timed"/"untimed" item lists.
+    results.append(check("planner_month_cells: a block outside the month never leaks in",
+                          by_date[date(2026, 2, 1)]["timed_hours"], 0.0))
+    results.append(check(
+        "planner_month_cells: a block outside the month contributes no item to any in-month day",
+        all(i["text"] != "Should not appear"
+            for c in cells for i in c["timed"] + c["untimed"]),
+        True))
+    return results
+
+
+def test_task_markers():
+    results = []
+
+    goals_df = pd.DataFrame({
+        "Project": ["Active Project", "Finished Project"],
+        "_finished": [False, True],
+    })
+    all_tasks = {
+        "Active Project": [
+            kd.new_task(level=0, text="Kickoff", start="2026-02-01", due=None),
+            kd.new_task(level=0, text="Deliver", start=None, due="2026-02-10"),
+        ],
+        "Finished Project": [
+            kd.new_task(level=0, text="Old task", start="2026-01-01", due="2026-01-05"),
+        ],
+    }
+    all_tasks["Finished Project"][0]["done"] = True
+    # Set even though the window below would otherwise catch it -- proving the project-level
+    # exclusion wins over a "done" marker just as it already wins over start/due/predicted.
+    all_tasks["Finished Project"][0]["done_on"] = "2026-02-01"
+
+    markers = kd.task_markers(all_tasks, goals_df, "2026-02-01", "2026-02-28")
+    by_project = {}
+    for m in markers:
+        by_project.setdefault(m["project"], []).append(m)
+
+    results.append(check(
+        "task_markers: a FINISHED project contributes nothing at all -- not its task dates, "
+        "not a 'done' marker for its done task (done_on 2026-02-01 is well inside the window), "
+        "not its predicted end",
+        "Finished Project" in by_project, False))
+
+    kinds = sorted(m["kind"] for m in by_project.get("Active Project", []))
+    results.append(check(
+        "task_markers: a start-only task yields 'start', a due-only task yields 'due', and "
+        "the project's own predicted_end (which lands on that same due date here) yields "
+        "'predicted'",
+        kinds, ["due", "predicted", "start"]))
+
+    start_marker = next(m for m in by_project["Active Project"] if m["kind"] == "start")
+    results.append(check("task_markers: the start marker's date is the task's own start",
+                          start_marker["date"], date(2026, 2, 1)))
+
+    # Date-range clip: narrow the window to exclude the due/predicted date (Feb 10).
+    narrow = kd.task_markers(all_tasks, goals_df, "2026-02-01", "2026-02-05")
+    narrow_kinds = sorted(m["kind"] for m in narrow if m["project"] == "Active Project")
+    results.append(check(
+        "task_markers: a date outside [first_day, last_day] is dropped",
+        narrow_kinds, ["start"]))
+
+    # --- a DONE task: no start/due marker, a 'done' marker instead when done_on is in range ---
+    done_tasks = {
+        "Done Project": [
+            kd.new_task(level=0, text="Draft", start="2026-03-01", due="2026-03-05",
+                       done_on="2026-03-04"),
+        ],
+    }
+    done_tasks["Done Project"][0]["done"] = True
+    done_goals = pd.DataFrame({"Project": ["Done Project"], "_finished": [False]})
+    done_markers = kd.task_markers(done_tasks, done_goals, "2026-03-01", "2026-03-31")
+    # This project's own predicted_end ALSO fires here (its only task is done, so predicted_end
+    # falls back to that task's due date, 2026-03-05, which lands in this window too) -- that is
+    # predicted_end's own pre-existing, unrelated rule, untouched by this prompt's scope fence.
+    # Filtering on task_id isolates the per-TASK markers this change is actually about.
+    results.append(check(
+        "task_markers: a done task yields no 'start'/'due' marker from the task, only 'done' "
+        "(a separate 'predicted' marker is the project's own unrelated predicted_end fact)",
+        sorted(m["kind"] for m in done_markers if m["task_id"]), ["done"]))
+    done_marker = next(m for m in done_markers if m["task_id"])
+    results.append(check(
+        "task_markers: the 'done' marker's date is the task's own done_on, not its due date",
+        done_marker["date"], date(2026, 3, 4)))
+    results.append(check(
+        "task_markers: the 'done' marker carries the task text, like start/due do",
+        done_marker["text"], "Draft"))
+
+    # A window excluding BOTH done_on (Mar 4) and the due date predicted_end would otherwise
+    # fall back to (Mar 5) yields nothing at all -- isolates the done_on filtering itself from
+    # predicted_end's own separate, unrelated fallback.
+    narrow_done = kd.task_markers(done_tasks, done_goals, "2026-03-10", "2026-03-20")
+    results.append(check(
+        "task_markers: a done task outside the window yields no marker of any kind",
+        narrow_done, []))
+
+    # A task marked done before done_on existed (None, same as new_task's own default) yields
+    # no 'done' marker (and no 'start'/'due' either) -- the same 'no record, no guess' stance
+    # task_done_on_date itself takes, rather than falling back to its due date. The project
+    # still gets its own 'predicted' marker here, UNCHANGED and untouched by this prompt's
+    # scope fence: predicted_end's pre-existing "every task done -> fall back to the latest
+    # planned date overall" rule (see that function) fires regardless of done_on, since it
+    # reads each task's own due date, not this new field.
+    legacy_done = {"Legacy Project": [kd.new_task(level=0, text="Old done", due="2026-03-04")]}
+    legacy_done["Legacy Project"][0]["done"] = True
+    legacy_goals = pd.DataFrame({"Project": ["Legacy Project"], "_finished": [False]})
+    legacy_markers = kd.task_markers(legacy_done, legacy_goals, "2026-03-01", "2026-03-31")
+    results.append(check(
+        "task_markers: a done task with no recorded done_on yields no 'start'/'due'/'done' "
+        "marker of its own",
+        [m["kind"] for m in legacy_markers if m["task_id"]], []))
+    results.append(check(
+        "task_markers: the project's own predicted_end marker still fires -- that fallback is "
+        "unchanged and belongs to predicted_end, not to this done_on handling",
+        [m["kind"] for m in legacy_markers], ["predicted"]))
+
+    return results
+
+
+def test_project_tasks_for():
+    results = []
+
+    goals_df = pd.DataFrame({
+        "Project": ["Active Project", "Finished Project"],
+        "_finished": [False, True],
+    })
+    all_tasks = {
+        "Active Project": [
+            kd.new_task(level=0, text="Todo 1"),
+            kd.new_task(level=0, text="Todo 2"),
+        ],
+        "Finished Project": [kd.new_task(level=0, text="Old task")],
+    }
+    all_tasks["Active Project"][1]["done"] = True
+
+    results.append(check("project_tasks_for: a blank tag returns nothing",
+                          kd.project_tasks_for(all_tasks, goals_df, ""), []))
+    results.append(check(
+        "project_tasks_for: a tag that isn't in the ratings sheet returns nothing",
+        kd.project_tasks_for(all_tasks, goals_df, "Nobody Rated This"), []))
+    results.append(check(
+        "project_tasks_for: a FINISHED project returns nothing, even though it has an "
+        "undone task of its own",
+        kd.project_tasks_for(all_tasks, goals_df, "Finished Project"), []))
+
+    real = kd.project_tasks_for(all_tasks, goals_df, "Active Project")
+    results.append(check(
+        "project_tasks_for: a real, unfinished project returns only its UNFINISHED tasks, "
+        "as (id, text) pairs",
+        [text for _, text in real], ["Todo 1"]))
+
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -2074,6 +3510,7 @@ def main():
     all_results += test_calendar_label()
     all_results += test_calendar_selection()
     all_results += test_fig_week_calendar()
+    all_results += test_planned_wash_kinds()
     all_results += test_update_project_row_set_change_clear()
     all_results += test_entry_segments()
     all_results += test_drawn_minutes()
@@ -2082,6 +3519,20 @@ def main():
     all_results += test_entry_mutators()
     all_results += test_ics_parser()
     all_results += test_task_add_subtask_insertion()
+    all_results += test_planner_store_round_trip()
+    all_results += test_planner_done_derivation()
+    all_results += test_planner_segments()
+    all_results += test_planner_all_day_items()
+    all_results += test_planner_wash_blocks()
+    all_results += test_convert_planner_block_to_entry()
+    all_results += test_planner_month_cells()
+    all_results += test_task_markers()
+    all_results += test_project_tasks_for()
+    all_results += test_month_grid_days()
+    all_results += test_month_cell_chips()
+    all_results += test_month_chip_cap()
+    all_results += test_month_selection()
+    all_results += test_fig_planner_month()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

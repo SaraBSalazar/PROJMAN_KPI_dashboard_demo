@@ -840,6 +840,19 @@ else:
     if renamed_to in project_names:
         st.session_state["selected_project_name"] = renamed_to
 
+    # Same shape as the rename handoff above, for a different sender: the Planner's own
+    # "🔗 Open on Special Projects" button (pages/10_Planner.py's _special_project_link) parks
+    # the project it was clicked from here, then st.switch_page()s -- a plain query param
+    # wouldn't reliably survive the page switch (see that function's own docstring), so this
+    # pending key is the handoff instead.
+    open_project = st.session_state.pop("sp_open_project", None)
+    if open_project in project_names:
+        st.session_state["selected_project_name"] = open_project
+        # Same one-shot scroll a bubble click gets (see where sp_scroll_pending is set
+        # alongside _last_raw_click below) -- landing on this page with the right project
+        # picked but the card itself still below the fold reads as "it didn't really work".
+        st.session_state["sp_scroll_pending"] = open_project
+
     # A bubble click's selection state persists across every later rerun (not just the one
     # right after the click), so only push it into the dropdown when the RAW click value has
     # actually changed since the last run -- otherwise it would keep stomping a manual dropdown

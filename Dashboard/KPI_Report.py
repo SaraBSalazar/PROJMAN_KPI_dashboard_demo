@@ -41,12 +41,17 @@ pg = st.navigation({
     "Profile": [
         st.Page("pages/7_CV.py", title="CV", icon=":material/badge:"),
     ],
+    "Planning": [
+        # Both are editors with nothing to show read-only, so neither is offered to a
+        # read-only viewer at all — same reasoning the Time Tracker's own exclusion already
+        # had, now shared by the Planner. Both are also absent from the exported snapshot,
+        # which builds its own fixed list of tabs.
+        *([] if st.session_state.get("readonly", False) else [
+            st.Page("pages/8_Time_Tracker.py", title="Time Tracker", icon=":material/timer:"),
+            st.Page("pages/10_Planner.py", title="Planner", icon=":material/event_note:"),
+        ]),
+    ],
     "Data": [
-        # The Time Tracker is a stopwatch and nothing else: with every editing control hidden
-        # it is a blank page, so a read-only viewer is not offered it at all. It is also
-        # absent from the exported snapshot, which builds its own fixed list of tabs.
-        *([] if st.session_state.get("readonly", False) else
-          [st.Page("pages/8_Time_Tracker.py", title="Time Tracker", icon=":material/timer:")]),
         st.Page("pages/4_Add_Data.py", title="Add Data", icon=":material/edit_note:"),
         st.Page("pages/9_Data_Health.py", title="Data Health", icon=":material/health_and_safety:"),
     ],

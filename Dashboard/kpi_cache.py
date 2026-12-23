@@ -24,6 +24,7 @@ from pathlib import Path
 
 import streamlit as st
 
+import kpi_calendar as kcal
 import kpi_data as kd
 
 
@@ -96,6 +97,33 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
     time log or the tracked week does, but it is rebuilt on every rerun to fill one metric at
     the top of the page."""
     return kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
+
+
+@st.cache_data(show_spinner=False)
+def _load_planner_blocks(mtime_key):
+    return kd.load_planner_blocks()
+
+
+def load_planner_blocks():
+    """The Planner's own store (Data/planner_blocks.csv), mtime-keyed like load_time_entries
+    above -- except this one's key is a PAIR of mtimes, not one. kd.load_planner_blocks reads
+    time_entries.csv too, to derive each block's `done` flag (see that function's own
+    docstring) -- keying only on planner_blocks.csv's own mtime would mean deleting a block's
+    tracked entry left the cached `done` stale until planner_blocks.csv next changed, which is
+    exactly the lie `done` being DERIVED rather than stored is meant to prevent. Same multi-file
+    reasoning as load_expected_gains' own mtime_key below, just for a cheap CSV pair rather
+    than a heavier multi-workbook join."""
+    return _load_planner_blocks((_mtime(kd.PLANNER_PATH), _mtime(kd.TIME_ENTRIES_PATH)))
+
+
+@st.cache_data(show_spinner=False, max_entries=64)
+def planner_segments(blocks, week_start):
+    """kd.planner_segments, cached the same way kcache.entry_segments above is: ARGUMENT-keyed
+    (st.cache_data hashes a DataFrame by content) rather than mtime-keyed, since this caches a
+    COMPUTATION over an already-loaded frame, not a file read -- see that function's own
+    docstring for why the two caching styles differ, and why max_entries bounds this one the
+    same way."""
+    return kd.planner_segments(blocks, week_start)
 
 
 @st.cache_data(show_spinner=False)
@@ -275,3 +303,17 @@ def cv_pdf_bytes(html):
     on every rerun -- toggling Edit mode, saving an unrelated field -- not just an actual
     download click."""
     return kd.cv_html_to_pdf(html)
+
+
+@st.cache_data(show_spinner=False, ttl=600)
+def fetch_calendar(url, bust):
+    """kcal.load_calendar, cached and shared by the Time Tracker and the Planner so the same
+    Google Calendar iCal file is downloaded once per TTL window, not once per page. Previously
+    each page cached its own copy under its own key (tt_cal_bust / pl_cal_bust), so a
+    "🔄 Refresh now" on one page left the other showing a stale fetch -- this single wrapper,
+    keyed the same way (`bust` is a counter a refresh button bumps, part of the cache key on
+    purpose so a manual refresh gets past the ten-minute TTL), is what makes a refresh on
+    either page felt by both: every caller should read/bump the SAME session_state counter
+    (`st.session_state["cal_bust"]`), not a page-local one, or they'd be back to two caches
+    with one key each."""
+    return kcal.load_calendar(url)

@@ -111,17 +111,69 @@ ks.header(
 # DATA + SHARED VOCABULARY
 # ============================================================================================
 entries = kcache.load_time_entries()
+# Loaded here, not down by the wash/grid that actually use it, so its own tag values can join
+# the options-extension loop just below -- a tag used only on a planner block (never yet in
+# time_entries.csv) still needs to be a real option before it can pre-fill the "Track
+# something..." grid's Project/Category/Major task cells with a value the column knows about.
+planner_store = kcache.load_planner_blocks()
 timelog_df, CATEGORY_ORDER, CATEGORY_COLORS, _task_category, timelog_raw = kcache.load_timelog(dark=DARK)
 custom_tags = kd.load_custom_tags()
 options = kd.tag_options(timelog_df, custom_tags, CATEGORY_ORDER)
 
-# Tags used in the tracker but not (yet) anywhere else: a stretch filed under a brand-new
-# project is pickable again tomorrow without having to be pushed to the time log first.
+# Tags used in the tracker or the planner but not (yet) anywhere else: a stretch filed under a
+# brand-new project, or a planner block tagged with one, is pickable again tomorrow without
+# having to be pushed to the time log first. Only the three fields this page's own grid/options
+# dict know about (project/category/major_task) -- a planner block's own "tool"/"special_project"
+# tags are a BRAND NEW, independent store (see kd.PLANNER_BLOCK_COLS) with no equivalent on
+# time_entries.csv here, so they are sourced for the Planner's own fields directly from
+# kd.load_tools()/the Special Projects sheet (see pages/10_Planner.py), not through this options
+# dict at all.
 TAG_FIELDS = {"project": "projects", "category": "categories", "major_task": "major_tasks"}
 for field, key in TAG_FIELDS.items():
-    extra = sorted({str(v).strip() for v in entries[field].unique() if str(v).strip()}
-                   - set(options[key]))
+    seen = set(entries[field].unique()) | set(planner_store[field].unique())
+    extra = sorted({str(v).strip() for v in seen if str(v).strip()} - set(options[key]))
     options[key] = options[key] + extra  # appended, so the ordered category list stays ordered
+
+
+def _planner_week_items(blocks, week_start):
+    """Timed planner blocks overlapping the Monday-start week, one dict per BLOCK rather than
+    per day touched -- kd.planner_segments' own day-split would otherwise list a midnight-
+    crossing block twice, where a Google event only ever shows up once in planned_events too.
+    Shaped like kcal.events_in_week's own timed dicts (title/from/to/hours) plus what the
+    "Track something..." grid needs to pre-fill a planner row's tags and tell it apart from a
+    calendar event: id/done/project/category/major_task/tool/special_project/description.
+
+    `done` comes straight from `blocks`' own derived column (kd.load_planner_blocks), not
+    recomputed here -- a planner block already converted to a tracked entry has to come in
+    DONE, so the grid can show that and the Add button can refuse to log it twice.
+
+    NOTE for this demo repo: kd.planner_segments hands the timed-only blocks through
+    kd.entry_segments, whose own projection is TIME_ENTRY_COLS -- which here has no "tool"/
+    "special_project" columns at all (unlike the planner's own full PLANNER_BLOCK_COLS schema).
+    So `tool`/`special_project` are looked up from `blocks` directly, by id, rather than read
+    off the segments row the way project/category/major_task/description are."""
+    seg = kd.planner_segments(blocks, week_start)
+    if not len(seg):
+        return []
+    seg = seg.drop_duplicates(subset="id", keep="first")
+    done_by_id = dict(zip(blocks["id"], blocks["done"]))
+    tool_by_id = dict(zip(blocks["id"], blocks["tool"]))
+    special_by_id = dict(zip(blocks["id"], blocks["special_project"]))
+    items = []
+    for _, row in seg.iterrows():
+        start, end = pd.Timestamp(row["start"]), pd.Timestamp(row["end"])
+        items.append({
+            "id": row["id"], "done": bool(done_by_id.get(row["id"], False)),
+            "title": kd._planner_label(row) or "(untitled)",
+            "from": start, "to": end,
+            "hours": max((end - start).total_seconds() / 3600, 0.0),
+            "project": row["project"], "category": row["category"],
+            "major_task": row["major_task"], "tool": tool_by_id.get(row["id"], ""),
+            "special_project": special_by_id.get(row["id"], ""),
+            "description": row["description"],
+        })
+    items.sort(key=lambda i: i["from"])
+    return items
 
 
 # Pinned first, finished dropped: with 23 projects in the tracker and 20 of them closed, an
@@ -480,8 +532,9 @@ def render_block_editor(selected):
     Only a tracked block can be clicked at all -- the grey calendar wash is drawn as layout
     shapes, which carry no click (see kpi_charts._add_planned_layer) -- so this only ever
     opens a tracked stretch: times, tags, description, with ±15-minute nudges on each end,
-    which is what dragging an edge would have been for. Turning a calendar event into tracked
-    time lives in the "Track something from the calendar" table further down the page.
+    which is what dragging an edge would have been for. Turning a calendar event or a planned
+    block into tracked time lives in the "Track something from the calendar or your plan"
+    table further down the page.
 
     The block is looked up by NAME, never by position -- a tracked stretch by its entry id.
     An id that isn't in the week any more means the selection is stale, which closes the panel
@@ -952,30 +1005,49 @@ m4.metric("Rows the time log is missing", n_to_push,
 # needs a network: the timer, both views and the push to the time log are local files, and
 # a dropped connection never reaches them. kcal.load_calendar falls back to the last copy it
 # fetched, so an outage costs the planned layer its freshness, not its existence.
-@st.cache_data(show_spinner=False, ttl=600)
-def fetch_calendar(url, bust):
-    """`bust` is a counter the refresh button bumps -- it is part of the cache key on
-    purpose, which is how a manual refresh gets past the ten-minute TTL."""
-    return kcal.load_calendar(url)
-
-
+#
+# The fetch itself (kcache.fetch_calendar) and its bust counter (session_state["cal_bust"])
+# are SHARED with the Planner, which is now where the connect/refresh UI lives -- both pages
+# calling the same cached wrapper under the same key means one download serves both, and a
+# refresh from either page is felt by both. This page still needs the calendar DATA for its
+# own wash, so it still loads settings and fetches here; it just no longer owns the UI for
+# connecting or refreshing it.
 cal_settings = kcal.load_settings()
 cal_payload, cal_error = None, None
 if cal_settings["url"]:
     try:
-        cal_payload = fetch_calendar(cal_settings["url"], st.session_state.get("tt_cal_bust", 0))
+        cal_payload = kcache.fetch_calendar(cal_settings["url"], st.session_state.get("cal_bust", 0))
     except kcal.CalendarError as exc:
         cal_error = str(exc)
 
-planned_events, all_day_titles = [], []
+planned_events, all_day_events = [], []
 if cal_payload:
     try:
-        planned_events, all_day_titles = kcal.events_in_week(
+        planned_events, all_day_events = kcal.events_in_week(
             cal_payload["ics"], week_start, cal_settings)
     except (ValueError, KeyError, TypeError) as exc:
         cal_error = f"The calendar downloaded, but couldn't be read: {exc}"
-planned_blocks = kcal.planned_blocks(planned_events, week_start) if planned_events else []
-planned_hours = sum(b["hours"] for b in planned_blocks)
+# ONE wash list, not two. The Planner's own timed blocks ride in the same `planned=` list as
+# the calendar's events and are told apart by their "kind" (kd.planner_wash_blocks sets it;
+# kcal.planned_blocks never has, and kc._add_planned_layer reads a block without one as a
+# calendar event). They have to share the list so they lane-pack AGAINST each other -- a
+# planner block and a meeting at the same hour would otherwise paint over one another, which
+# is the exact thing the single packed wash already avoids for two double-booked meetings.
+#
+# UNTIMED planner blocks have no span to draw and never appear here; planner_wash_blocks only
+# ever returns the timed ones. `planner_store` itself was already loaded up top (its own tag
+# values feed the options-extension loop) and is reused here, not reloaded.
+#
+# `planned_events` itself stays calendar-only -- it's still built purely from Google's own
+# events, with no planner-shaped rows folded into it. What changed is the "Track something..."
+# grid BELOW: it no longer reads only `planned_events` -- it merges that with its own separate
+# planner list (_planner_week_items, defined above), each row tagged by its own "kind" so the
+# grid can file a planner block's tags straight through while still asking a Google event to
+# be filed from scratch. See that grid's own comments for the row-identity key and the write
+# order this merge has to protect.
+planned_blocks = (
+    (kcal.planned_blocks(planned_events, week_start) if planned_events else [])
+    + kd.planner_wash_blocks(planner_store, week_start))
 
 tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"])
 
@@ -1008,10 +1080,14 @@ with tab_cal:
                                               **_seed("tt_color_by", default=COLOR_OPTIONS[0]),
                                               help="Category uses the same colours as every chart on the "
                                                    "Overview page, so a week reads the same way here as it does there.")
+    # One toggle for the whole wash, not one per kind: two checkboxes for a background tint
+    # is clutter, and the two layers are already distinguishable on the chart itself. The key
+    # is unchanged, so its remembered on/off survives this relabelling.
     show_planned = bool(planned_blocks) and c_opt3.toggle(
-        "Show what the calendar planned", key="tt_show_planned", persist_state="session",
+        "Show what was planned", key="tt_show_planned", persist_state="session",
         **_seed("tt_show_planned", value=True),
-        help="Your work calendar's events, drawn as a grey wash behind the tracked blocks.")
+        help="Your work calendar's events (grey) and your own Planner blocks (blue, dashed), "
+             "drawn as a wash behind the tracked blocks.")
     color_by = LEVELS[color_by_label]
 
     # The day picker holds a WEEKDAY NUMBER rather than a date or a label: the week nav above
@@ -1104,6 +1180,20 @@ with tab_cal:
 
     chart_title = (f"Week of {week_label}" if week_view else
                    f"{(week_start + pd.Timedelta(view_days[0], 'D')):%A %d %B %Y}")
+
+    # What the wash will actually DRAW in the columns on screen -- the chart does this same
+    # day filtering internally, repeated here only so the alt text and the caption below can
+    # name the layers that are really there. Both kinds are described or neither is: naming
+    # an encoding that nothing on screen uses is its own kind of wrong.
+    shown_wash = ([b for b in planned_blocks if week_view or b["day"] in view_days]
+                  if show_planned else [])
+    wash_cal_hours = sum(b["hours"] for b in shown_wash if b.get("kind") != "planner")
+    wash_own_hours = sum(b["hours"] for b in shown_wash if b.get("kind") == "planner")
+    wash_phrase = " and ".join(
+        p for p in ("your calendar's events (grey)" if any(
+                        b.get("kind") != "planner" for b in shown_wash) else "",
+                    "your own Planner blocks (blue, dashed)" if any(
+                        b.get("kind") == "planner" for b in shown_wash) else "") if p)
     chart_event = st.plotly_chart(
         kc.fig_week_calendar(chart_segments, week_start, color_by=color_by,
                              colors=colors_for(color_by), now=chart_now,
@@ -1114,7 +1204,7 @@ with tab_cal:
         on_select="rerun", selection_mode="points",
         alt=(f"{chart_title}: each block is a time entry, coloured by "
              f"{color_by_label.lower()}."
-             + (" Calendar events are drawn as a grey wash underneath." if show_planned else "")
+             + (f" The wash underneath is {wash_phrase}." if wash_phrase else "")
              + " Click a block to edit it — only the coloured (tracked) blocks are clickable."))
 
     clicked = kc.calendar_selection(chart_event)
@@ -1156,158 +1246,262 @@ with tab_cal:
         # reading the live `segments` -- that number is meant to be current, not tied to what
         # happens to be drawn.
         chart_tracked_hours = float(chart_segments["hours"].sum()) if len(chart_segments) else 0.0
-        shown_planned = (planned_hours if week_view else
-                         sum(b["hours"] for b in planned_blocks if b["day"] in view_days))
+        shown_planned = wash_cal_hours + wash_own_hours
         shown_tracked = (chart_tracked_hours if week_view else
                          (float(chart_segments[chart_segments["day"].isin(view_days)]["hours"].sum())
                           if len(chart_segments) else 0.0))
         span_word = "this week" if week_view else "that day"
         share = f" — {shown_tracked / shown_planned:.0%} of it" if shown_planned else ""
-        st.caption(f"Grey blocks are calendar events: **{kd.format_hm(shown_planned)}** planned "
-                   f"{span_word} against **{kd.format_hm(shown_tracked)}** tracked{share}. "
-                   "They're drawn for comparison only — not clickable, and no tooltip, so they "
-                   "can't steal a click meant for the block underneath. Each one carries its "
-                   "title; to turn one into real tracked time, use the table below."
-                   + (f"  \nAll-day events {span_word} (not drawn, they aren't blocks of work): "
-                      f"*{', '.join(all_day_titles)}*." if all_day_titles else ""))
+        # Split by kind only when BOTH are on screen -- one total plus a parenthetical is a
+        # sentence; two totals when there is only ever one of them is noise.
+        split = (f" ({kd.format_hm(wash_cal_hours)} from the calendar, "
+                 f"{kd.format_hm(wash_own_hours)} your own)"
+                 if wash_cal_hours and wash_own_hours else "")
+        # Only when there's actually something drawn for the shown day(s) -- in Week view
+        # shown_wash is always the full list whenever show_planned is true (see the kind-sum
+        # comment above), so this never empties there; in Day view it can, on a day with no
+        # wash of its own even though the WEEK has some elsewhere. Rendering unconditionally
+        # on show_planned alone used to produce "The wash behind the blocks is : **0m**
+        # planned  that day against..." -- a dangling colon describing a wash that isn't on
+        # screen at all.
+        if shown_wash:
+            st.caption(f"The wash behind the blocks is {wash_phrase}: "
+                       f"**{kd.format_hm(shown_planned)}** planned{split} "
+                       f"{span_word} against **{kd.format_hm(shown_tracked)}** tracked{share}. "
+                       "It's drawn for comparison only — not clickable, and no tooltip, so it "
+                       "can't steal a click meant for the block underneath. Each block carries "
+                       "its title; to turn a calendar event or planner block into real tracked "
+                       "time, use the table below.")
+        # All-day events are never drawn (no time of day to place them at), so listing them
+        # here doesn't depend on shown_wash at all -- only on whether one actually falls on
+        # the day(s) the chart is currently showing. kcal.events_in_week's own per-occurrence
+        # day index (0-6 Monday-first, same convention planned_blocks' own "day" field uses)
+        # is what lets this agree with span_word in Day view -- the old code built this from
+        # the WHOLE WEEK's all-day events unfiltered, so a Day-view caption said "that day"
+        # while listing every all-day event in the week, including ones on other days.
+        shown_all_day = [e for e in all_day_events if week_view or e["day"] in view_days]
+        if shown_all_day:
+            st.caption(f"All-day events {span_word} (not drawn, they aren't blocks of work): "
+                       f"*{', '.join(sorted({e['title'] for e in shown_all_day}))}*.")
 
-    # --- turning a calendar event into a tracked entry ---------------------------------------
-    if planned_events:
+    # --- turning a calendar event or a planned block into a tracked entry ---------------------
+    # Renamed from "...from the calendar" -- a planner block already carries its own tags, so
+    # listing it here is the one place that pre-filed work can become a tracked entry in one
+    # click, same as a meeting always could. "Track something from the calendar or your plan"
+    # says so without pretending the two are the same kind of thing underneath.
+    # --- planner blocks waiting on a delayed "mark done" write ---------------------------------
+    # A block lands here when its own tracked entry was already written (kd.save_time_entries
+    # succeeded, in the Add handler below) but kd.save_planner_blocks then failed to record that
+    # against it. The entry is real and must never be recreated, so the block is excluded from
+    # planner_items entirely -- never offered for re-ticking -- until this finishes the one write
+    # it's still owed.
+    pending_marks = dict(st.session_state.get("tt_pending_done_marks", {}))
+    if pending_marks:
+        st.warning(
+            f"{len(pending_marks)} planner block(s) were logged as tracked time, but "
+            "planner_blocks.csv was locked (open elsewhere) so they couldn't be marked done "
+            "yet. The time is already tracked — nothing below will re-add it; this only "
+            "finishes marking the block(s) themselves.", icon="⚠️")
+        if st.button("🔁 Finish marking them done", key="tt_retry_pending_marks"):
+            marked_blocks = planner_store
+            for block_id, new_id in pending_marks.items():
+                marked_blocks = kd.update_planner_block(
+                    marked_blocks, block_id, done_entry_id=new_id)
+            try:
+                kd.save_planner_blocks(marked_blocks)
+            except PermissionError:
+                st.error("Still locked — close planner_blocks.csv and try again.")
+            else:
+                st.session_state.pop("tt_pending_done_marks", None)
+                st.rerun()
+    planner_items = [p for p in _planner_week_items(planner_store, week_start)
+                     if p["id"] not in pending_marks]
+    if planned_events or planner_items:
         st.divider()
-        st.markdown("##### 📅 Track something from the calendar")
-        st.caption("Tick a meeting you actually attended, file it the way the rest of the "
-                   "dashboard expects, and it becomes a tracked entry with the event's own "
-                   "times. The ✓ column says how much of it you've already tracked, so a "
-                   "meeting doesn't get added twice.")
+        st.markdown("##### 📅 Track something from the calendar or your plan")
+        st.caption("Tick a meeting you attended or a planned block you actually did, file it "
+                   "the way the rest of the dashboard expects, and it becomes a tracked entry. "
+                   "A planner block already carries its own tags, so its row arrives filed "
+                   "already — a calendar event still needs filing. The ✓ column says whether "
+                   "it's already tracked (a meeting) or already logged (a planner block), so "
+                   "nothing gets added twice.")
         # kcal.tracked_overlap walks the whole entries frame itself, unfiltered by week -- scope
         # it down to the entries that could possibly overlap THIS week first (same overlap test
-        # kd.entry_segments uses), and compute each event's overlap once rather than twice.
+        # kd.entry_segments uses), and compute each event's overlap once rather than twice. Only
+        # the Google-event rows use this at all -- a planner row's own "already logged" check is
+        # its own stored `done` flag (see _planner_week_items), not an overlap guess.
         week_overlap_entries = entries[
             ~((entries["end_dt"] <= week_start) | (entries["start_dt"] >= week_end))]
-        event_rows = pd.DataFrame([{
-            "Track": False,
-            "✓": ("already tracked" if (ov := kcal.tracked_overlap(e, week_overlap_entries))
-                  >= 0.9 * max(e["hours"], 1e-9) else ("partly" if ov > 0.05 else "")),
-            "Event": e["title"].replace("\n", " ")[:70],
-            "When": f"{e['from']:%a %d} {e['from']:%H:%M}–{e['to']:%H:%M}",
-            "Hours": kd.format_hm(e["hours"]),
-            "Project": [], "Category": [], "Major task": [],
-        } for e in planned_events])
+
+        # ONE list, not two separate grids -- a planner row and a Google row share every column
+        # except how the ✓ check and the tag cells are filled, and sharing lets one ticked batch
+        # add both kinds in a single click. `kind` rides along per item so the loop below knows
+        # which write path each row takes.
+        track_items = ([("event", e) for e in planned_events]
+                       + [("planner", p) for p in planner_items])
+        track_rows_list = []
+        for kind, item in track_items:
+            if kind == "event":
+                ov = kcal.tracked_overlap(item, week_overlap_entries)
+                check = ("already tracked" if ov >= 0.9 * max(item["hours"], 1e-9)
+                         else ("partly" if ov > 0.05 else ""))
+                project_cell, category_cell, major_cell = [], [], []
+            else:
+                check = "already tracked" if item["done"] else ""
+                project_cell = kd.tag_to_cell(item["project"])
+                category_cell = kd.tag_to_cell(item["category"])
+                major_cell = kd.tag_to_cell(item["major_task"])
+            track_rows_list.append({
+                "Track": False,
+                "Kind": "📅 Calendar" if kind == "event" else "🗓️ Planned",
+                "✓": check,
+                "Item": item["title"].replace("\n", " ")[:70],
+                "When": f"{item['from']:%a %d} {item['from']:%H:%M}–{item['to']:%H:%M}",
+                "Hours": kd.format_hm(item["hours"]),
+                "Project": project_cell, "Category": category_cell, "Major task": major_cell,
+            })
+        track_rows = pd.DataFrame(track_rows_list)
         # Keyed only on week_start would miss a row-set change from the calendar's own 10-minute
-        # cache TTL or the "🔄 Refresh now" button above -- either can reshape `planned_events`
-        # without the week changing, and st.data_editor tracks edits by row POSITION, so a tick
-        # made just before a refetch lands could otherwise be misattributed to the wrong event.
-        # The signature is each event's own occurrence key (kcal.occurrence_key, uid paired with
-        # its local start), not its bare uid: a recurring event hands the SAME uid to all of its
-        # expanded occurrences, so a week of daily meetings signs as the same string however its
-        # rows are reordered. Folding that in forces a fresh widget the moment the fetched event
-        # list changes shape -- same fix as the entries editor above and kpi_gains_editor.py's
-        # row-identity keys.
+        # cache TTL or the "🔄 Refresh now" button, OR a change to the planner store between a
+        # tick and this click (a save elsewhere on this page, or the Planner itself editing,
+        # converting or rescheduling a block) -- any of those can reshape the row set, or change
+        # what a row MEANS, while st.data_editor still tracks edits by row POSITION, so a tick
+        # made just before one lands could otherwise be misattributed to the wrong row. The
+        # calendar half of the signature is each event's own occurrence key (kcal.occurrence_key,
+        # uid paired with its local start), not its bare uid, for the reason already noted below
+        # (a recurring event hands the SAME uid to every expanded occurrence). The planner half
+        # folds in each block's own id, DONE STATE and times -- the three things that can change
+        # out from under a row without its row COUNT changing at all (a block gets converted ->
+        # done flips; a block gets rescheduled -> its times move), neither of which the row set
+        # itself would otherwise reveal. Same fix as the entries editor above and
+        # kpi_gains_editor.py's row-identity keys.
         events_sig = "-".join(str(e.get("key", "")) for e in planned_events)
-        events_key = f"tt_events_{week_start.date()}_{events_sig}"
-        picked_events = st.data_editor(
-            event_rows, hide_index=True, width="stretch", num_rows="fixed", key=events_key,
-            disabled=["✓", "Event", "When", "Hours"],
+        planner_sig = "-".join(f"{p['id']}:{p['done']}:{p['from'].isoformat()}:{p['to'].isoformat()}"
+                               for p in planner_items)
+        track_key = f"tt_track_{week_start.date()}_{events_sig}|{planner_sig}"
+        picked_rows = st.data_editor(
+            track_rows, hide_index=True, width="stretch", num_rows="fixed", key=track_key,
+            disabled=["Kind", "✓", "Item", "When", "Hours"],
             column_config={
                 "Track": st.column_config.CheckboxColumn("Track", default=False, width="small"),
+                "Kind": st.column_config.TextColumn("Kind", width="small"),
                 "✓": st.column_config.TextColumn("✓", width="small",
-                                                 help="Whether tracked time already covers this event."),
+                                                 help="Whether tracked time already covers this."),
                 **{label: st.column_config.MultiselectColumn(
                     label, options=options[key], accept_new_options=True, color="primary")
                    for label, key in (("Project", "projects"), ("Category", "categories"),
                                       ("Major task", "major_tasks"))},
             },
         )
-        if st.button("➕ Add the ticked events as entries", key=f"tt_events_add_{week_start.date()}",
+        if st.button("➕ Add the ticked as entries", key=f"tt_track_add_{week_start.date()}",
                      type="primary"):
             updated, added, overfilled = entries, 0, False
-            for event, (_, row) in zip(planned_events, picked_events.iterrows()):
+            newly_done = []  # (planner block id, new tracked-entry id) -- marked done below
+            for (kind, item), (_, row) in zip(track_items, picked_rows.iterrows()):
                 if not bool(row["Track"]):
+                    continue
+                # A planner block already converted is skipped even if ticked. It only ever
+                # comes in UNTICKED (see track_rows_list above), but nothing in the grid itself
+                # stops a careless "tick all" from ticking it anyway -- this is the real guard:
+                # it reads the CURRENT done state (planner_store, as loaded for this run), not
+                # the grid's own ✓ text, so the same block can't be logged twice either way --
+                # from here twice, or from here and then the Planner's own "Log as tracked time".
+                if kind == "planner" and item["done"]:
                     continue
                 for label in ("Project", "Category", "Major task"):
                     overfilled |= kd.tag_cell_overfilled(row[label])
-                updated = kd.add_entry(
-                    updated, event["from"], event["to"],
-                    description=event["title"].replace("\n", " "),
-                    project=kd.tag_from_cell(row["Project"]),
-                    category=kd.tag_from_cell(row["Category"]),
-                    major_task=kd.tag_from_cell(row["Major task"]))
+                if kind == "event":
+                    updated = kd.add_entry(
+                        updated, item["from"], item["to"],
+                        description=item["title"].replace("\n", " "),
+                        project=kd.tag_from_cell(row["Project"]),
+                        category=kd.tag_from_cell(row["Category"]),
+                        major_task=kd.tag_from_cell(row["Major task"]))
+                else:
+                    # tool/special_project/description carry over from the BLOCK's own stored
+                    # values, not the grid (which has no columns for them) -- same as Planner's
+                    # own _log_block_as_entry. Project/Category/Major task come from the grid's
+                    # own (editable, pre-filled) cells instead, so a last-minute correction here
+                    # still lands the way it would for a Google event. tool/special_project are
+                    # not real columns on this demo's time_entries.csv (TIME_ENTRY_COLS has no
+                    # such fields) -- kd.add_entry's own fields-filter silently drops them, same
+                    # as it already does for any unrecognized kwarg.
+                    new_id = kd.new_entry_id()
+                    updated = kd.add_entry(
+                        updated, item["from"], item["to"], id=new_id,
+                        description=item["description"],
+                        project=kd.tag_from_cell(row["Project"]),
+                        category=kd.tag_from_cell(row["Category"]),
+                        major_task=kd.tag_from_cell(row["Major task"]),
+                        tool=item["tool"], special_project=item["special_project"])
+                    newly_done.append((item["id"], new_id))
                 added += 1
             if overfilled:
                 st.warning("A tag cell holds more than one tag — only the first one is saved.", icon="⚠️")
             if not added:
                 st.info("Nothing ticked — nothing added.")
             else:
-                # The grid's own key, so the ticks actually go: adding entries changes the ✓
-                # column but not the row set, so the signature -- and with it the widget --
-                # survives the rerun, and ticks left behind would be added a second time by a
-                # second click. Same reason away_key/editor_key are hoisted rather than respelt.
-                st.session_state.pop(events_key, None)
-                save_entries(updated, f"Added {added} entr{'y' if added == 1 else 'ies'} from the "
-                                      "calendar. Edit their times in the table below if they ran over.")
+                # The entry is written FIRST, any planner block(s) marked done SECOND: if the
+                # second write fails, the first has already landed, so that's reported clearly
+                # rather than left as a silent inconsistency -- never the other way round, since
+                # a done_entry_id pointing at an entry that was never written would read as done
+                # forever (kd.load_planner_blocks only derives `done` from an id that's actually
+                # a real row in time_entries.csv). Same order as the Planner's own
+                # _log_block_as_entry; not routed through save_entries() here because that
+                # function reruns immediately after writing entries, which would never give the
+                # planner write its turn.
+                try:
+                    kd.save_time_entries(updated)
+                except PermissionError:
+                    st.error("Couldn't save — time_entries.csv is open elsewhere (or locked by "
+                             "OneDrive). Close it and try again. Nothing was written.")
+                else:
+                    # The entries are safely on disk the moment this line is reached -- pop the
+                    # grid's own key UNCONDITIONALLY from here on, regardless of what happens to
+                    # the planner write below. A past version of this code only popped it when
+                    # the planner write ALSO succeeded, which left every just-added row still
+                    # ticked under its OLD key whenever planner_blocks.csv happened to be locked
+                    # -- the next click (after closing the lock) re-ran the whole loop above
+                    # against a FRESH reload of entries that already contained them, silently
+                    # duplicating every one. Popping here, before the planner write is even
+                    # attempted, rules that out for good. Same reason away_key/editor_key are
+                    # hoisted rather than respelt elsewhere on this page.
+                    st.session_state.pop(track_key, None)
+                    remember_tags(updated)
+                    flash = (f"Added {added} entr{'y' if added == 1 else 'ies'}. Edit their "
+                             "times in the table below if they ran over.")
+                    if newly_done:
+                        marked_blocks = planner_store
+                        for block_id, new_id in newly_done:
+                            marked_blocks = kd.update_planner_block(
+                                marked_blocks, block_id, done_entry_id=new_id)
+                        try:
+                            kd.save_planner_blocks(marked_blocks)
+                        except PermissionError:
+                            # The entries above are safe and will never be re-added (see the pop
+                            # above) -- only the planner's own "done" link failed to save. Stash
+                            # it: the "🔁 Finish marking them done" banner near the top of this
+                            # grid retries ONLY this write, never touching time_entries.csv
+                            # again, and the block is pulled out of planner_items entirely (see
+                            # pending_marks above) so it can't be re-ticked and logged a second
+                            # time while it waits.
+                            pending = dict(st.session_state.get("tt_pending_done_marks", {}))
+                            pending.update(dict(newly_done))
+                            st.session_state["tt_pending_done_marks"] = pending
+                            flash += (f" {len(newly_done)} planner block(s) couldn't be marked "
+                                      "done — planner_blocks.csv is locked elsewhere; see the "
+                                      "notice above once this reloads.")
+                    st.session_state["tt_flash"] = flash
+                    st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
+                    st.rerun()
 
     # --- connecting it ------------------------------------------------------------------------
+    # The connect/refresh UI now lives on the Planner (built around the calendar); this page
+    # still needs the calendar DATA for its own wash (loaded above), so it just points there.
     connected = bool(cal_settings["url"])
-    with st.expander("📅 " + ("Google Calendar — connected" if connected
-                              else "Connect your Google Calendar (no coding needed)"),
-                     expanded=not connected):
-        st.markdown("""
-**What this does.** It *reads* your calendar and draws your meetings behind the tracked
-blocks, so you can see what the week was meant to be next to what it actually was. It can
-never change, add or delete anything in your calendar — the address below is read-only.
-
-**Getting the address — six clicks, no coding:**
-
-1. Open **Google Calendar** in a browser on a computer (this can't be done in the phone app).
-2. Hover the calendar you want in the left-hand list, click its **⋮** menu, and choose
-   **Settings and sharing**.
-3. Scroll right down to **Integrate calendar**.
-4. Copy **Secret address in iCal format** — the long one ending in `.ics`. Click the eye
-   icon first if it's hidden.
-5. Paste it in the box below and click **Save**.
-6. That's it. Your meetings appear behind the week.
-
-**Secret or public?** Either works — the dashboard just downloads the file. The **public**
-address (`.../public/basic.ics`) only exists while the calendar is shared publicly with the
-whole internet, which a work calendar shouldn't be; if it isn't, Google answers 404. The
-**secret** address works whatever the sharing settings are, which is why it's the one to use.
-Treat it like a password: anyone who has it can read that calendar. It's stored on this
-computer only, and never in the project folder.
-""")
-        new_url = st.text_input(
-            "Secret iCal address", value=cal_settings["url"], type="password",
-            placeholder="https://calendar.google.com/calendar/ical/…/private-…/basic.ics",
-            help="Shown as dots because it's a credential. Paste over it to replace it.")
-        e1, e2 = st.columns([2, 1.4])
-        new_email = e1.text_input(
-            "Your email on that calendar (optional)", value=cal_settings["email"],
-            placeholder="you@example.org",
-            help="Only used to drop meetings you declined — they're not planned work. "
-                 "Leave it blank and every event is shown.")
-        new_skip = e2.checkbox("Skip meetings I declined", value=cal_settings["skip_declined"],
-                               disabled=not new_email)
-
-        b1, b2, b3 = st.columns([1, 1, 2])
-        if b1.button("💾 Save", key="tt_cal_save", type="primary"):
-            try:
-                kcal.save_settings(url=new_url.strip(), email=new_email.strip(),
-                                   skip_declined=bool(new_skip))
-            except kcal.CalendarError as exc:
-                st.error(str(exc))
-            else:
-                fetch_calendar.clear()
-                st.session_state["tt_flash"] = ("Calendar settings saved."
-                                                if new_url.strip() else "Calendar disconnected.")
-                st.rerun()
-        if b2.button("🔄 Refresh now", key="tt_cal_refresh", disabled=not connected,
-                     help="The calendar is re-downloaded every 10 minutes anyway."):
-            st.session_state["tt_cal_bust"] = st.session_state.get("tt_cal_bust", 0) + 1
-            st.rerun()
-        if connected and cal_payload:
-            b3.caption(f"Last downloaded **{cal_payload['fetched_at']:%a %d %b, %H:%M}** · "
-                       f"{len(planned_events)} event(s) this week.")
-        elif connected and cal_error:
-            b3.caption("Not reachable right now.")
+    if not connected:
+        st.caption("📅 No calendar connected yet — connect one on the **Planner** page to see "
+                   "your meetings behind the tracked blocks here.")
     st.divider()
     # --- editing entries directly ---------------------------------------------------------
     # A plain, unkeyed st.expander's open/closed state is just whatever Python's `expanded=`

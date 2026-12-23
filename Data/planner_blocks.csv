@@ -1,0 +1,6 @@
+﻿id;start;end;all_day;project;category;major_task;tool;special_project;description;sp_task_id;done_entry_id
+pb_414036f1f302;2026-12-24T00:00:00;;True;Org & Admin;Projects;;;;Draft the quarterly report outline;;
+pb_cfd2a81ca1f4;2026-12-23T14:00:00;2026-12-23T16:00:00;False;;Development;code;;Open Analysis Toolkit;Work on milestone 2 analysis module;03a2a31d;
+pb_b4a8892b5ff0;2026-12-03T10:45:00;2026-12-03T11:21:00;False;STRUCT_002;Meetings/Comms;;;;catch-up with the group;;te_demo0057
+pb_3753502f1dbf;2026-12-29T09:00:00;2026-12-29T10:30:00;False;IMG_015;Projects;Review;QC Dashboard;;Check QC dashboard output against latest run;;
+pb_0b9bbe86ed76;2026-12-30T00:00:00;;True;;Projects;;;Request Triage Tool;Prep milestone 2 deliverable;8b34937b;

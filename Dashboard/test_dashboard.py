@@ -33,6 +33,7 @@ PAGES = [
     "pages/7_CV.py",
     "pages/8_Time_Tracker.py",
     "pages/9_Data_Health.py",
+    "pages/10_Planner.py",
 ]
 
 

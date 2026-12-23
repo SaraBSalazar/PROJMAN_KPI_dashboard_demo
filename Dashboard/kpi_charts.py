@@ -1,6 +1,7 @@
 """Plotly figure builders for the KPI dashboard — ported from the analysis notebook,
 parameterized so each chart takes already-filtered data instead of reading module globals."""
 
+import datetime as dt
 import math
 import textwrap
 
@@ -27,15 +28,23 @@ _LIGHT_THEME = dict(
     INK=INK, MUTED=MUTED, GRID=GRID, BASELINE=BASELINE,
     TL_INK_PRIMARY=TL_INK_PRIMARY, TL_INK_SECONDARY=TL_INK_SECONDARY, TL_INK_MUTED=TL_INK_MUTED,
     TL_GRID=TL_GRID, TL_BASELINE=TL_BASELINE, TL_SURFACE=TL_SURFACE,
+    # Same hex as kpi_style.py's own LIGHT/DARK "accent" and GAIN_STATE_COLORS["In use"] --
+    # reusing the app's one established accent blue rather than inventing a new hue, for the
+    # Planner month grid's "today" mark (fig_planner_month), which has to read as a distinct
+    # colour from the ink-grey family TL_INK_PRIMARY/SECONDARY/MUTED already use for text,
+    # chips and the selection ring.
+    TL_ACCENT="#1f5c99",
 )
 _DARK_THEME = dict(
     INK="#e8e8e6", MUTED="#a3a39e", GRID="#3c3b38", BASELINE="#8a8a86",
     TL_INK_PRIMARY="#f2f1ee", TL_INK_SECONDARY="#d0cec7", TL_INK_MUTED="#938f87",
     TL_GRID="#3c3b38", TL_BASELINE="#59564f", TL_SURFACE="#20201e",
+    TL_ACCENT="#4a84c9",
 )
 
 
 _DARK = False
+TL_ACCENT = "#1f5c99"
 
 
 def set_theme(dark):
@@ -3597,6 +3606,23 @@ MAX_PLOT_HEIGHT = 1400
 # update_layout call at the bottom so the pixels-per-minute maths can subtract them; the two
 # must stay in step, which is why they are named here rather than written twice.
 MARGIN_TOP = 110
+# The top margin when show_title=False suppresses the in-figure title+subtitle entirely (the
+# Planner draws its own heading above the chart instead -- see that parameter's docstring).
+# With no title to reserve room for, only the day headers (xaxis side="top" ticktext, two
+# lines) need space above the plot. MEASURED via kaleido, not estimated, the same way
+# LABEL_PX_NEEDED was: rendered a title-less figure at a sweep of candidate margins and
+# measured the header's own rendered ink (a PNG pixel scan, not the SVG text-node geometry --
+# Plotly's tick-label placement here turned out to ignore margin.t below a floor rather than
+# scale with it, which only showed up by looking at where the text actually landed) across
+# both themes, two real weeks, and both the sidebar-closed (1120px) and sidebar-open (820px,
+# MIN_SUPPORTED_CHART_PX) widths -- identical in every case, confirming the header's own
+# height is pure font geometry, independent of width/content/theme. 44 is the exact flush
+# point: below it the header's second line draws PAST the plot's top edge (Plotly does not
+# clip an unclipped "above"-layer element to a too-small margin, it just overlaps), and at or
+# above it the header sits a fixed 4px clear of the gridline with no overlap. 48 is that
+# floor plus 4px of deliberate headroom -- MARGIN_TOP's own ~62px beyond this is exactly what
+# the title+subtitle text block (and the gap automargin held around it) was costing.
+MARGIN_TOP_NO_TITLE = 48
 MARGIN_BOTTOM = 60
 # The same for the sides. These matter for the LABEL WIDTH budget the way the top/bottom
 # pair matters for the height one: blocks are drawn in the plot area, so the pixels a
@@ -3665,6 +3691,60 @@ LABEL_EXTRA_LINE_PX = 12
 # would just draw it spilling over the edges. Nothing backstops this number, so it has to be
 # the real height: ~12px for a 10px line plus the label's 3px padding top and bottom.
 PLANNED_LABEL_PX_NEEDED = 18
+# The wash carries two different things now: the work calendar's own events (the original, and
+# what a block that doesn't say is read as) and the Planner page's own timed blocks, arriving
+# via kd.planner_wash_blocks. They have to be told apart at a glance, and NOT by a palette hue
+# -- the wash sits deliberately outside the colour-means-category system the bars above it use
+# (see _add_planned_layer), so a hue here would claim planned time is another category to
+# compare Projects and categories against. Two low-opacity greys would not tell them apart
+# either. What is left is fill, edge and the printed name, and all three are used: the calendar
+# keeps its neutral ink wash and solid edge, and a planner block takes an accent TINT with a
+# DASHED edge and an accent label -- the accent being the app's one established blue
+# (TL_ACCENT), already what the month grid marks "today" with, rather than a new hue invented
+# here.
+PLANNED_KIND_DEFAULT = "calendar"
+# The dash as an explicit pattern rather than Plotly's named "dash": on a box only ~17px tall
+# the named pattern draws two or three long strokes per side and reads as a broken box rather
+# than a dashed one -- the same thing fig_planner_month's own event chips ran into.
+PLANNER_EDGE_DASH = "3px,2px"
+
+
+def _planned_styles():
+    """Fill / edge / dash / label colour / legend name, per wash kind.
+
+    Built per call rather than held as a module-level dict: set_theme() swaps every TL_*
+    colour wholesale via globals(), so a dict built at import would freeze whichever theme
+    happened to be loaded first and go on painting light-theme washes on a dark page.
+
+    `rank` is the legendrank each kind's own swatch gets. Both sit below the traces' default
+    1000 so the wash swatches stay ahead of the coloured groups, and the calendar keeps the
+    first slot it had when it was the layer's only swatch."""
+    return {
+        "calendar": dict(fill=_rgba(TL_INK_SECONDARY, 0.13),
+                         edge=_rgba(TL_INK_SECONDARY, 0.40), dash="solid",
+                         ink=TL_INK_SECONDARY, name="Planned (calendar)", rank=500),
+        "planner": dict(fill=_rgba(TL_ACCENT, 0.13),
+                        edge=_rgba(TL_ACCENT, 0.55), dash=PLANNER_EDGE_DASH,
+                        ink=TL_ACCENT, name="Planned (your plan)", rank=501),
+    }
+
+
+def _planned_kind(block):
+    """The normalized "kind" of one `planned`-list block -- a plain dict, as every caller's
+    own list holds them (kpi_calendar.planned_blocks / kd.planner_wash_blocks), never a
+    pandas Series, so a plain `(block or {}).get(...)` is safe here (see _add_planned_layer's
+    own per-row resolution for the pd.isna-flavoured version it needs against a DataFrame
+    row instead, and why: bool(nan) is True, so `nan or ""` would yield the nan itself)."""
+    return str((block or {}).get("kind") or "").strip() or PLANNED_KIND_DEFAULT
+
+
+def _planned_kinds(planned):
+    """The distinct wash kinds in a `planned` list, resolved exactly as _add_planned_layer
+    resolves them -- so "how many legend swatches will the wash contribute" can be answered
+    without drawing it. fig_week_calendar's showlegend needs that count rather than a bare
+    "is there a wash at all": with two kinds on screen the legend earns its place even when
+    the tracked blocks are all one colour group, which `bool(planned)` could not say."""
+    return {_planned_kind(b) for b in (planned or [])}
 
 
 def _truncate(text, max_chars):
@@ -3726,13 +3806,30 @@ def _selection_outline(kinds_ids, selected, base_color, base_width):
     return colors, widths
 
 
-def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
-    """Calendar events as a wash behind the tracked blocks -- what the week was *supposed*
+def _add_planned_layer(planned, px_per_min=1.0, px_per_x=1.0):
+    """Planned time as a wash behind the tracked blocks -- what the week was *supposed*
     to be, with what it actually was drawn on top.
 
-    Deliberately not a palette hue: planned time isn't another category, and giving it one
-    would say it belongs in the same comparison as Projects and Admin. It gets ink at low
-    opacity, so a tracked block always reads as sitting on top of it.
+    Returns a LIST of shape dicts for the caller to extend its own accumulator with, rather
+    than taking a `fig` and calling fig.add_shape() once per block directly. Plotly's add_shape
+    deep-copies and re-validates the WHOLE accumulated shapes array on every call, so a loop of
+    N calls costs O(N^2) -- measured on this install, 160 shapes is ~186x slower added one at a
+    time than built as a plain list and assigned once via fig.update_layout(shapes=...). A real
+    week with calendar events pays this twice over: once here, once for fig_week_calendar's own
+    hour-grid loop just before this is called -- see that function's own shapes accumulator.
+
+    Two things can be planned, and each block says which it is in its own optional "kind":
+    "calendar" (the work calendar's own events, and what a block that doesn't say is read as)
+    or "planner" (the Planner page's own timed blocks, via kd.planner_wash_blocks). They
+    arrive as ONE list, not two parameters, and that is deliberate: two lists would mean two
+    pack_lanes calls over data that overlaps in time, so a planner block and a meeting at the
+    same hour would not lane-pack against each other and would paint over one another -- the
+    exact failure the single packed wash already avoids for two double-booked meetings.
+
+    Deliberately not a palette hue, for either kind: planned time isn't another category, and
+    giving it one would say it belongs in the same comparison as Projects and Admin. Both
+    get a low-opacity fill, so a tracked block always reads as sitting on top. The two are
+    told apart by fill, edge and the legend name instead -- see _planned_styles.
 
     Overlapping events are lane-packed exactly like tracked stretches, by the same function.
     A double-booked hour is common in a real calendar -- a group meeting and a photo call at
@@ -3767,25 +3864,49 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
     knows and this function does not.
     """
     if not planned:
-        return
+        return []
     packed = pack_lanes(pd.DataFrame(planned))
     planned_drawn = drawn_minutes(packed)
-    wash, edge = _rgba(TL_INK_SECONDARY, 0.13), _rgba(TL_INK_SECONDARY, 0.40)
+    styles = _planned_styles()
+    # Which kinds have already put a swatch in the legend. One per KIND, not one for the whole
+    # layer as it was when the wash only ever drew calendar events -- otherwise the first block
+    # drawn carries the only swatch and whichever kind it happens to be names both.
+    legended = set()
     label_min_minutes = max(LABEL_MIN_MINUTES_FLOOR,
                             math.ceil(PLANNED_LABEL_PX_NEEDED / max(px_per_min, 1e-9)))
-    for i, (idx, row) in enumerate(packed.iterrows()):
+    shapes = []
+    for idx, row in packed.iterrows():
+        # "kind" is OPTIONAL: kpi_calendar.planned_blocks has never set it, so an all-calendar
+        # list has no such column at all (.get -> None) and a MIXED one leaves the calendar
+        # rows as NaN. Both have to fall back to "calendar" -- and NaN is why this is pd.isna
+        # rather than the usual `str(x or "")`: bool(nan) is True in Python, so `nan or ""`
+        # evaluates to the nan itself and str() then yields the literal "nan". That still
+        # picked the right STYLE (styles.get("nan") falls back), but it put those blocks in a
+        # legendgroup of their own -- so a list holding both an unlabelled block and an
+        # explicit kind="calendar" one drew the swatch twice. Same trap as kd._key_text's.
+        raw_kind = row.get("kind")
+        kind = ("" if raw_kind is None or pd.isna(raw_kind)
+                else str(raw_kind).strip()) or PLANNED_KIND_DEFAULT
+        style = styles.get(kind) or styles[PLANNED_KIND_DEFAULT]
         lanes = max(int(row["lanes"]), 1)
         lane_width = PLANNED_WIDTH / lanes
         x0 = row["day"] - PLANNED_WIDTH / 2 + row["lane"] * lane_width
         y0 = row["start_min"]
-        fig.add_shape(
-            # "between" (not "below") puts the wash above the hour gridlines but still under
-            # the tracked bars -- "below" is beneath the grid too, which left a 15:00 line
-            # drawn straight across a 14:00-16:00 meeting that the old bar trace had covered.
-            type="rect", xref="x", yref="y", layer="between",
+        shapes.append(dict(
+            # "below", NOT "between", even though "between" is what this layer's job actually
+            # describes (above the hour grid, under the tracked bars). Plotly 6.9.0 will not
+            # re-render a "between"-layer shape when its legend swatch is clicked: it sets
+            # visible="legendonly" on the shape and then leaves the ink on screen, so the
+            # swatch below looks clickable and does nothing. Verified in a real browser against
+            # all three layers -- "above" and "below" both toggle, "between" alone is dead.
+            # "below" is beneath the hour GRID too, which is why fig_week_calendar draws that
+            # grid as shapes ahead of this call rather than as yaxis gridlines: shapes paint in
+            # insertion order, so the wash still covers the hour lines exactly as it did.
+            type="rect", xref="x", yref="y", layer="below",
             x0=x0, x1=x0 + max(lane_width - LANE_GAP, 0.04),
             y0=y0, y1=y0 + planned_drawn.loc[idx],
-            fillcolor=wash, line=dict(color=edge, width=1),
+            fillcolor=style["fill"],
+            line=dict(color=style["edge"], width=1, dash=style["dash"]),
             # Truncated to what the lane can hold IN PIXELS, through the same _label_chars
             # the tracked blocks use -- measured off PLANNED_WIDTH, which is this layer's own
             # geometry, not COLUMN_WIDTH's. Left full, a half-width lane fits no title at all,
@@ -3797,23 +3918,26 @@ def _add_planned_layer(fig, planned, px_per_min=1.0, px_per_x=1.0):
             label=dict(
                 text=(_truncate(row["title"], _label_chars(px_per_x, PLANNED_WIDTH, lanes))
                       if row["end_min"] - row["start_min"] >= label_min_minutes else ""),
-                font=dict(size=10, color=TL_INK_SECONDARY),
+                font=dict(size=10, color=style["ink"]),
                 # Matches where the bar put it: pinned to the block's start (the top, on this
                 # downward axis) and centred across the lane, not ragged against its left edge.
                 textposition="top center", padding=3),
-            # One legend swatch for the layer, not one per event. Plotly draws a shape's legend
-            # item from the shape itself, so the first one carries the name and the rest join
-            # its legendgroup silently -- and toggling it still hides every planned block.
-            # legendrank below the traces' default 1000 keeps this swatch first, where being
-            # the first trace added used to put it.
-            name="Planned (calendar)", legendgroup="__planned__", showlegend=(i == 0),
-            legendrank=500,
-        )
+            # One legend swatch per KIND, not one per event and not one for the whole layer.
+            # Plotly draws a shape's legend item from the shape itself, so the first block of
+            # each kind carries that kind's name and the rest join its legendgroup silently --
+            # and toggling one swatch hides every block of that kind, and only that kind.
+            # legendrank below the traces' default 1000 keeps these swatches first, where being
+            # the first trace added used to put the single one.
+            name=style["name"], legendgroup=f"__planned_{kind}__",
+            showlegend=(kind not in legended), legendrank=style["rank"],
+        ))
+        legended.add(kind)
+    return shapes
 
 
 def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                       now=None, title=None, height=None, planned=None, selected=None,
-                      days=None):
+                      days=None, kind="tracked", show_title=True):
     """The week as a calendar grid: one column per day, time of day down the side, one
     rounded block per tracked stretch, colored by `color_by` ("category" or "project").
 
@@ -3826,10 +3950,14 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     chart itself; the top edge of a running block already is "now" while one is tracking, and
     idle there is nothing for a rule to mark.
 
-    `planned` is kpi_calendar.planned_blocks() output -- the work calendar's own events,
-    drawn as a wash behind everything so the week reads as "this is what was meant to
-    happen, and this is what did". They are never part of `colors`: planned time is not
-    another category to compare against the real ones.
+    `planned` is the wash behind everything, so the week reads as "this is what was meant to
+    happen, and this is what did". ONE list, carrying both kinds of planned time: whatever
+    kpi_calendar.planned_blocks() returns (the work calendar's own events) and whatever
+    kd.planner_wash_blocks() returns (the Planner page's own timed blocks), told apart by an
+    optional "kind" on each block -- see _add_planned_layer for why they share a list rather
+    than taking a parameter each, and for how the two are distinguished on screen. Neither is
+    ever part of `colors`: planned time is not another category to compare against the real
+    ones.
 
     `days` picks which of the week's columns are drawn, as weekday numbers (0 = Monday).
     The default is the whole week; passing a single day is the page's day view. It is a
@@ -3840,9 +3968,16 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     actually on screen. Expected to be contiguous (a whole week or one day);
     a gapped subset draws the days in between as empty columns rather than closing up.
 
-    `selected` is a ("tracked", entry id) pair -- the block last clicked, which can only ever
-    be a tracked one. That block gets a ring instead of its hairline, so the edit panel under
-    the chart is visibly attached to a block rather than floating free of it.
+    `selected` is a (kind, entry id) pair -- the block last clicked. That block gets a ring
+    instead of its hairline, so the edit panel under the chart is visibly attached to a block
+    rather than floating free of it.
+
+    `kind` tags every drawn bar's own customdata/selection identity -- "tracked" for the Time
+    Tracker's own blocks (the default), "planner" for the Planner page drawing its own blocks
+    through this same function. It is a PARAMETER for the same reason `days` is: the two are
+    the same chart over a different dataset, not two chart functions to keep in sync by hand.
+    It is NOT "planned" -- that is the grey calendar-event wash (_add_planned_layer), drawn as
+    layout shapes and deliberately inert; `kind` only ever applies to the clickable bar trace.
 
     `height` defaults to roughly a fixed number of pixels per hour SHOWN, so an hour is the
     same height whether the week spans a working day or (because something ran past midnight)
@@ -3851,7 +3986,25 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
 
     Day totals ride in the column headers and the week total in the subtitle: they are the
     numbers you read a calendar for, and they belong on the figure rather than in a caption
-    under it."""
+    under it.
+
+    `show_title` (default True) draws the in-figure title+subtitle as always -- the Time
+    Tracker's own week/day view. Passing False suppresses BOTH entirely and shrinks the top
+    margin to just what the day headers need (MARGIN_TOP_NO_TITLE, not MARGIN_TOP) -- for a
+    page that draws its own heading ABOVE the chart instead (the Planner's week view, which
+    sits an all-day chip row directly above the day headers and would otherwise have the
+    figure's own title+subtitle wedged between the two). `title`/the day-total subtitle text
+    are still computed as normal either way; only whether they're drawn changes, so a caller
+    that wants the subtitle's numbers for its own caption can still read them off `segments`/
+    `planned` itself the same way this function does.
+
+    The day header's own number is `segments`' hours only -- EXCEPT for `kind="planner"`,
+    where `planned`'s hours count too. Gated on `kind` rather than a new parameter: `kind`
+    already tells the Planner's own call apart from the Tracker's default ("tracked"), so a
+    separate flag would just be a second way to say the same thing. The two readings answer
+    different questions on purpose -- on the Tracker, grey is only context and the header
+    means "what I actually tracked"; on a PLANNING view the header means "how much of this
+    day is already spoken for", which a meeting absolutely counts toward."""
     colors = colors or {}
     week_start = pd.Timestamp(week_start).normalize()
     days = sorted({int(d) for d in (range(7) if days is None else days) if 0 <= int(d) <= 6})
@@ -3869,19 +4022,46 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         for day, hours in segments.groupby("day")["hours"].sum().items():
             if int(day) in day_totals:
                 day_totals[int(day)] = float(hours)
+    if kind == "planner" and planned:
+        # Planner's week view wants the day header to read "already spoken for", not
+        # "tracked" -- so a calendar meeting's hours count even on a day with no planner
+        # block of its own. See the docstring above. `planned` is allowed to be a MIXED list
+        # (the Time Tracker's own wash already can be, per _add_planned_layer's own contract)
+        # -- a "planner"-kind block is skipped here because it is already counted through
+        # `segments` above (kd.planner_wash_blocks mirrors the same blocks that produced
+        # those segments); only a "calendar"-kind block's hours get added, so a day's own
+        # planner time is never counted twice.
+        for b in planned:
+            if _planned_kind(b) == "planner":
+                continue
+            d = int(b["day"])
+            if d in day_totals:
+                day_totals[d] += float(b.get("hours") or 0)
     shown_total = sum(day_totals.values())
 
     title = title or f"Week of {format_week_label(week_start, week_start + pd.Timedelta(6, 'D'))}"
     fig = go.Figure()
 
     if not len(segments) and not planned:
-        fig.update_layout(**base_layout(title, width=None, height=360,
-                                        subtitle="Nothing tracked this day yet"
-                                        if len(days) == 1 else "Nothing tracked this week yet"),
-                          margin=dict(l=60, r=20, t=70, b=30))
+        span_word = "day" if len(days) == 1 else "week"
+        # `kind` already tells the Time Tracker's own calls ("tracked") apart from the
+        # Planner's ("planner") everywhere else in this function -- used here too, so an
+        # empty Planner week doesn't tell the viewer to "start the timer".
+        if kind == "planner":
+            empty_subtitle = f"Nothing planned this {span_word} yet"
+            empty_hint = "Add something, or schedule a task, and it shows up here"
+        else:
+            empty_subtitle = f"Nothing tracked this {span_word} yet"
+            empty_hint = "Start the timer, or add an entry by hand, and it shows up here"
+        layout = (base_layout(title, width=None, height=360, subtitle=empty_subtitle)
+                 if show_title else base_layout("", width=None, height=360, subtitle=None))
+        # No title/day-headers to reserve room for either way (the axes are hidden below) --
+        # just a touch less top margin than the title case, to keep the empty-state text
+        # roughly centred rather than pulled upward by an unused title band.
+        fig.update_layout(**layout, margin=dict(l=60, r=20, t=70 if show_title else 30, b=30))
         fig.update_xaxes(visible=False)
         fig.update_yaxes(visible=False)
-        _empty(fig, "Start the timer, or add an entry by hand, and it shows up here")
+        _empty(fig, empty_hint)
         return fig
 
     seg = segments.copy()
@@ -3920,10 +4100,11 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     # blocks are drawn in the plot area alone, so that is what "60px per hour" has to mean and
     # what the label cutoffs below have to measure against. An explicit `height` is a whole-
     # figure number (that is what Plotly takes), so the margins come back off it here.
-    plot_height = (height - MARGIN_TOP - MARGIN_BOTTOM if height else
+    margin_top = MARGIN_TOP if show_title else MARGIN_TOP_NO_TITLE
+    plot_height = (height - margin_top - MARGIN_BOTTOM if height else
                    min(max((hi - lo) / 60 * PX_PER_HOUR, MIN_PLOT_HEIGHT), MAX_PLOT_HEIGHT))
     plot_height = max(plot_height, 1)
-    chart_height = int(plot_height + MARGIN_TOP + MARGIN_BOTTOM)
+    chart_height = int(plot_height + margin_top + MARGIN_BOTTOM)
     px_per_min = plot_height / max(hi - lo, 1)
     label_min_minutes = max(LABEL_MIN_MINUTES_FLOOR, math.ceil(LABEL_PX_NEEDED / px_per_min))
     label_two_line_minutes = max(
@@ -3937,11 +4118,34 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     # no separate day-view factor to keep in step.
     px_per_x = (MIN_SUPPORTED_CHART_PX - MARGIN_LEFT - MARGIN_RIGHT) / len(days)
 
-    # Shapes with layer="between", so they sit above the hour gridlines but under the tracked
-    # bars however the two are ordered -- and, being shapes rather than points, take no part
-    # in click selection. (layer="below" would put them under the gridlines too; see
-    # _add_planned_layer, which was changed away from exactly that.)
-    _add_planned_layer(fig, planned, px_per_min, px_per_x)
+    # The hour grid, drawn as shapes rather than left to the y-axis (showgrid is off below).
+    # Shapes paint in insertion order within a layer, so drawing the hours HERE -- before the
+    # wash -- is what lets the wash sit on top of them while both stay under the tracked bars.
+    # That ordering used to come free from the wash's layer="between", which Plotly 6.9.0 then
+    # refuses to re-render on a legend click (see _add_planned_layer); doing it by hand is what
+    # buys back a working "Planned" swatch without moving a single pixel.
+    #
+    # A line landing exactly on `lo` or `hi` is skipped: the axis clips a gridline at the plot
+    # boundary, a shape does not, and drawing it in full is the one thing that showed up in the
+    # pixel diff (a week ending at 24:00).
+    # Accumulated as plain dicts and assigned to the figure ONCE, at the end, via a single
+    # fig.update_layout(shapes=shapes) -- not fig.add_shape() per shape. add_shape deep-copies
+    # and re-validates the WHOLE accumulated shapes array on every call, so a loop of N calls
+    # costs O(N^2); a dense week (hour lines + a real calendar wash) measurably paid for this on
+    # every rerun. Order here is load-bearing: shapes paint in LIST order within a layer, and
+    # every one of these three groups is layer="below", so the order they are appended in is
+    # the order they stack -- hour lines first, the wash on top of them, day separators on top
+    # of both (exactly the order the three separate fig.add_shape() call sites used to run in).
+    tickvals = list(range(int(math.ceil(lo / 60) * 60), int(hi) + 1, 60))
+    shapes = [
+        dict(type="line", xref="paper", x0=0, x1=1, yref="y", y0=_hour, y1=_hour,
+             layer="below", line=dict(color=TL_GRID, width=1))
+        for _hour in tickvals if lo < _hour < hi
+    ]
+
+    # Shapes, so they take no part in click selection -- see _add_planned_layer for why they
+    # are layer="below" rather than the "between" this job actually describes.
+    shapes.extend(_add_planned_layer(planned, px_per_min, px_per_x))
 
     # Whether `selected` actually names a block still in `seg` at all, not just in whichever
     # group's subset is being drawn this iteration. A stale id (its entry was deleted, or an
@@ -3950,7 +4154,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     # which Plotly reads as "everything here is deliberately unselected", dimming the whole
     # chart, rather than the intended "there is no selection at all".
     selection_exists = (selected is not None and len(seg) and
-                        tuple(selected) in {("tracked", str(i)) for i in seg["id"]})
+                        tuple(selected) in {(kind, str(i)) for i in seg["id"]})
 
     for group in group_order:
         sub = seg[seg["_group"] == group]
@@ -3987,7 +4191,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                 + ("<br><i>still running</i>" if row["running"] else "")
             )
 
-        keys = [("tracked", str(row["id"])) for _, row in sub.iterrows()]
+        keys = [(kind, str(row["id"])) for _, row in sub.iterrows()]
         line_colors, line_widths = _selection_outline(keys, selected, TL_SURFACE, 1.5)
         # Plotly dims the unpicked blocks the instant a click lands, client-side -- then the
         # rerun sends a fresh figure, and with nothing here to say what is selected the dim
@@ -4021,12 +4225,14 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             hovertext=hovers, hoverinfo="text",
         ))
 
-    tickvals = list(range(int(math.ceil(lo / 60) * 60), int(hi) + 1, 60))
     fig.update_yaxes(
         range=[hi, lo],  # reversed by hand rather than by autorange: with explicit bar bases
         tickvals=tickvals,  # an autoranged reversal also flips where `base` is measured from
         ticktext=[f"{v // 60:02d}:00" for v in tickvals],
-        showgrid=True, gridcolor=TL_GRID, gridwidth=1, zeroline=False,
+        # The hour grid is drawn as shapes above (before the wash) so the wash can cover it
+        # without needing layer="between", whose legend swatch Plotly will not re-render.
+        # `tickvals` is shared with that loop so the ticks and the lines cannot drift apart.
+        showgrid=False, zeroline=False,
         tickfont=dict(size=11, color=TL_INK_MUTED),
     )
     fig.update_xaxes(
@@ -4040,28 +4246,58 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     )
     # Day separators: a linear axis can only put gridlines on its ticks, which are the column
     # centres -- the lines belong between the columns, so they are drawn as shapes.
-    for x in [d + 0.5 for d in days[:-1]]:
-        fig.add_shape(type="line", x0=x, x1=x, y0=lo, y1=hi, layer="below",
-                      line=dict(color=TL_GRID, width=1))
+    shapes.extend(
+        dict(type="line", x0=x, x1=x, y0=lo, y1=hi, layer="below",
+             line=dict(color=TL_GRID, width=1))
+        for x in [d + 0.5 for d in days[:-1]]
+    )
+    # The one and only shapes assignment -- see the comment above `shapes = [...]`.
+    fig.update_layout(shapes=shapes)
 
-    layout = base_layout(title, width=None, height=chart_height,
-                         subtitle=f"{format_hm(shown_total)} tracked · "
-                                  f"{len(segments['id'].unique()) if len(segments) else 0} entries"
-                                  + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
-                                     if planned else ""))
-    # The title+subtitle block and the per-day header (pinned to the x-axis's top side, just
-    # above the plot) both draw into the same reserved top margin. Left to Plotly's default,
-    # the title block can land low enough in that margin to run into the day headers -- and a
-    # bigger margin.t alone wouldn't fix a title that overlaps only because it had room to sit
-    # lower. automargin (with yref="container", so it also accounts for axis tick labels) pins
-    # the title+subtitle to the very top of the margin instead, which is what actually buys the
-    # day headers their space, and keeps buying it if the subtitle's entry/hour counts grow.
-    layout["title"]["automargin"] = True
-    layout["title"]["yref"] = "container"
+    if show_title:
+        if kind == "planner":
+            # Planner vocabulary, and no double count: the lead figure is HER blocks' own
+            # hours, read straight off `segments` -- NOT `shown_total`, which already folds
+            # in a calendar-kind block's hours by way of the day-totals loop above, so using
+            # it here too would count that time twice and call it "tracked" besides. The
+            # calendar's own hours are named separately instead, same split in the same sense
+            # as pages/10_Planner.py's own caption (which leads with a COMBINED figure for
+            # its own reasons -- this subtitle doesn't, so a caller reading it never gets a
+            # "tracked"-style total for a week nothing was actually tracked on).
+            blocks_hours = float(segments["hours"].sum()) if len(segments) else 0.0
+            n_blocks = len(segments["id"].unique()) if len(segments) else 0
+            calendar_blocks = [b for b in (planned or []) if _planned_kind(b) != "planner"]
+            calendar_hours = sum(float(b.get("hours") or 0) for b in calendar_blocks)
+            subtitle = (
+                f"{format_hm(blocks_hours)} planned · "
+                f"{n_blocks} block{'' if n_blocks == 1 else 's'}"
+                + (f" · {format_hm(calendar_hours)} from your calendar" if calendar_blocks else ""))
+        else:
+            subtitle = (f"{format_hm(shown_total)} tracked · "
+                       f"{len(segments['id'].unique()) if len(segments) else 0} entries"
+                       + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
+                          if planned else ""))
+        layout = base_layout(title, width=None, height=chart_height, subtitle=subtitle)
+        # The title+subtitle block and the per-day header (pinned to the x-axis's top side,
+        # just above the plot) both draw into the same reserved top margin. Left to Plotly's
+        # default, the title block can land low enough in that margin to run into the day
+        # headers -- and a bigger margin.t alone wouldn't fix a title that overlaps only
+        # because it had room to sit lower. automargin (with yref="container", so it also
+        # accounts for axis tick labels) pins the title+subtitle to the very top of the margin
+        # instead, which is what actually buys the day headers their space, and keeps buying
+        # it if the subtitle's entry/hour counts grow.
+        layout["title"]["automargin"] = True
+        layout["title"]["yref"] = "container"
+    else:
+        # No title/subtitle to draw or to fight the day headers for room -- a caller that
+        # suppressed them draws its own heading above the chart instead (see the `show_title`
+        # docstring), so margin_top (MARGIN_TOP_NO_TITLE) already reserves just what the
+        # headers need and there is nothing here for automargin to do.
+        layout = base_layout("", width=None, height=chart_height, subtitle=None)
     fig.update_layout(
         **layout,
         barmode="overlay", bargap=0,
-        margin=dict(l=60, r=20, t=MARGIN_TOP, b=MARGIN_BOTTOM),
+        margin=dict(l=MARGIN_LEFT, r=MARGIN_RIGHT, t=margin_top, b=MARGIN_BOTTOM),
         # Every inside label is drawn at one size, and one that still doesn't fit its block is
         # HIDDEN rather than shrunk to illegibility or clipped. This is the "measure first"
         # half of the label rule: the tooltip carries what the block has no room to say.
@@ -4069,20 +4305,26 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         # A legend is the dependable identity channel: the blocks are labelled with what was
         # typed on them, not with what they are coloured by, so colour needs its own key. One
         # group means one colour, and the title already says what is plotted.
-        showlegend=len(group_order) + bool(planned) > 1,
+        showlegend=len(group_order) + len(_planned_kinds(planned)) > 1,
         legend=dict(orientation="h", yanchor="top", y=-0.02, xanchor="left", x=0,
                     font=dict(size=12), title=dict(text="")),
     )
     return fig
 
 
-def calendar_selection(event):
-    """The ("tracked", entry id) pair behind a click on fig_week_calendar, or None when
-    nothing is selected.
+_SELECTABLE_KINDS = {"tracked", "planner"}
 
-    Only tracked blocks can be selected: they are the only traces, and the only thing
-    carrying customdata. The planned layer is drawn as layout shapes, which are not data
-    points and so report no clicks at all (see _add_planned_layer).
+
+def calendar_selection(event):
+    """The (kind, entry id) pair behind a click on fig_week_calendar, or None when nothing
+    is selected. `kind` is "tracked" for the Time Tracker's own blocks or "planner" for the
+    Planner page's -- the only two bar traces this function ever draws.
+
+    Only those bars can be selected: they are the only traces, and the only thing carrying
+    customdata. The planned-EVENT layer ("planned", the grey calendar wash) is drawn as
+    layout shapes, which are not data points and so report no clicks at all (see
+    _add_planned_layer) -- it is deliberately excluded here too, by a whitelist rather than
+    "anything non-empty", so a lookalike payload can never slip through as a selection.
 
     Streamlit hands plotly selections back as either an attribute object or a plain dict
     depending on how the chart was rendered, and a point carries `customdata` only when the
@@ -4103,7 +4345,683 @@ def calendar_selection(event):
     data = first.get("customdata") if isinstance(first, dict) else getattr(first, "customdata", None)
     if not data or len(data) < 2:
         return None
-    if str(data[0]) == "tracked":
+    kind = str(data[0])
+    if kind in _SELECTABLE_KINDS:
         ident = str(data[1])
-        return ("tracked", ident) if ident else None
+        return (kind, ident) if ident else None
     return None
+
+
+# --- Planner: the month view -----------------------------------------------------------------
+# The Planner's main view, and a different question from the week calendar's: this is where work
+# is marked WITHOUT a time ("this lands on Thursday"), and the week view is where a time gets
+# given to it. So a cell is not a slice of a day the way a week-calendar block is -- it is a
+# day's whole claim list, and it has to carry four things at once while keeping them apart:
+#
+#   1. the day's total TIMED load, as a number     -- always drawn, never a chip, however many
+#                                                      timed blocks make it up
+#   2. her OWN blocks, as SOLID chips              -- a TIMED one carries its own clock time
+#                                                      baked into the chip; an UNTIMED one shows
+#                                                      only the fill (not yet scheduled)
+#   3. task starts / finishes, as TINTED chips     -- her deadlines
+#   4. Google Calendar events (all-day AND timed), as DASHED chips -- other people's claims on
+#      the same day, each timed one carrying its own clock time the same way her own do
+#
+# Fill weight is the channel that separates 2/3/4, not hue: hue is spent on WHICH PROJECT, so a
+# planner block and a task date for the same project read as the same thread of work. A calendar
+# event has no project at all and gets no hue -- only a dashed neutral outline, which is also the
+# honest reading (it is somebody else's claim, not a piece of her plan).
+#
+# Chips are drawn as layout SHAPES, for the same reason _add_planned_layer's wash is: a shape is
+# not a data point, so it cannot steal the click aimed at the cell underneath it. The cell itself
+# is the only clickable thing on this chart -- one go.Bar point per real day, carrying its own
+# date in customdata (see month_selection). That is also why the chip text has to be truncated by
+# hand here: a shape label is outside uniformtext's reach, so nothing would hide an overlong one
+# -- it would simply draw over the next day's column.
+
+# ▶ / ◀ / ⧗, shared with the week view so the two read as one system. All three are MONOCHROME
+# glyphs that take the label's own colour -- which is why the predicted-end mark is ⧗ (U+29D7)
+# and not the obvious ⌛ (U+231B) or ⏳ (U+23F3): both of those render as COLOUR EMOJI (a yellow
+# hourglass) through this stack, confirmed by rendering rather than assumed. An emoji ignores
+# TL_INK_SECONDARY, so it would neither sit in the grey this mark is deliberately drawn in nor
+# flip with the theme -- it would plant an unrelated hue on a chart whose every other hue means
+# "which project".
+MONTH_GLYPH_START = "▶"
+MONTH_GLYPH_DUE = "◀"
+MONTH_GLYPH_PREDICTED = "⧗"
+MONTH_GLYPH_EVENT = "○"
+MONTH_GLYPH_BLOCK = "•"
+# A done task's own chip -- U+2713 CHECK MARK, not U+2714/2705: checked by rendering, same
+# requirement every other glyph here was held to (see the comment on MONTH_GLYPH_PX below).
+MONTH_GLYPH_DONE = "✓"
+
+# Plot-area pixels per grid ROW. Sized from the chip up rather than picked: a chip is
+# MONTH_CHIP_HEIGHT of a cell, and it has to clear a 10px line plus its own 3px padding top and
+# bottom (~17px) or the text draws outside its own box -- a shape label has no uniformtext safety
+# net to hide it instead. 126 * 0.135 = 17.0px, which is that floor with nothing spare.
+MONTH_CELL_PX = 126
+MONTH_MARGIN_TOP = 104
+MONTH_MARGIN_BOTTOM = 56
+MONTH_MARGIN_LEFT = 20
+MONTH_MARGIN_RIGHT = 20
+# The share of a day column the cell box takes (the rest is the air between days), and the
+# further inset of a chip inside that box.
+MONTH_CELL_WIDTH = 0.94
+MONTH_CHIP_INSET = 0.03
+# Where the chips start, as a fraction of the cell's height -- below the day number and the
+# day's timed total, which share the top band.
+MONTH_CHIP_TOP = 0.26
+MONTH_CHIP_HEIGHT = 0.135
+MONTH_CHIP_PITCH = 0.17
+# How many chip rows fit: MONTH_CHIP_TOP + cap * MONTH_CHIP_PITCH must stay inside the cell
+# (0.26 + 4 * 0.17 = 0.94, and the 4th chip's own bottom lands at 0.905).
+MONTH_CHIP_CAP = 4
+# Plotly's padding inside a shape label, applied both sides -- matches _add_planned_layer's own.
+MONTH_CHIP_PAD_PX = 3
+# What a leading glyph plus its trailing space costs, so a chip that has one gets its text
+# budget cut by that much rather than overrunning by it. MEASURED the same way
+# LABEL_PX_PER_CHAR was -- each glyph rendered through kaleido as an annotation whose
+# background rect Plotly sizes to the real text bounding box, then differenced against the
+# same string without it: ▶ / ◀ / ○ cost 12px and ⧗ costs 8, so this is the widest of them
+# rather than an average (an estimated 11 was tried first and was 1px short of three of the
+# four -- exactly the kind of unverified number that has bitten this chart family before).
+MONTH_GLYPH_PX = 12
+# Headroom on top of that, because LABEL_PX_PER_CHAR (5.7) is the week calendar's own
+# corpus-calibrated figure and real strings do cross it -- "Second moment…" measures 5.71px
+# per character. There, uniformtext(mode="hide") catches an overflow and drops the label; a
+# shape label has no such net and simply draws over the neighbouring day, so this chart buys
+# the margin instead. It costs well under one character.
+MONTH_CHIP_RESERVE_PX = 4
+# A day's hover lists everything, including whatever the chip cap deferred -- that is the whole
+# point of the cap. This bound only exists so a pathological day cannot produce a tooltip taller
+# than the screen, and when it bites it SAYS so ("…and N more") rather than truncating silently.
+MONTH_HOVER_LIMIT = 20
+# The selected-cell ring, the month grid's own _selection_outline: the clickable cell's fill is
+# only a 5% tint (_rgba(TL_INK_SECONDARY, 0.05)) so Plotly's own dim-the-rest selection styling
+# moves it by almost nothing (measured: a few % of channel range) -- and the chips, which are
+# what the eye actually reads, are layout shapes and take no part in selection at all, by
+# design. So the cell that IS selected needs a POSITIVE mark of its own, not just a lack of
+# dimming on the others. A ring the same shape as the Bar's own cell, in the same ink and
+# roughly the same weight the week calendar's ring uses (TL_INK_PRIMARY, 2.5px), but drawn as
+# its own layout shape ON TOP of the chips (added last among the "above" shapes, so it stacks
+# above them) rather than through the Bar's own marker.line -- a per-point marker line sits
+# UNDER a chip shape the same way the plain TL_GRID hairline already does, so it would vanish
+# on any day with even one chip, which is most of them.
+MONTH_SELECTED_RING_WIDTH = 2.5
+# TODAY's own mark -- deliberately a DIFFERENT width (so a test, or a glance, can tell the two
+# apart by the one property that distinguishes any shape here) and a different colour (TL_ACCENT
+# rather than the selection ring's TL_INK_PRIMARY): "where I am" and "what I clicked" are
+# different facts, and today's cell draws this mark regardless of whether it is also selected --
+# the two have to stay legible stacked on top of each other, not just separately. Drawn as a
+# tinted BACKGROUND (layer="below", so it sits under the clickable Bar's own translucent fill
+# and tints through it, same reasoning as the padding-cell outline just above) rather than an
+# "above"-layer outline like the selection ring -- so the ring (added after every chip, see
+# below) always stacks visibly on top of it instead of the two competing for the same layer.
+MONTH_TODAY_RING_WIDTH = 1.5
+
+_MONTH_SELECTABLE_KIND = "month_day"
+
+
+def _as_date(value):
+    """Whatever a caller used for a date -- datetime.date, pd.Timestamp, an ISO string -- as a
+    plain date, or None if it cannot be read as one. None rather than a guess: a mis-read date
+    here files a block or a deadline on the wrong day."""
+    try:
+        stamp = pd.Timestamp(value)
+    except (ValueError, TypeError):
+        return None
+    return None if pd.isna(stamp) else stamp.date()
+
+
+def month_grid_days(month_start):
+    """The month's six-or-fewer rows of seven days, Monday-first, as a list of lists of
+    datetime.date -- with None in the PADDING cells at either end (before the 1st, after the
+    last). `month_start` may be any date inside the month.
+
+    Padding is computed here, not taken from the data: planner_month_cells returns only the
+    month's own days (31 entries for December, not a padded 42-cell grid), so the leading blanks
+    come from the 1st's own weekday and the trailing ones from filling out the last row."""
+    first = pd.Timestamp(month_start).normalize().replace(day=1)
+    n_days = (first + pd.DateOffset(months=1) - first).days
+    lead = first.weekday()  # Monday = 0, which is the grid's own first column
+    n_rows = -(-(lead + n_days) // 7)
+    slots = [None] * lead + [(first + pd.Timedelta(d, "D")).date() for d in range(n_days)]
+    slots += [None] * (n_rows * 7 - len(slots))
+    return [slots[r * 7:(r + 1) * 7] for r in range(n_rows)]
+
+
+def _month_events_by_date(events):
+    """`events` as {date: [title, ...]}, from either shape a caller may hand over -- a dict
+    already keyed by date (its values a list of titles, or a single title), or a flat list of
+    {"date", "title"} dicts.
+
+    This function never reads kpi_calendar itself: the page does that join and passes the result
+    in, the same way the gains join stays out of fig_goals_at_a_glance. kpi_charts is a rendering
+    layer, and a chart that reaches for its own data is a chart that cannot be tested or reused
+    against anything else."""
+    out = {}
+    if not events:
+        return out
+    if isinstance(events, dict):
+        pairs = []
+        for day, titles in events.items():
+            titles = [titles] if isinstance(titles, str) else list(titles or [])
+            pairs += [(day, t) for t in titles]
+    else:
+        pairs = [(e.get("date"), e.get("title")) for e in events if isinstance(e, dict)]
+    for day, title in pairs:
+        key = _as_date(day)
+        if key is not None:
+            out.setdefault(key, []).append(str(title or "").strip() or "(untitled event)")
+    return out
+
+
+def _month_project_of(item):
+    """Which project a planner block is coloured as: its special project when it has one, else
+    its plain project -- the same "special leads, since it is the larger container" priority
+    _calendar_label uses for what a week-calendar block says on its face."""
+    return (str(item.get("special_project") or "").strip()
+            or str(item.get("project") or "").strip())
+
+
+def _month_hue_map(cells, markers):
+    """The fallback project-to-hue map when no colors= parameter is passed. Derives a palette
+    hue per project NAME appearing anywhere on this month, assigned from a sorted name list so
+    the same month always draws the same way.
+
+    In the live Planner page, the caller (pages/10_Planner.py) supplies colors=PROJECT_COLORS,
+    so this fallback never runs. It is documented and tested for self-contained usage.
+
+    One consequence of the fallback's design: the same project is a DIFFERENT hue in a different
+    month, since the name list is this month's. That is the honest trade for a self-contained
+    chart, and the project name is on the chip or in its hover either way."""
+    names = {_month_project_of(item) for cell in (cells or [])
+             for item in cell.get("untimed", []) + cell.get("timed", [])}
+    names |= {str(m.get("project") or "").strip() for m in (markers or [])}
+    palette = TL_PALETTE_DARK if _DARK else TL_PALETTE
+    return {name: palette[i % len(palette)]
+            for i, name in enumerate(sorted(n for n in names if n))}
+
+
+def _month_cell_chips(cell, day_markers, day_events):
+    """One day's chips, ORDERED BY WHAT SURVIVES THE CAP -- highest keep-priority first, so
+    _month_chip_cap only ever has to take a prefix.
+
+    The order, last-first, is: her own blocks (TIMED and UNTIMED both -- both are things SHE
+    planned, so neither outranks the other), then her task start/due/done dates, then a
+    project's predicted end, then other people's calendar events (all-day and timed alike)
+    last. A predicted end is no longer hoisted to the front of the cell -- it is DERIVED
+    (kd.predicted_end), not entered, which is still why it draws grey rather than a project hue
+    (see the per-chip colour branch in fig_planner_month), but that is now the only thing that
+    sets it apart from a real task due date landing in the same cell, alongside its own ⧗ glyph.
+    Its label is the PROJECT, never a task name: task_markers already hands it over that way
+    (text=project, task_id="").
+
+    A TIMED item (`cell["timed"]`, already sorted chronologically by planner_month_cells) draws
+    its own clock time baked into the chip's text (e.g. "10:00 Read thesis") -- the day's own
+    corner number already carries the total, so the time is what a reader actually wants off a
+    timed chip itself; an untimed one has no time to show, so its solid fill is the only mark it
+    carries.
+
+    Each chip is {"kind", "text", "glyph", "project"} -- `project` empty for a calendar event,
+    which has none and so gets no hue."""
+    chips = []
+    # Tier 1: her own blocks, timed first (in their own chronological order) then untimed --
+    # both things she planned, so there is no reason for either to outrank the other beyond
+    # that.
+    for item in cell.get("timed", []):
+        chips.append({"kind": "timed", "glyph": "",
+                      "text": f"{item['time']} {str(item.get('text') or '').strip() or '(untitled)'}",
+                      "project": _month_project_of(item)})
+    for item in cell.get("untimed", []):
+        chips.append({"kind": "untimed", "glyph": "",
+                      "text": str(item.get("text") or "").strip() or "(untitled)",
+                      "project": _month_project_of(item)})
+    # Tier 2: task start/due/done dates, in the incoming order -- which on task_markers' own
+    # sort (by date, then KIND, then project) puts dues ahead of starts (and "done" ahead of
+    # both, alphabetically -- harmless, since nothing here depends on which of these three wins
+    # a tie). Kept rather than re-sorted, and not only because it is already deterministic: when
+    # the cap bites, the chips nearer the front survive, and a deadline landing today outranks a
+    # kick-off landing today. A DONE task's own marker sits in this same tier -- it is a task
+    # date like start/due, just one that already happened -- with its own glyph and MUTED
+    # styling (see the per-chip colour branch in fig_planner_month) telling it apart from a
+    # still-live due date.
+    _TASK_DATE_GLYPH = {"start": MONTH_GLYPH_START, "due": MONTH_GLYPH_DUE,
+                        "done": MONTH_GLYPH_DONE}
+    for marker in day_markers:
+        kind = marker.get("kind")
+        if kind in _TASK_DATE_GLYPH:
+            chips.append({"kind": kind, "glyph": _TASK_DATE_GLYPH[kind],
+                          "text": str(marker.get("text") or "").strip(),
+                          "project": str(marker.get("project") or "").strip()})
+    # Tier 3: a project's predicted end.
+    for marker in day_markers:
+        if marker.get("kind") == "predicted":
+            chips.append({"kind": "predicted", "glyph": MONTH_GLYPH_PREDICTED,
+                          "text": str(marker.get("text") or "").strip(),
+                          "project": str(marker.get("project") or "").strip()})
+    # Tier 4: Google Calendar's own events, all-day and timed alike (a timed one arrives here
+    # with its own clock time already baked into the title by the caller -- this function never
+    # reads kpi_calendar itself, see _month_events_by_date) -- lowest priority, so an overflow
+    # drops these first.
+    for title in day_events:
+        chips.append({"kind": "event", "glyph": MONTH_GLYPH_EVENT, "text": title, "project": ""})
+    return chips
+
+
+def _month_chip_cap(chips, cap=MONTH_CHIP_CAP):
+    """(what to draw, how many were deferred). Nothing is hidden -- what the cap drops becomes a
+    "+k more" line, and the cell's hover lists every chip regardless. That is the same discipline
+    the week calendar's label budget imposes: say less on the face, never less in the tooltip.
+
+    When there is an overflow the last chip row is given up to the "+k more" line itself, so a
+    cap of 4 draws 4 chips at 4 and 3 chips plus "+2 more" at 5."""
+    chips = list(chips)
+    if len(chips) <= cap:
+        return chips, 0
+    keep = max(cap - 1, 0)
+    return chips[:keep], len(chips) - keep
+
+
+def _month_chip_chars(px_per_x, has_glyph):
+    """How many characters one chip's label may carry, at MIN_SUPPORTED_CHART_PX -- the same
+    narrowest-supported-width guarantee the week calendar's own labels are budgeted against (the
+    page draws this with width="stretch", so the real width is the window less the sidebar, which
+    this module cannot see). Measuring at the narrow end makes every wider chart automatically
+    safe: it only ever leaves a label shorter than it could have been, which is the harmless
+    direction when the alternative is text drawn over the next day."""
+    chip_px = (MONTH_CELL_WIDTH - 2 * MONTH_CHIP_INSET) * px_per_x
+    usable = (chip_px - 2 * MONTH_CHIP_PAD_PX - MONTH_CHIP_RESERVE_PX
+              - (MONTH_GLYPH_PX if has_glyph else 0))
+    return int(usable / LABEL_PX_PER_CHAR)
+
+
+_MONTH_CHIP_HOVER_WORD = {
+    "untimed": "planned", "timed": "planned, timed", "start": "task starts", "due": "task due",
+    "done": "completed", "predicted": "predicted end", "event": "calendar",
+}
+
+
+def _month_cell_hover(day, cell, chips, dropped):
+    """What the day says in full -- including whatever the chip cap deferred, which is what makes
+    the cap a deferral rather than a loss. Carries no hour figure at all -- a timed block's own
+    hours are read off its chip line instead (each chip already carries its own clock time), not
+    summarised here."""
+    head = f"<b>{DAY_NAMES[day.weekday()]} {day.day} {day.strftime('%b %Y')}</b>"
+    lines = []
+    for chip in chips[:MONTH_HOVER_LIMIT]:
+        glyph = chip["glyph"] or MONTH_GLYPH_BLOCK
+        label = chip["text"] or "(untitled)"
+        extra = (chip["project"] if chip["kind"] in ("start", "due", "done") and chip["project"]
+                else "")
+        lines.append(f"{glyph} {label}" + (f" — {extra}" if extra else "")
+                     + f" <i>({_MONTH_CHIP_HOVER_WORD[chip['kind']]})</i>")
+    if len(chips) > MONTH_HOVER_LIMIT:
+        lines.append(f"<i>…and {len(chips) - MONTH_HOVER_LIMIT} more</i>")
+    if not lines:
+        lines.append("<i>nothing planned</i>")
+    # `dropped` is already included above (chips is the FULL list, not the shown one) -- this
+    # only says so, so the "+k more" on the cell's face reads as pointing here.
+    if dropped:
+        lines.append(f"<i>({dropped} not shown on the cell)</i>")
+    return head + "<br>" + "<br>".join(lines)
+
+
+def fig_planner_month(cells, markers, month_start, events=None, selected=None, colors=None,
+                      today=None):
+    """The Planner's month: six-or-fewer rows of seven days, Monday-first, one clickable cell per
+    day. See the section comment above for what a cell carries and why each thing is drawn the
+    way it is.
+
+    `cells` is kd.planner_month_cells output -- {"date", "timed_hours", "block_count", "untimed",
+    "timed"} for the month's own days only; `untimed` and `timed` are both drawn as chips (see
+    _month_cell_chips). `timed_hours` is not drawn ANYWHERE on this chart -- corner, hover, or
+    subtitle (an hour total belongs on the week view's own day-column header, not here); `block_count`
+    still feeds the subtitle's own "N timed planned blocks" count. `markers` is kd.task_markers
+    output, whose finished-project exclusion is already applied and is NOT re-applied here.
+    `events` is OPTIONAL and supplied by the CALLER as {date: [titles]} or a list of
+    {"date", "title"} -- a timed calendar event is expected to arrive with its own clock time
+    already baked into its title string by the caller, same as a timed planner block's chip gets
+    one baked into its text by _month_cell_chips; this function never reads kpi_calendar itself
+    (see _month_events_by_date).
+
+    `selected` is the day last clicked (a datetime.date, as returned by month_selection), or
+    None. It exists so the click survives the rerun: Plotly applies its own dim-the-unselected
+    styling CLIENT-SIDE the instant a click lands, and with nothing in the FIGURE saying what is
+    selected, the rerun's fresh figure says nothing about it either -- the dim vanishes at
+    exactly the moment the panel opens. Same bug, same fix, as fig_week_calendar's own
+    `selected=` (see its comment around the `selectedpoints=hits` line).
+
+    The two charts' SHAPE differs, though, and the fix differs with it: fig_week_calendar draws
+    one trace PER COLOUR GROUP, so it sets an empty list on every non-hit trace to mean
+    "nothing here is selected". This chart draws its clickable cells as a SINGLE go.Bar, where
+    that rule inverts -- an empty list on the ONE trace means "everything in it is deliberately
+    unselected", which is Plotly's cue to dim the whole month. So `selectedpoints` is either
+    `[index]` (a selected day that IS drawn this month) or left UNSET (`None`) for every other
+    case, including a `selected` date that belongs to a DIFFERENT month -- the page is navigated
+    month to month, so a stale selection is the ordinary case here, not an edge one: click the
+    7th, turn to February, and the 7th of the PREVIOUS month is no longer anywhere in this
+    figure's 7-or-so weeks of cells. Chips are layout shapes and take no part in selection either
+    way (checked by rendering -- see the decision log).
+
+    The dim alone is a POSITIVE SELECTION MARK in name only -- the clickable cell's own fill is
+    a bare 5% tint, so dimming it moves almost nothing, and the chips sitting on top of it (what
+    the eye actually reads) never dim at all. So a selected day ALSO gets a ring, the month
+    grid's own _selection_outline: a layout shape outlining that one cell in TL_INK_PRIMARY,
+    drawn after every chip so it stacks visibly above them rather than being painted over on a
+    day that has any. Same stale-date guard as selectedpoints -- no ring for a day outside this
+    month, same pixel-identical-to-no-selection contract.
+
+    `colors` is an OPTIONAL {project name: hex} map, exactly the shape and fallback behaviour
+    fig_week_calendar's own `colors=` has (an absent key falls back to TL_INK_MUTED, never a
+    generated hue). Passing one keeps a project's chip the same colour across different months,
+    the same reason pages/8_Time_Tracker.py builds PROJECT_COLORS from ALL-TIME hours rather
+    than one week's -- a colour that moves between months is not a colour you can recognise, and
+    a month grid rebuilt from this month alone would also disagree with the week view sitting
+    beside it on the same page. With no map (the default), the hue is derived IN the chart from
+    this month's own names (see _month_hue_map) exactly as before this parameter existed, so an
+    existing caller is unaffected.
+
+    A task's start..due span draws as TWO chips, one at each end, never as a bar across cells.
+    A month grid wraps at week boundaries, so a Sunday->Monday span is two disconnected segments
+    on DIFFERENT ROWS -- the midnight-split problem entry_segments solves for a week, minus the
+    adjacency that makes a split readable -- and a span bar would additionally need lane-packing
+    INSIDE a cell, which pack_lanes cannot do (it packs by minutes within a day). The span view
+    already exists and is better at it: fig_task_timeline and fig_all_projects_timeline.
+
+    A PADDING cell (before the 1st, after the last) is drawn as a quiet shape with no bar, so it
+    is visibly part of the grid but carries no click and no hover.
+
+    `today` is the one day this grid treats as "now" -- a datetime.date (or anything _as_date
+    can read), or None (the default) to use the real current date, same convention and the
+    same reason task_schedule's own `today=None` has: a caller can pin it for a deterministic
+    test, while the live page always sees the real day. TODAY's own cell gets a tinted
+    background and a bolder, accent-coloured day number -- deliberately NOT the selection
+    ring's own look (different width, different colour, different layer -- see
+    MONTH_TODAY_RING_WIDTH above), so a day that is both today AND selected still shows two
+    distinct facts rather than one merged one. A `today` outside this month (the ordinary
+    case when paging to a different month) draws neither mark, same stale-date guard
+    `selected` already gets."""
+    first = pd.Timestamp(month_start).normalize().replace(day=1)
+    grid = month_grid_days(first)
+    n_rows = len(grid)
+    today_date = _as_date(today) if today is not None else pd.Timestamp.now().normalize().date()
+
+    by_date = {}
+    for cell in (cells or []):
+        key = _as_date(cell.get("date"))
+        if key is not None:
+            by_date[key] = cell
+    markers_by_date = {}
+    for marker in (markers or []):
+        key = _as_date(marker.get("date"))
+        if key is not None:
+            markers_by_date.setdefault(key, []).append(marker)
+    events_by_date = _month_events_by_date(events)
+    # A supplied map wins outright; with none, the derivation this function has always done
+    # (a hue per name THIS month draws, from a sorted list) is unchanged -- so an existing
+    # caller that never passes colors= sees no difference at all.
+    hues = colors if colors is not None else _month_hue_map(cells, markers)
+
+    fig = go.Figure()
+    # Accumulated as plain dicts, assigned to the figure ONCE at the end (one
+    # fig.update_layout(shapes=..., annotations=...) call), not one fig.add_shape()/
+    # add_annotation() call per cell/chip. Both deep-copy and re-validate the WHOLE
+    # accumulated array on every call, so a loop of N calls costs O(N^2) -- measured on this
+    # install, a dense real month (today's cells + a real calendar's worth of events) spent the
+    # large majority of its build time here. Order is load-bearing for `shapes`: shapes paint in
+    # LIST order within a layer, so appending in the same sequence the old per-call add_shape()s
+    # ran in (padding/today tint, then each cell's chips, then the selection ring last)
+    # reproduces the exact same stacking. `annotations` has no such stacking concern, but is
+    # kept in the same order anyway for determinism.
+    shapes, annotations = [], []
+    px_per_x = (MIN_SUPPORTED_CHART_PX - MONTH_MARGIN_LEFT - MONTH_MARGIN_RIGHT) / 7
+    half = MONTH_CELL_WIDTH / 2
+    chip_x0, chip_x1 = -half + MONTH_CHIP_INSET, half - MONTH_CHIP_INSET
+
+    # Tint strengths. A solid chip is the project hue at full; a tinted one is the same hue
+    # washed back, with the hue kept at full strength on its border so the two still read as the
+    # same thread of work. An event gets neither -- a dashed neutral outline on bare surface.
+    tint, event_edge = 0.20, _rgba(TL_INK_SECONDARY, 0.55)
+    # An explicit short dash, not dash="dash": Plotly's named pattern is scaled for a line
+    # across a plot, and on a ~100x17px chip it drew two or three long strokes per side with
+    # bare corners -- it read as a broken box rather than a dashed one.
+    event_dash = "3px,2px"
+    # One legend entry per CHIP KIND, carried by the first SHAPE of that kind -- the same
+    # mechanism _add_planned_layer already uses and already has toggling verified against (see
+    # that function's own comment): Plotly draws a shape's legend swatch from the shape itself,
+    # the first shape of a legendgroup names it, every later one of that group joins silently,
+    # and clicking that swatch hides every shape in the group -- real toggling, where the old
+    # dummy Scatter-trace legend here looked identical but hid nothing (the chips are shapes,
+    # not points on any trace, so toggling a Scatter legend entry had nothing to act on).
+    # start/due fold into "task" (one swatch for both, as before) and the new "timed" kind
+    # folds into "untimed" ("Planned block" covers both -- a timed block is still her own
+    # block, just one with a time on it); every other kind keeps its own key.
+    legend_key_of = {"start": "task", "due": "task", "timed": "untimed"}
+    legend_spec = {
+        "untimed": ("Planned block", 100),
+        "task": (f"{MONTH_GLYPH_START} start · {MONTH_GLYPH_DUE} due (project hue)", 101),
+        "done": (f"{MONTH_GLYPH_DONE} Completed", 102),
+        "predicted": (f"{MONTH_GLYPH_PREDICTED} Predicted end", 103),
+        "event": (f"{MONTH_GLYPH_EVENT} Calendar event", 104),
+    }
+    legended = set()
+    xs, bases, custom, hovers = [], [], [], []
+    total_blocks = total_untimed = 0
+    # Normalised the same way every other date in this function is (_as_date), so a caller
+    # handing over a pd.Timestamp or an ISO string -- not only the bare datetime.date
+    # month_selection itself returns -- still matches. None stays None, which is the
+    # "nothing selected" case this loop never sets an index for.
+    selected_date = _as_date(selected) if selected is not None else None
+    selected_index = None
+    sel_row = sel_col = None
+
+    for row, week in enumerate(grid):
+        for col, day in enumerate(week):
+            if day is None:
+                # Padding: part of the grid's shape, none of its content. A shape rather than a
+                # bar, so it is structurally incapable of reporting a click. Drawn as an OUTLINE
+                # on bare surface, where a real day gets a faint fill -- a tint merely lighter
+                # than the real cells' was not enough to tell the two apart at a glance (checked
+                # by rendering a Sunday-start month, where six of them lead the first row), and
+                # on the dark theme it was invisible.
+                shapes.append(dict(type="rect", xref="x", yref="y", layer="below",
+                                   x0=col - half, x1=col + half, y0=row, y1=row + 1,
+                                   fillcolor="rgba(0,0,0,0)",
+                                   line=dict(color=_rgba(TL_INK_MUTED, 0.30), width=1)))
+                continue
+
+            cell = by_date.get(day, {"timed_hours": 0.0, "block_count": 0,
+                                     "untimed": [], "timed": []})
+            day_markers = markers_by_date.get(day, [])
+            day_events = events_by_date.get(day, [])
+            chips = _month_cell_chips(cell, day_markers, day_events)
+            shown, dropped = _month_chip_cap(chips)
+
+            total_blocks += int(cell.get("block_count", 0) or 0)
+            total_untimed += len(cell.get("untimed", []))
+
+            if selected_date is not None and day == selected_date:
+                selected_index = len(xs)
+                sel_row, sel_col = row, col
+            xs.append(col)
+            bases.append(row)
+            custom.append([_MONTH_SELECTABLE_KIND, day.isoformat()])
+            hovers.append(_month_cell_hover(day, cell, chips, dropped))
+
+            is_today = day == today_date
+            if is_today:
+                # A tinted background, layer="below" so it sits UNDER the clickable Bar's own
+                # translucent fill and tints through it -- it has to coexist with the selection
+                # ring (an "above"-layer shape added once, after the whole grid loop), never
+                # compete with it for the same visual layer.
+                shapes.append(dict(type="rect", xref="x", yref="y", layer="below",
+                                   x0=col - half, x1=col + half, y0=row, y1=row + 1,
+                                   fillcolor=_rgba(TL_ACCENT, 0.10),
+                                   line=dict(color=_rgba(TL_ACCENT, 0.55),
+                                             width=MONTH_TODAY_RING_WIDTH)))
+            annotations.append(dict(x=col - half + MONTH_CHIP_INSET, y=row + 0.06,
+                                    xanchor="left", yanchor="top", showarrow=False,
+                                    text=f"<b>{day.day}</b>",
+                                    font=dict(size=13 if is_today else 12,
+                                              color=TL_ACCENT if is_today else TL_INK_SECONDARY)))
+            # No hour figure drawn on the cell itself -- the day's timed load used to draw here
+            # as a plain number, but this chart carries no hour figure anywhere now, corner or
+            # hover (see _month_cell_hover) or subtitle (see the subtitle-parts block below).
+
+            for i, chip in enumerate(shown):
+                hue = hues.get(chip["project"]) or TL_INK_SECONDARY
+                if chip["kind"] in ("untimed", "timed"):
+                    fill, edge, ink, dash = hue, hue, _label_on(hue), "solid"
+                elif chip["kind"] == "predicted":
+                    # Grey, not a project hue: this date was DERIVED (kd.predicted_end), not
+                    # entered. That, alongside its own ⧗ glyph, is what tells it apart from a
+                    # real due date landing in the same cell -- which it often will, since a
+                    # project's last due date is usually what predicts its end.
+                    fill, edge = _rgba(TL_INK_SECONDARY, tint), TL_INK_SECONDARY
+                    ink, dash = TL_INK_SECONDARY, "solid"
+                elif chip["kind"] == "event":
+                    fill, edge = "rgba(0,0,0,0)", event_edge
+                    ink, dash = TL_INK_SECONDARY, event_dash
+                elif chip["kind"] == "done":
+                    # MUTED, not a project hue and not TL_INK_SECONDARY (predicted's own grey):
+                    # this already happened, so it reads calmer than a still-live due date (hue
+                    # + TL_INK_PRIMARY text, below) and distinct from a derived predicted-end
+                    # mark (TL_INK_SECONDARY) -- its own third, fainter ink in this family.
+                    fill, edge = _rgba(TL_INK_MUTED, tint), TL_INK_MUTED
+                    ink, dash = TL_INK_MUTED, "solid"
+                else:
+                    fill, edge, ink, dash = _rgba(hue, tint), hue, TL_INK_PRIMARY, "solid"
+                y0 = row + MONTH_CHIP_TOP + i * MONTH_CHIP_PITCH
+                text = _truncate(chip["text"], _month_chip_chars(px_per_x, bool(chip["glyph"])))
+                legend_key = legend_key_of.get(chip["kind"], chip["kind"])
+                legend_name, legend_rank = legend_spec[legend_key]
+                shapes.append(dict(
+                    type="rect", xref="x", yref="y", layer="above",
+                    x0=col + chip_x0, x1=col + chip_x1, y0=y0, y1=y0 + MONTH_CHIP_HEIGHT,
+                    fillcolor=fill, line=dict(color=edge, width=1, dash=dash),
+                    label=dict(text=(f"{chip['glyph']} {text}" if chip["glyph"] else text),
+                               font=dict(size=10, color=ink),
+                               textposition="middle left", padding=MONTH_CHIP_PAD_PX),
+                    # Real legend toggling (see the comment above `legend_key_of`): the first
+                    # chip of each legend key names it and carries showlegend=True, every later
+                    # one of that key joins its legendgroup silently, and clicking that swatch
+                    # hides every chip sharing the group -- including chips drawn in OTHER
+                    # cells, since the group spans the whole figure, not just this one shape.
+                    name=legend_name, legendgroup=f"__month_{legend_key}__",
+                    showlegend=(legend_key not in legended), legendrank=legend_rank,
+                ))
+                legended.add(legend_key)
+            if dropped:
+                annotations.append(dict(
+                    x=col + chip_x0, y=row + MONTH_CHIP_TOP + len(shown) * MONTH_CHIP_PITCH,
+                    xanchor="left", yanchor="top", showarrow=False,
+                    text=f"+{dropped} more", font=dict(size=10, color=TL_INK_MUTED)))
+
+    # One trace, one point per real day: the only thing on this chart that can be clicked, and
+    # the whole cell is its hit area rather than a marker somewhere inside it. Because it is the
+    # ONLY clickable trace (unlike fig_week_calendar's one-per-colour-group), the selectedpoints
+    # rule inverts: an empty list here would mean "everything is deliberately unselected" and
+    # dim the whole month, so a selection outside this month -- the ordinary case when paging
+    # between months -- is left UNSET rather than set to []. Left unset, Plotly applies no
+    # selection styling at all, which is the "nothing selected" state this chart starts in.
+    fig.add_trace(go.Bar(
+        x=xs, base=bases, y=[1] * len(xs), width=MONTH_CELL_WIDTH,
+        marker=dict(color=_rgba(TL_INK_SECONDARY, 0.05), cornerradius=4,
+                    line=dict(color=TL_GRID, width=1)),
+        customdata=custom, hovertext=hovers, hoverinfo="text", showlegend=False,
+        selectedpoints=([selected_index] if selected_index is not None else None),
+    ))
+
+    # The positive selection mark itself -- drawn only when `selected` names a day actually
+    # IN this month (sel_row/sel_col are only ever set inside the loop above, on the same
+    # `day == selected_date` test selectedpoints itself uses), so a stale cross-month date
+    # still renders with no ring at all, pixel-identical to no selection. Added AFTER every
+    # chip shape above, so among the "above"-layer shapes it stacks on top of them rather
+    # than being covered by one -- a ring that a chip could paint over would be invisible on
+    # exactly the crowded days where a glance most needs it.
+    if sel_row is not None:
+        shapes.append(dict(type="rect", xref="x", yref="y", layer="above",
+                           x0=sel_col - half, x1=sel_col + half, y0=sel_row, y1=sel_row + 1,
+                           fillcolor="rgba(0,0,0,0)",
+                           line=dict(color=TL_INK_PRIMARY, width=MONTH_SELECTED_RING_WIDTH)))
+
+    # The one and only shapes/annotations assignment -- see the comment above `shapes, annotations
+    # = [], []`.
+    fig.update_layout(shapes=shapes, annotations=annotations)
+
+    fig.update_xaxes(range=[-0.5, 6.5], tickvals=list(range(7)),
+                     ticktext=[f"<b>{d}</b>" for d in DAY_NAMES],
+                     side="top", showgrid=False, zeroline=False,
+                     tickfont=dict(size=12, color=TL_INK_SECONDARY))
+    # Reversed by hand rather than by autorange: with explicit bar bases an autoranged reversal
+    # also flips where `base` is measured from (the same reason fig_week_calendar sets its own).
+    fig.update_yaxes(range=[n_rows, 0], visible=False)
+
+    # No hour figure here -- only counts. Both wordings say "planned", matching the per-chip
+    # hover word (_MONTH_CHIP_HOVER_WORD) which already called a timed block "planned, timed"
+    # and an untimed one "planned".
+    parts = []
+    if total_blocks:
+        parts.append(f"{total_blocks} timed planned block{'' if total_blocks == 1 else 's'}")
+    if total_untimed:
+        parts.append(f"{total_untimed} untimed planned block{'' if total_untimed == 1 else 's'}")
+    if markers:
+        parts.append(f"{len(markers)} Special Project task date{'' if len(markers) == 1 else 's'}")
+    n_events = sum(len(v) for v in events_by_date.values())
+    if n_events:
+        parts.append(f"{n_events} calendar event{'' if n_events == 1 else 's'}")
+    layout = base_layout(first.strftime("%B %Y"), width=None,
+                         height=int(n_rows * MONTH_CELL_PX + MONTH_MARGIN_TOP
+                                    + MONTH_MARGIN_BOTTOM),
+                         subtitle=" · ".join(parts) or "Nothing planned this month yet")
+    # Same reason fig_week_calendar pins its own: the title block and the day headers (on the
+    # x-axis's top side) draw into one shared top margin, and left to itself the title can sit
+    # low enough in it to run into them.
+    layout["title"]["automargin"] = True
+    layout["title"]["yref"] = "container"
+    fig.update_layout(
+        **layout, barmode="overlay", bargap=0,
+        margin=dict(l=MONTH_MARGIN_LEFT, r=MONTH_MARGIN_RIGHT,
+                    t=MONTH_MARGIN_TOP, b=MONTH_MARGIN_BOTTOM),
+        # `legended` holds exactly the legend keys that actually got a showlegend=True chip
+        # shape above -- one swatch per chip kind ACTUALLY on screen, same promise the old
+        # dummy-trace legend made, just driven by the real shapes instead of a parallel set.
+        showlegend=bool(legended),
+        legend=dict(orientation="h", yanchor="top", y=-0.01, xanchor="left", x=0,
+                    font=dict(size=12), title=dict(text="")),
+    )
+    return fig
+
+
+def month_selection(event):
+    """The DATE behind a click on fig_planner_month, as a datetime.date, or None when nothing
+    is selected.
+
+    A sibling of calendar_selection rather than an extension of it: that function's
+    ("tracked"/"planner", id) contract is already in use on the Time Tracker, and widening it to
+    also mean "a day" would make every caller ask which of two unrelated things it got back.
+
+    Its stance is copied exactly, though, and for the same reason: anything unexpected is read as
+    NO selection rather than guessed at. Only this chart's own "month_day" customdata counts, and
+    the date must be a complete ISO day (date.fromisoformat, not pandas' lenient parsing, which
+    would read a bare "2027" as 1 January) -- a mis-mapped click here opens the wrong day, and
+    whatever is then planned lands on it."""
+    if not event:
+        return None
+    selection = getattr(event, "selection", None)
+    if selection is None and isinstance(event, dict):
+        selection = event.get("selection")
+    points = getattr(selection, "points", None)
+    if points is None and isinstance(selection, dict):
+        points = selection.get("points")
+    if not points:
+        return None
+    first = points[0]
+    data = first.get("customdata") if isinstance(first, dict) else getattr(first, "customdata", None)
+    if not data or len(data) < 2 or str(data[0]) != _MONTH_SELECTABLE_KIND:
+        return None
+    try:
+        return dt.date.fromisoformat(str(data[1]))
+    except (ValueError, TypeError):
+        return None

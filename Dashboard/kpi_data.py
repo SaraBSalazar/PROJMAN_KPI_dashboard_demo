@@ -5163,3 +5163,412 @@ def tag_options(timelog_df, custom_tags, category_order=()):
         "categories": ordered_categories,
         "major_tasks": sorted(major_tasks | set(custom_tags.get("major_tasks", []))),
     }
+
+
+# ============================================================================================
+# PLANNER -- Data/planner_blocks.csv
+# ============================================================================================
+# A third store sitting next to the stopwatch log (time_entries.csv) and the checklists
+# (special_project_tasks.json): where work is PLANNED to happen, rather than where it already
+# did. A block is one of two things, told apart by `all_day`:
+#
+#   - TIMED (all_day False): a real start/end span, drawn on the week/day hour grid the same
+#     way a tracked stretch is.
+#   - UNTIMED (all_day True): marked on a single day with no time of day at all -- `start` is
+#     that day's midnight, `end` is blank -- drawn on the month view, never on an hour grid.
+#
+# Giving an untimed block a real start AND end later is the handover into a timed one; that's
+# the Planner's whole design, and this store only has to be able to represent both states
+# (update_planner_block encodes the handover itself -- see its own docstring).
+#
+# Deliberately reuses time_entries.csv's own conventions rather than inventing new ones: the
+# same semicolon-separated/utf-8-sig file shape, the same naive-local iso_stamp text for
+# start/end, and planner_segments below hands a block straight to entry_segments to get the
+# same midnight-splitting, week-clipping, drawn-height and lane-packing for free.
+#
+# NOTE for this demo repo: unlike time_entries.csv (which here has no tool/special_project
+# columns), a planner block DOES carry its own "tool" and "special_project" fields -- this is
+# a brand new, independent store, and those two tags are sourced from the demo's own
+# kd.load_tools()/Special Projects data (see pages/10_Planner.py), not from TIME_ENTRY_COLS.
+
+PLANNER_PATH = DATA_DIR / "planner_blocks.csv"
+
+PLANNER_BLOCK_COLS = [
+    "id", "start", "end", "all_day", "project", "category", "major_task", "tool",
+    "special_project", "description", "sp_task_id", "done_entry_id",
+]
+# NOTE: sp_task_id is WRITE-ONLY today (populated from Special Projects task picker, never read
+# back for display or logic). Deferred feature: linking a block's task to the task-completion
+# tracking and UI flow (chip display, hover, task-tick-when-done, etc.). Not a bug — intentional.
+
+
+def new_planner_id():
+    return f"pb_{uuid.uuid4().hex[:12]}"
+
+
+def load_planner_blocks():
+    """Read planner_blocks.csv -> a frame with PLANNER_BLOCK_COLS plus the derived `done`.
+    A missing file is an EMPTY PLANNER, never an error -- same stance (and the same reason)
+    as load_time_entries: the page has to work the day it's first opened, before the app has
+    ever written this file. DO NOT create planner_blocks.csv by hand (Data/ Rule 2) -- the app
+    creates it on its first save.
+
+    `all_day` is parsed back into a real bool here -- the file only holds text ("True"/
+    "False"), the same mechanism load_time_entries uses to derive `running` from the raw
+    `end` column, except `all_day` overwrites its own column rather than landing in a new one:
+    unlike `running`, it's a real stored field too, just text-on-disk/bool-in-memory (see
+    save_planner_blocks, the one place that converts back).
+
+    `done` is DERIVED here, never stored: a block counts as done iff its own `done_entry_id`
+    is non-blank AND that id is still a real row in time_entries.csv -- so deleting the
+    tracked entry un-marks the block instead of leaving a lie behind. That means this function
+    reads time_entries.csv too (kd.load_time_entries(), a plain cheap call, not a second file
+    format to maintain) -- which is also why kcache.load_planner_blocks' own cache key below
+    has to depend on BOTH files' mtimes, not just this one's."""
+    if PLANNER_PATH.exists():
+        raw = pd.read_csv(PLANNER_PATH, sep=";", encoding="utf-8-sig", dtype=str)
+    else:
+        raw = pd.DataFrame(columns=PLANNER_BLOCK_COLS)
+    for col in PLANNER_BLOCK_COLS:
+        if col not in raw.columns:
+            raw[col] = ""
+    df = raw[PLANNER_BLOCK_COLS].copy()
+    for col in PLANNER_BLOCK_COLS:
+        df[col] = df[col].fillna("").astype(str).str.strip()
+    df["all_day"] = df["all_day"].str.lower() == "true"
+
+    known_ids = set(load_time_entries()["id"])
+    df["done"] = (df["done_entry_id"] != "") & df["done_entry_id"].isin(known_ids)
+    return df
+
+
+def save_planner_blocks(df):
+    """Write the planner store, dropping the derived `done` column and writing `all_day`
+    back out as text ("True"/"False" -- the file only holds text). Raises PermissionError if
+    the file is open elsewhere, same as every other save here."""
+    out = df.copy()
+    for col in PLANNER_BLOCK_COLS:
+        if col not in out.columns:
+            out[col] = False if col == "all_day" else ""
+    out = out[PLANNER_BLOCK_COLS].copy()
+    out["all_day"] = out["all_day"].astype(bool).astype(str)
+    out.to_csv(PLANNER_PATH, sep=";", index=False, encoding="utf-8-sig")
+
+
+def _stored_planner(blocks):
+    """Just the columns the file holds (plus `all_day` left as the real bool
+    load_planner_blocks leaves it -- save_planner_blocks re-casts it to text at write time),
+    dropping the derived `done` column. Mirrors _stored() above, for the same reason: a
+    mutator concatenates a new row onto THIS, not onto a frame also carrying `done`, so pandas
+    never has to invent a value for a column the new row doesn't have."""
+    out = blocks.copy()
+    for col in PLANNER_BLOCK_COLS:
+        if col not in out.columns:
+            out[col] = False if col == "all_day" else ""
+    return out[PLANNER_BLOCK_COLS]
+
+
+def add_planner_block(blocks, start, end, **fields):
+    """Append a new block. `end` falsy (None, "", NaT) makes an UNTIMED block -- marked on
+    `start`'s own day, with `start` normalized to that day's midnight and `end` left blank;
+    otherwise a TIMED block spanning `start`..`end`. `fields` are any of the PLANNER_BLOCK_COLS
+    text fields (project, category, major_task, tool, special_project, description,
+    sp_task_id, done_entry_id). Returns the updated frame, ready for save_planner_blocks."""
+    row = {col: "" for col in PLANNER_BLOCK_COLS}
+    row.update({k: str(v or "").strip() for k, v in fields.items() if k in PLANNER_BLOCK_COLS})
+    row["id"] = fields.get("id") or new_planner_id()
+    if end:
+        row["all_day"] = False
+        row["start"], row["end"] = iso_stamp(start), iso_stamp(end)
+    else:
+        row["all_day"] = True
+        row["start"], row["end"] = iso_stamp(pd.Timestamp(start).normalize()), ""
+    return pd.concat([_stored_planner(blocks), pd.DataFrame([row], columns=PLANNER_BLOCK_COLS)],
+                     ignore_index=True)
+
+
+def update_planner_block(blocks, block_id, **fields):
+    """Update the given fields on one block, by id. Unknown ids are a no-op. Returns the
+    updated frame.
+
+    Giving the block both a real `start` and a real `end` here is the handover from untimed
+    to timed described at the top of this section -- `end` is the one field only a timed
+    block ever has, so its presence (not its absence) is what flips `all_day` to False,
+    regardless of whether `all_day` was also passed in `fields`. Going the other way (timed
+    back to untimed) is left to an explicit `all_day=True` -- there's no single field whose
+    mere presence means "make this untimed again"."""
+    out = blocks.copy()
+    mask = out["id"] == block_id
+    if not mask.any():
+        return out
+    for key, value in fields.items():
+        if key not in PLANNER_BLOCK_COLS:
+            continue
+        if key == "all_day":
+            out.loc[mask, key] = bool(value)
+        elif key in ("start", "end"):
+            out.loc[mask, key] = iso_stamp(value) if value else ""
+        else:
+            out.loc[mask, key] = str(value or "").strip()
+    if "end" in fields and fields["end"]:
+        out.loc[mask, "all_day"] = False
+    return out
+
+
+def delete_planner_blocks(blocks, ids):
+    return blocks[~blocks["id"].isin(list(ids))].copy()
+
+
+def planner_segments(blocks, week_start):
+    """Timed planner blocks for the Monday-start week, shaped exactly like entry_segments'
+    own output (TIME_ENTRY_COLS plus day/start_min/end_min/hours/running/lane/lanes) -- plus
+    the two planner-only fields entry_segments doesn't know about, `sp_task_id` and
+    `done_entry_id`.
+
+    Built by handing the TIMED-only blocks straight to entry_segments: planner_blocks.csv
+    writes start/end in the exact same iso_stamp text time_entries.csv does, and
+    TIME_ENTRY_COLS' own projection already carries through every field entry_segments knows
+    about -- it just doesn't know about sp_task_id/done_entry_id, which is why those two are
+    merged back on afterwards (by `id`) rather than passed through.
+
+    An UNTIMED (all_day) block is filtered out here EXPLICITLY, even though its blank `end`
+    would also read as "still running" to entry_segments and get excluded that same way under
+    now=None -- filtering on all_day directly means the two stores can't quietly start
+    disagreeing if either one's blank-end convention ever changes out from under the other.
+    See planner_all_day_items for where an untimed block actually belongs."""
+    timed = blocks[~blocks["all_day"]]
+    seg = entry_segments(timed, week_start, now=None)
+    return seg.merge(timed[["id", "sp_task_id", "done_entry_id"]], on="id", how="left")
+
+
+def _planner_label(row):
+    """A reasonable display string for a planner block, which has no title field of its own
+    -- description first (what was actually typed against it), then project, then major
+    task. Shared by planner_all_day_items' `text` and planner_wash_blocks' `title`."""
+    for key in ("description", "project", "major_task"):
+        text = str(row.get(key, "") or "").strip()
+        if text:
+            return text
+    return ""
+
+
+def _untimed_fields(row):
+    """The display/tag fields common to every rendering of one planner block -- shared by
+    planner_all_day_items (which adds a week-relative `day`), planner_month_cells' own
+    untimed items (which buckets by `date` instead), and _timed_item_fields below (which
+    layers a clock time on top of this same base for a TIMED block's own month-view chip)."""
+    return {
+        "id": row.get("id", ""), "text": _planner_label(row),
+        "project": row.get("project", ""), "category": row.get("category", ""),
+        "major_task": row.get("major_task", ""), "tool": row.get("tool", ""),
+        "special_project": row.get("special_project", ""),
+        "sp_task_id": row.get("sp_task_id", ""), "done_entry_id": row.get("done_entry_id", ""),
+    }
+
+
+def _timed_item_fields(row, local_start):
+    """Same shared fields as _untimed_fields, plus `time` -- the clock reading of THIS DAY's
+    own portion of a timed block (`local_start`, formatted HH:MM), for the Planner's month
+    view. A midnight-crossing block gets one item per day it touches (see planner_month_cells'
+    own timed loop), each with its own day's local_start -- the second day's portion starts at
+    that day's midnight, so it reads 00:00 there, which is the honest reading of what actually
+    continues onto that day. The cell's own corner number already carries the day's total
+    hours, so the time is the one thing a reader actually wants off the chip itself."""
+    fields = _untimed_fields(row)
+    fields["time"] = local_start.strftime("%H:%M")
+    return fields
+
+
+def planner_all_day_items(blocks, week_start):
+    """One dict per UNTIMED (all_day) planner block landing in the Monday-start week:
+    {"id", "day" (0-6, Monday-first, the same convention events_in_week's own all-day items
+    use), "text", "project", "category", "major_task", "tool", "special_project",
+    "sp_task_id", "done_entry_id"}. A block outside the week, or a TIMED one, never appears
+    here -- see planner_segments for those."""
+    if blocks is None or not len(blocks):
+        return []
+    week_start = pd.Timestamp(week_start).normalize()
+    untimed = blocks[blocks["all_day"]]
+    if not len(untimed):
+        return []
+    starts = _parse_stamps(untimed, "start")
+    items = []
+    for pos in range(len(untimed)):
+        start = starts.iloc[pos]
+        if pd.isna(start):
+            continue
+        day_idx = (start.normalize() - week_start).days
+        if not (0 <= day_idx <= 6):
+            continue
+        items.append({"day": int(day_idx), **_untimed_fields(untimed.iloc[pos])})
+    items.sort(key=lambda i: (i["day"], i["text"]))
+    return items
+
+
+def planner_wash_blocks(blocks, week_start):
+    """Timed planner blocks as a calendar wash, shaped exactly like kpi_calendar.planned_blocks
+    (day/start_min/end_min/title/hours) -- plus `id` (a planner block has real identity, unlike
+    a bare calendar event, which planned_blocks' own docstring notes needs none) and
+    `kind="planner"`, so a future combined wash can tell this layer apart from Google
+    Calendar's own.
+
+    Built from planner_segments rather than re-deriving the day split a second time: a timed
+    block crossing midnight has to be cut the same way for the wash as for the calendar's own
+    tracked blocks. Lane assignment is dropped (planner_segments' own lane/lanes columns are
+    ignored) -- kpi_charts._add_planned_layer already lane-packs whatever list of dicts it's
+    handed, the same way it already does for Google Calendar's planned_blocks."""
+    seg = planner_segments(blocks, week_start)
+    if not len(seg):
+        return []
+    return [
+        {"id": row["id"], "day": int(row["day"]), "start_min": float(row["start_min"]),
+         "end_min": float(row["end_min"]), "hours": float(row["hours"]),
+         "title": _planner_label(row), "kind": "planner"}
+        for _, row in seg.iterrows()
+    ]
+
+
+def planner_month_cells(blocks, month_start):
+    """One row per day of the calendar month containing `month_start` (any date inside that
+    month -- the returned days always run from day 1 through the month's own last day,
+    regardless of which day inside it was passed), for the Planner's month view. Returns a
+    list of dicts: {"date", "timed_hours", "block_count", "untimed": [items], "timed": [items]}.
+
+    A TIMED block is counted (and its hours added) on every day its drawn span actually
+    touches -- the same "touches" semantics entry_segments/planner_segments use for a
+    midnight-crossing block -- worked out here directly rather than through those, since both
+    are scoped to a single Monday-start week and a month view spans several, with partial
+    weeks hanging off either end. `timed` holds one item per day a timed block touches,
+    carrying the same shared fields `untimed`'s own entries do PLUS `time` (see
+    _timed_item_fields) -- a block crossing midnight contributes one item to EACH day it
+    touches, not one to the block overall, the same "touches" semantics its own hours/count
+    already use. Each day's `timed` list is sorted chronologically by that reading. `untimed`
+    holds one item per untimed block landing on that day, carrying the same fields
+    planner_all_day_items' own entries do (see _untimed_fields), with `date` in place of a
+    week-relative `day`."""
+    month_first = pd.Timestamp(month_start).normalize().replace(day=1)
+    next_month = month_first + pd.DateOffset(months=1)
+    cells = {d.date(): {"date": d.date(), "timed_hours": 0.0, "block_count": 0,
+                        "untimed": [], "timed": []}
+             for d in pd.date_range(month_first, next_month - pd.Timedelta(1, "D"), freq="D")}
+
+    if blocks is None or not len(blocks):
+        return list(cells.values())
+
+    timed = blocks[~blocks["all_day"]]
+    if len(timed):
+        starts, ends = _parse_stamps(timed, "start"), _parse_stamps(timed, "end")
+        for pos in range(len(timed)):
+            start, end = starts.iloc[pos], ends.iloc[pos]
+            if pd.isna(start) or pd.isna(end) or end <= start:
+                continue
+            seg_start, seg_end = max(start, month_first), min(end, next_month)
+            row = timed.iloc[pos]
+            day = seg_start.normalize()
+            while day < seg_end:
+                nxt = day + pd.Timedelta(1, "D")
+                a, b = max(seg_start, day), min(seg_end, nxt)
+                cell = cells.get(day.date())
+                if b > a and cell is not None:
+                    cell["timed_hours"] += (b - a).total_seconds() / 3600
+                    cell["block_count"] += 1
+                    cell["timed"].append({"date": day.date(), **_timed_item_fields(row, a)})
+                day = nxt
+
+    untimed = blocks[blocks["all_day"]]
+    if len(untimed):
+        starts = _parse_stamps(untimed, "start")
+        for pos in range(len(untimed)):
+            start = starts.iloc[pos]
+            if pd.isna(start):
+                continue
+            cell = cells.get(start.normalize().date())
+            if cell is not None:
+                cell["untimed"].append({"date": start.normalize().date(),
+                                        **_untimed_fields(untimed.iloc[pos])})
+
+    for cell in cells.values():
+        cell["timed"].sort(key=lambda item: item["time"])
+
+    return list(cells.values())
+
+
+def task_markers(all_tasks, goals_df, first_day, last_day):
+    """Calendar markers for the Planner's month/week view: one dict per
+    {"date", "kind", "project", "task_id", "text"}, kind in {"start", "due", "done",
+    "predicted"}, for every task start/due date and every project's predicted_end falling
+    within [first_day, last_day] (inclusive of both ends).
+
+    A DONE task never yields a start/due marker -- the same rule task_schedule already
+    applies (`if task.get("done"): continue`) -- but it isn't simply dropped: where its own
+    task_done_on_date falls in range, it yields a "done" marker instead (text=the task, same
+    as a start/due marker), so a task that was due Tuesday and finished Tuesday reads as
+    completed rather than vanishing. A done task with no recorded done_on (one marked done
+    before that field existed -- see new_task) yields no marker at all -- the same "no record,
+    no guess" stance task_done_on_date itself takes.
+
+    READ-ONLY: this never writes a task's own start/due/done_on -- those are set in exactly
+    four places in pages/2_Special_Projects.py (see that file) and nowhere else; this function
+    must not grow a fifth.
+
+    A FINISHED project (goals_df["_finished"] True) contributes NOTHING -- not its task
+    dates, not a "done" marker for any of its tasks, not its predicted end. This isn't only
+    "don't show it": predicted_end (see that function) falls back to "the latest planned date
+    overall" once every task is done, so a finished project would otherwise plant a
+    predicted-end marker on a date that's no longer a live plan at all. predicted_end ITSELF
+    is left untouched by this rule -- the Special Projects card's own planned-vs-actual line
+    depends on that same fallback."""
+    first_day = pd.Timestamp(first_day).normalize().date()
+    last_day = pd.Timestamp(last_day).normalize().date()
+    finished = set()
+    if goals_df is not None and "Project" in getattr(goals_df, "columns", []) \
+            and "_finished" in getattr(goals_df, "columns", []):
+        finished = {str(p).strip() for p, f in zip(goals_df["Project"], goals_df["_finished"]) if f}
+
+    markers = []
+    for project, tasks in (all_tasks or {}).items():
+        if project in finished:
+            continue
+        for task in tasks:
+            task_id = task.get("id", "")
+            text = (task.get("text") or "").strip() or "(untitled task)"
+            if task.get("done"):
+                done_on = task_done_on_date(task)
+                if done_on is not None and first_day <= done_on <= last_day:
+                    markers.append({"date": done_on, "kind": "done", "project": project,
+                                    "task_id": task_id, "text": text})
+                continue
+            start = task_start_date(task)
+            if start is not None and first_day <= start <= last_day:
+                markers.append({"date": start, "kind": "start", "project": project,
+                                "task_id": task_id, "text": text})
+            due = task_due_date(task)
+            if due is not None and first_day <= due <= last_day:
+                markers.append({"date": due, "kind": "due", "project": project,
+                                "task_id": task_id, "text": text})
+        end = predicted_end(tasks)
+        if end is not None and first_day <= end <= last_day:
+            markers.append({"date": end, "kind": "predicted", "project": project,
+                            "task_id": "", "text": project})
+    markers.sort(key=lambda m: (m["date"], m["kind"], m["project"]))
+    return markers
+
+
+def project_tasks_for(all_tasks, goals_df, special_project):
+    """A special project's own UNFINISHED checklist tasks, as (task_id, text) pairs -- for
+    offering "which task is this block for" once a planner block is tagged with a special
+    project. Empty for: a blank tag, a tag that isn't in the ratings sheet (goals_df["Project"]),
+    and a project whose goals_df["_finished"] is True.
+
+    The names match BY CONSTRUCTION, not guesswork -- tag_options builds the special_projects
+    dropdown straight from goals_df["Project"], and load_project_tasks() is keyed by that same
+    stripped project name."""
+    tag = str(special_project or "").strip()
+    if not tag or goals_df is None or "Project" not in getattr(goals_df, "columns", []):
+        return []
+    match = goals_df[goals_df["Project"].astype(str).str.strip() == tag]
+    if match.empty or bool(match.iloc[0].get("_finished", False)):
+        return []
+    tasks = (all_tasks or {}).get(tag, [])
+    return [(t.get("id", ""), (t.get("text") or "").strip() or "(untitled task)")
+            for t in tasks if not t.get("done")]
