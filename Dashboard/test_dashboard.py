@@ -12,9 +12,17 @@ This is NOT a substitute for checking a change looks right in the browser -- it 
 catches "the page crashed," not "the chart looks wrong" or "the number is off." Run it
 after any change to kpi_data.py, kpi_charts.py, or a page, as a fast first check before
 (or instead of) launching `streamlit run` by hand.
+
+Reads the real ../Data, but never the real calendar: see _isolate_machine_state.
 """
 
+import json
+import os
+import shutil
 import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
 
 # KPI_Report.py is now a thin st.navigation router rather than a content page itself --
 # AppTest.from_file("KPI_Report.py") runs it and lands on its default page (Overview), so it
@@ -37,7 +45,61 @@ PAGES = [
 ]
 
 
+def _isolate_machine_state(tmp):
+    """Point the calendar and activity-watcher files at `tmp`, and answer calendar fetches
+    locally. Without this the Time Tracker and Planner pages download the real Google Calendar
+    and overwrite the real cache, and the watcher writes to the real activity file.
+
+    Must run before anything imports kpi_activity, which fixes STATE_DIR at import time. The
+    calendar is served rather than left disconnected, so the pages' event-drawing code still
+    gets exercised -- against a read-only copy of the last real calendar when there is one.
+
+    Returns a list that gets one item per calendar fetch served."""
+    real_base = os.environ.get("LOCALAPPDATA")
+    real_cache = Path(real_base or tempfile.gettempdir()) / "kpi_dashboard" / "calendar_cache.ics"
+    os.environ["LOCALAPPDATA"] = str(tmp)
+    try:
+        import kpi_activity as ka
+        import kpi_calendar as kcal
+    finally:
+        # Only the import needed it; Playwright finds its browsers through the real one.
+        if real_base is None:
+            del os.environ["LOCALAPPDATA"]
+        else:
+            os.environ["LOCALAPPDATA"] = real_base
+    if Path(tmp) not in ka.STATE_PATH.parents or Path(tmp) not in kcal.CACHE_PATH.parents:
+        raise RuntimeError("kpi_activity was imported before the redirect -- refusing to run "
+                           "against the real calendar cache")
+
+    try:
+        ics = real_cache.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        today = datetime.now().strftime("%Y%m%d")
+        ics = ("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:smoke-test\r\n"
+               f"DTSTART:{today}T100000\r\nDTEND:{today}T110000\r\nSUMMARY:Smoke test\r\n"
+               "END:VEVENT\r\nEND:VCALENDAR\r\n")
+    ka.STATE_DIR.mkdir(parents=True, exist_ok=True)
+    kcal.SETTINGS_PATH.write_text(json.dumps({"url": "https://example.invalid/smoke.ics"}),
+                                  encoding="utf-8")
+    fetches = []
+
+    def fetch_ics(url):
+        fetches.append(url)
+        return ics
+
+    kcal.fetch_ics = fetch_ics
+    return fetches
+
+
 def main():
+    tmp = tempfile.mkdtemp(prefix="kpi_smoke_")
+    try:
+        return _run(_isolate_machine_state(tmp))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _run(calendar_fetches):
     import kpi_data as kd
 
     print("--- data sanity ---")
@@ -71,6 +133,9 @@ def main():
 
     if failed:
         print(f"\n{len(failed)}/{len(PAGES)} page(s) failed: {', '.join(failed)}")
+        return 1
+    if not calendar_fetches:
+        print("\nFAIL: no page asked for the calendar, so its drawing code was never exercised")
         return 1
     print(f"\nAll {len(PAGES)} pages loaded cleanly.")
     return 0
