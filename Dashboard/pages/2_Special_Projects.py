@@ -37,6 +37,15 @@ def _clean(value):
 _UNSET = object()  # tells apart "never seeded" from "seeded, and the source is genuinely None"
 
 
+def _seed(widget_key, **default):
+    """The `index=`/`value=` to hand a widget whose own stored value may have been culled by a
+    page switch. Streamlit warns when a widget is given BOTH a default and a value already held
+    in session_state under its key, so the default is passed only on the runs where that value
+    is missing -- which are exactly the runs it exists for. Same helper as the Time Tracker's own
+    (pages/8_Time_Tracker.py) -- page modules don't share helpers here, so this is its own copy."""
+    return {} if widget_key in st.session_state else default
+
+
 def _clearable_date(container, label, current, key, **kwargs):
     """A date_input that stays clearable once a date is set -- same Streamlit quirk as Add
     Data's date_or_none: st.date_input only grows a real × next to the calendar icon when the
@@ -411,7 +420,7 @@ def render_tasks(project_name):
             _save_tasks(all_tasks)
             _rerun()
         structure = mode_col.toggle(
-            "Rearrange", key=f"structure_{project_name}",
+            "Rearrange", key=f"structure_{project_name}", persist_state="session",
             help="Show the add / indent / outdent / delete buttons on each row. Off by "
                  "default -- they are four extra widgets per task and make the panel slower "
                  "to draw, and day-to-day you only tick boxes and set dates.",
@@ -774,10 +783,9 @@ def quadrant_key():
         f"<b>{label}</b> — {meaning}</li>"
         for label, meaning, _qx, _qy, tint in kc.GOAL_QUADRANTS
     )
-    st.markdown(
+    st.html(
         "<ul style='list-style:none;padding:0;margin:-.5rem 0 .8rem;font-size:.8rem;"
-        f"opacity:.85;columns:2;column-gap:2rem'>{items}</ul>",
-        unsafe_allow_html=True,
+        f"opacity:.85;columns:2;column-gap:2rem'>{items}</ul>"
     )
 
 # Editing throttles the Excel mirror (see kd.TASKS_MIRROR_MAX_LAG), so catch it up once
@@ -819,6 +827,11 @@ else:
     fig = kc.fig_goals_at_a_glance(goals_df, color_by=color_by)
     event = st.plotly_chart(
         fig, key="goals_chart", on_select="rerun", selection_mode="points", width="stretch",
+        alt="Clickable bubble chart of every special project: x is Development effort, y is "
+            "Impact, bubble size is Visibility, and colour groups projects by Type or Field. "
+            "Bubble opacity shows how the work was split within the ADA team -- full for mostly "
+            "one person's own, lighter for more collaborative or team-led work. Click a bubble "
+            "to select that project below.",
     )
     quadrant_key()
 
@@ -901,6 +914,9 @@ else:
     st.plotly_chart(
         kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range),
         width="stretch", key="chart_all_timelines",
+        alt="Horizontal timeline bar for every special project, spanning its first planned task "
+            "to its predicted finish, with a progress fill for the share of tasks done and a "
+            "colour for whether it's complete, on track, or overdue.",
     )
 
     st.subheader("Project card", anchor="project-card")
@@ -908,7 +924,8 @@ else:
     if default_name not in project_names:
         default_name = project_names[0]
     selected_name = st.selectbox(
-        "Select project", project_names, index=project_names.index(default_name), key="selected_project_name",
+        "Select project", project_names, key="selected_project_name", persist_state="session",
+        **_seed("selected_project_name", index=project_names.index(default_name)),
     )
     st.caption("Pick a project here, or click its bubble above -- either one updates the other.")
 
@@ -943,6 +960,8 @@ else:
     st.plotly_chart(
         kc.fig_task_timeline(sched_tasks.get(selected_name, []), selected_name),
         width="stretch", key="chart_project_timeline",
+        alt=f"Timeline of {selected_name}'s own tasks, each drawn over its planned start-to-due "
+            "span with a marker for its actual finish date where one was recorded.",
     )
 
     st.subheader("All ratings", anchor="all-ratings")
@@ -954,7 +973,7 @@ else:
     # Collapsed by default: the editable grid is the heaviest thing on the page to draw, and
     # day-to-day editing now happens in the per-project pencil above.
     if st.toggle("Show the full ratings table (add or bulk-edit projects here)",
-                 key="show_ratings_table"):
+                 key="show_ratings_table", persist_state="session"):
         if READONLY:
             st.dataframe(edit_df, width="stretch", hide_index=True)
         else:
@@ -1039,13 +1058,17 @@ else:
     with c1:
         st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Type"], "By type",
                                             PALETTE[0], names=_overview_goals_df["Project"]),
-                         width="stretch")
+                         width="stretch",
+                         alt="Bar chart of special projects counted by Type, each bar listing "
+                             "which projects it covers on hover.")
     with c2:
         # Field values are kept literal, not merged (e.g. "Multi-Omics" vs "MultiOmics" are
         # intentionally distinct tags, never merged on a guessed spelling match).
         st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Field"], "By field",
                                             PALETTE[1], names=_overview_goals_df["Project"]),
-                         width="stretch")
+                         width="stretch",
+                         alt="Bar chart of special projects counted by Field (domain tag), each "
+                             "bar listing which projects it covers on hover.")
     with c3:
         # How work was split WITHIN THE ADA TEAM (your own share vs. a colleague's) -- never
         # about an external facility/collaborator, which is a separate flag edited elsewhere.
@@ -1056,4 +1079,8 @@ else:
         _collab_series = _overview_goals_df["_collab_level"].replace({"": "Mostly mine"})
         st.plotly_chart(kc.fig_tools_counts(_collab_series, "By collaboration (ADA team)",
                                             PALETTE[2], names=_overview_goals_df["Project"]),
-                         width="stretch")
+                         width="stretch",
+                         alt="Bar chart of special projects counted by how their work was split "
+                             "within the ADA team -- mostly one person's own vs. collaborative "
+                             "vs. a minor contribution -- each bar listing which projects it "
+                             "covers on hover.")
