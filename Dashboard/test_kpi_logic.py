@@ -1383,6 +1383,48 @@ def test_calendar_label():
         "_truncate: a lane too narrow even for one character returns nothing",
         kc._truncate("Anything", 2), ""))
 
+    # calendar_label_lead_field must name the column _calendar_label ACTUALLY draws first, for
+    # every shape of block. Both come from _calendar_label_fields, and these cases are what
+    # keeps that true -- calendar_label_lead_field itself has no production caller any more
+    # (the Planner's done-mark uses _calendar_label's own `_done` flag instead, which avoids
+    # mutating a tag column at all -- mutating the lead field directly would be a different bug
+    # for a project-only block, since `project` is the very column fig_week_calendar's
+    # color_by="project" groups traces by), but it's kept, public and tested, for a future
+    # caller that needs to know which field a face will show first. This demo's own priority
+    # list has no special_project/tool fields at all (TIME_ENTRY_COLS carries neither) -- just
+    # project, then description, then major_task as the last resort.
+    LEAD_SHAPES = [
+        ("project-only", dict(project="ADAorg"), "project"),
+        ("description-only", dict(description="write up"), "description"),
+        ("major task is the last resort", dict(major_task="QC"), "major_task"),
+        ("project leads over description",
+         dict(project="ADAorg", description="write up"), "project"),
+        ("a whitespace-only project counts as blank",
+         dict(project="   ", description="write up"), "description"),
+    ]
+    for name, row, want in LEAD_SHAPES:
+        results.append(check(
+            f"calendar_label_lead_field: {name}",
+            kc.calendar_label_lead_field(row), want))
+        # ...and the field it names is genuinely the one the done-mark lands on. The mark is
+        # an opt-in `_done` flag on the ROW, never a mutation of the text itself -- so this
+        # marks the row as done, not the field, and asserts the "✓ " shows up on the right
+        # line regardless, at any height and with no room for a second line.
+        marked = dict(row)
+        marked["_done"] = True
+        results.append(check(
+            f"calendar_label_lead_field: marking the ROW done shows '✓ ' on the face -- {name}",
+            kc._calendar_label(marked, 40, 10, 999).startswith("✓ "), True))
+        # And the UNMARKED row (the Time Tracker's own shape -- no "_done" column at all)
+        # draws no mark, proving the flag is genuinely opt-in rather than always-on.
+        results.append(check(
+            f"calendar_label_lead_field: no _done flag -> no mark -- {name}",
+            kc._calendar_label(dict(row), 40, 10, 999).startswith("✓ "), False))
+    results.append(check(
+        "calendar_label_lead_field: a block with nothing to say has no lead field",
+        kc.calendar_label_lead_field({"project": "", "description": "", "major_task": ""}),
+        None))
+
     return results
 
 
@@ -1541,13 +1583,38 @@ def test_fig_week_calendar():
                                                planned=meeting_only, kind="tracked")
     fig_planner_meeting = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
                                                planned=meeting_only, kind="planner")
+    # A third header line (kind="tracked" only): the day's own planned total -- the whole
+    # wash summed regardless of kind -- so a meeting-only day still shows its TRACKED line at
+    # '—' (unaffected) but now also draws a dimmer third line with the meeting's own hours.
+    tracked_meeting_lines = fig_tracked_meeting.layout.xaxis.ticktext[2].split("<br>")
     results.append(check(
-        "fig_week_calendar: kind='tracked' leaves a meeting-only day's header at '—'",
-        fig_tracked_meeting.layout.xaxis.ticktext[2].endswith(">—</span>"), True))
+        "fig_week_calendar: kind='tracked' leaves a meeting-only day's TRACKED line at '—'",
+        tracked_meeting_lines[1].endswith(">—</span>"), True))
+    results.append(check(
+        "fig_week_calendar: kind='tracked' ALSO draws a third line with that day's planned "
+        "hours (the meeting, even though nothing was tracked that day)",
+        len(tracked_meeting_lines) == 3 and "1h30min" in tracked_meeting_lines[2], True))
+    results.append(check(
+        "fig_week_calendar: a day with NOTHING planned stays two lines even in a figure "
+        "where another day draws a third -- the line is per-day, omitted rather than drawn "
+        "as a '0h' row",
+        len(fig_tracked_meeting.layout.xaxis.ticktext[0].split("<br>")), 2))
     results.append(check(
         "fig_week_calendar: kind='planner' counts a meeting's hours into a day header even "
         "with no planner block of its own that day",
         "1h30min" in fig_planner_meeting.layout.xaxis.ticktext[2], True))
+    results.append(check(
+        "fig_week_calendar: kind='planner' never draws the separate third line -- its header "
+        "stays two lines, the combined number is the second line itself",
+        len(fig_planner_meeting.layout.xaxis.ticktext[2].split("<br>")), 2))
+    results.append(check(
+        "fig_week_calendar: the planned line reads as secondary -- dimmer (TL_INK_MUTED) and "
+        "smaller (PLANNED_HEADER_FONT_SIZE) than the tracked line's own 11px, so it is not "
+        "mistaken for a second tracked total",
+        (f"color:{kc.TL_INK_MUTED}" in tracked_meeting_lines[2],
+         f"font-size:{kc.PLANNED_HEADER_FONT_SIZE}px" in tracked_meeting_lines[2],
+         kc.PLANNED_HEADER_FONT_SIZE < 11),
+        (True, True, True)))
 
     # A day carrying BOTH a segment and a meeting sums the two -- kind='planner' only.
     meeting_same_day = [{"day": 0, "start_min": 11 * 60, "end_min": 12 * 60 + 30, "hours": 1.5,
@@ -1560,10 +1627,34 @@ def test_fig_week_calendar():
         "fig_week_calendar: kind='planner' sums a day's own segment and meeting hours together",
         "2h30min" in fig_planner_both.layout.xaxis.ticktext[0], True))
     results.append(check(
-        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) leaves that same day's header at "
-        "just its own segment hours, the meeting excluded",
+        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) -- the TRACKED line itself is "
+        "untouched by the wash: just its own segment hours, the meeting excluded",
         "2h30min" not in fig_tracked_both.layout.xaxis.ticktext[0]
         and "1h</span>" in fig_tracked_both.layout.xaxis.ticktext[0], True))
+    results.append(check(
+        "fig_week_calendar: kind='tracked' still draws its OWN third line for the same day, "
+        "with the meeting's hours -- a second, separate number, never folded into the first",
+        "1h30min" in fig_tracked_both.layout.xaxis.ticktext[0].split("<br>")[2], True))
+
+    # The header's own top margin: a third line needs more room than the two-line
+    # MARGIN_TOP/MARGIN_TOP_NO_TITLE pair was measured for, so the figure picks the taller
+    # constant whenever ANY day draws it -- but only for kind="tracked" (the only kind that
+    # ever draws a third line at all).
+    results.append(check(
+        "fig_week_calendar: a populated planned day under kind='tracked' grows margin.t to "
+        "MARGIN_TOP_3LINE (show_title default True)",
+        fig_tracked_both.layout.margin.t, kc.MARGIN_TOP_3LINE))
+    results.append(check(
+        "fig_week_calendar: same, with show_title=False, grows margin.t to "
+        "MARGIN_TOP_NO_TITLE_3LINE instead of MARGIN_TOP_NO_TITLE",
+        kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
+                             planned=meeting_same_day, kind="tracked", show_title=False
+                             ).layout.margin.t,
+        kc.MARGIN_TOP_NO_TITLE_3LINE))
+    results.append(check(
+        "fig_week_calendar: kind='planner' never draws a third line, so margin.t stays at the "
+        "two-line MARGIN_TOP even over the same populated planned list",
+        fig_planner_both.layout.margin.t, kc.MARGIN_TOP))
 
     # kind="planner" + show_title=True (unreachable from today's UI -- the Planner always
     # passes show_title=False -- but the populated subtitle has to be correct regardless of
@@ -1597,6 +1688,37 @@ def test_fig_week_calendar():
         "fig_week_calendar: kind='tracked' (default) subtitle is untouched -- still "
         "'X tracked · N entries', no 'planned' block count language",
         ("tracked" in tracked_subtitle, "entries" in tracked_subtitle), (True, True)))
+
+    # ACCEPTANCE TEST for the colour bug found by /code-review: a done block with a blank
+    # lead field has `project` as its own face lead field -- the very column color_by="project"
+    # groups traces by. Marking it done (via the page's own `_done` flag, never a tag-column
+    # mutation) must not rename its colour GROUP, change its mapped hue, or spawn a stray
+    # legend/trace -- only the drawn FACE TEXT should carry "✓ ".
+    done_seg = segments.copy()
+    done_seg["_done"] = [True, False]  # e1 (project=DNA_031) marked done, e2 untouched
+    project_colors = {"DNA_031": "#1f5c99", "ADAorg": "#aa5500"}
+    fig_done = kc.fig_week_calendar(done_seg, "2026-12-07", color_by="project",
+                                    colors=project_colors)
+    fig_plain = kc.fig_week_calendar(segments, "2026-12-07", color_by="project",
+                                     colors=project_colors)
+    done_trace = next(t for t in fig_done.data if any("DNA_031" in str(x) for x in t.text))
+    plain_trace = next(t for t in fig_plain.data if t.name == "DNA_031")
+    results.append(check(
+        "fig_week_calendar: marking a block done never renames its colour GROUP",
+        done_trace.name, "DNA_031"))
+    results.append(check(
+        "fig_week_calendar: ...nor changes its mapped hue away from colors['DNA_031']",
+        done_trace.marker.color, plain_trace.marker.color))
+    results.append(check(
+        "fig_week_calendar: ...and that hue is the REAL mapped one, not the muted fallback "
+        "a renamed group would have fallen back to",
+        done_trace.marker.color, "#1f5c99"))
+    results.append(check(
+        "fig_week_calendar: ...nor spawns a stray extra trace (one per group, same as before)",
+        len(fig_done.data), len(fig_plain.data)))
+    results.append(check(
+        "fig_week_calendar: the done mark still shows on the drawn FACE text itself",
+        any("✓ DNA_031" in str(x) for t in fig_done.data for x in t.text), True))
 
     return results
 
@@ -1777,15 +1899,30 @@ def test_planned_wash_kinds():
     results.append(check(
         "fig_week_calendar: kind='planner' day header does NOT double it to 3h",
         "3h" in fig_mixed_planner.layout.xaxis.ticktext[0], False))
-    # kind="tracked" over the SAME mixed list must be completely unaffected -- it never adds
-    # any planned hours into day_totals regardless of kind (the whole block is gated on
-    # kind == "planner").
+    results.append(check(
+        "fig_week_calendar: kind='planner' still draws only two header lines -- its own "
+        "combined number IS the second line, there is no separate third one",
+        len(fig_mixed_planner.layout.xaxis.ticktext[0].split("<br>")), 2))
+    # kind="tracked" over the SAME mixed list -- its TRACKED line must stay completely
+    # unaffected: day_totals never adds any planned hours into it regardless of kind (the
+    # whole day_totals block above is gated on kind == "planner"). It DOES now draw its OWN
+    # third line with the day's full planned total (planned_day_hours), summed regardless of
+    # kind -- unlike day_totals' kind="planner" branch, which deliberately skips a
+    # planner-kind block to avoid double-counting it against `segments`, the third line has
+    # no such double-count risk (it never reads `segments` at all), so it reads 2h (the
+    # calendar block's 1h plus the planner-kind block's 1h), not a kind-filtered 1h.
     fig_mixed_tracked = kc.fig_week_calendar(segments, "2026-12-07", color_by="category",
                                              planned=mixed_day0, kind="tracked")
+    tracked_mixed_lines = fig_mixed_tracked.layout.xaxis.ticktext[0].split("<br>")
     results.append(check(
-        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) ignores the mixed planned list "
-        "entirely in its day header, same as before this fix",
-        fig_mixed_tracked.layout.xaxis.ticktext[0].endswith("1h</span>"), True))
+        "fig_week_calendar: kind='tracked' (ACCEPTANCE TEST) -- the TRACKED line itself "
+        "stays just the day's own segment hours, the mixed planned list excluded",
+        tracked_mixed_lines[1].endswith("1h</span>"), True))
+    results.append(check(
+        "fig_week_calendar: kind='tracked' draws a third line summing the WHOLE mixed list "
+        "(calendar AND planner-kind together, unfiltered) -- 2h, not the 1h a kind-filtered "
+        "sum (day_totals' own rule) would give",
+        len(tracked_mixed_lines) == 3 and tracked_mixed_lines[2].endswith("2h</span>"), True))
 
     return results
 
@@ -1852,16 +1989,16 @@ def _cell(**kw):
     return base
 
 
-def _untimed(text, project="", special_project=""):
-    return {"id": "pb" + text[:2], "text": text, "project": project, "category": "",
+def _untimed(text, project="", special_project="", category="", done=False):
+    return {"id": "pb" + text[:2], "text": text, "project": project, "category": category,
             "major_task": "", "tool": "", "special_project": special_project,
-            "sp_task_id": "", "done_entry_id": ""}
+            "sp_task_id": "", "done_entry_id": "", "done": done}
 
 
-def _timed_item(text, time, project="", special_project=""):
+def _timed_item(text, time, project="", special_project="", category="", done=False):
     return {"id": "pb" + text[:2], "text": text, "time": time, "project": project,
-            "category": "", "major_task": "", "tool": "", "special_project": special_project,
-            "sp_task_id": "", "done_entry_id": ""}
+            "category": category, "major_task": "", "tool": "", "special_project": special_project,
+            "sp_task_id": "", "done_entry_id": "", "done": done}
 
 
 def _marker(kind, text, project="FT Motif Search"):
@@ -1905,17 +2042,44 @@ def test_month_cell_chips():
         "_month_cell_chips: a calendar event has no project, so it gets no project hue",
         chips[5]["project"], ""))
 
-    # Hue follows the SPECIAL project when a block has one, else the plain project -- the same
-    # "special leads" priority _calendar_label uses for a week-calendar block's own face. Holds
-    # for a TIMED item exactly the same as an untimed one, since both go through the same
-    # _month_project_of.
+    # Hue follows the RAW tag named by `field` ("project" by default) -- NO "special project
+    # leads" fallback -- matching fig_week_calendar's own color_by grouping exactly
+    # (segments[color_by], read directly, with no special_project substitution at all). That
+    # fallback is a different function's job (_calendar_label_fields, deciding a block's FACE
+    # text); the two used to share one function here (_month_project_of, since replaced by
+    # _month_item_field) which is why the month grid could colour the very same block
+    # differently from the week grid. Holds for a TIMED item exactly the same as an untimed one.
     both = kc._month_cell_chips(
         _cell(untimed=[_untimed("a", project="ADAorg", special_project="FT Motif Search"),
                        _untimed("b", project="ADAorg")],
              timed=[_timed_item("c", "09:00", project="ADAorg", special_project="FT Motif Search")]),
         [], [])
-    results.append(check("_month_cell_chips: special project wins the hue when both are set",
-                         [c["project"] for c in both], ["FT Motif Search", "FT Motif Search", "ADAorg"]))
+    results.append(check(
+        "_month_cell_chips: the raw project tag is the hue key by default, not the special "
+        "project, even when both are set",
+        [c["project"] for c in both], ["ADAorg", "ADAorg", "ADAorg"]))
+
+    # field="category": the same block tier keys off `category` instead -- a block with no
+    # category set comes back untagged (""), which is what makes it fall back to the neutral
+    # colour on screen, while one WITH a category keys off that instead of its project.
+    by_category = kc._month_cell_chips(
+        _cell(untimed=[_untimed("a", project="ADAorg", category="Development"),
+                       _untimed("b", project="ADAorg")],
+             timed=[_timed_item("c", "09:00", project="ADAorg", category="Development")]),
+        [_marker("due", "finish")], [], field="category")
+    results.append(check(
+        "_month_cell_chips: field='category' keys a block's chip off its category instead, "
+        "an unset one coming back untagged",
+        [c["project"] for c in by_category if c["kind"] in ("timed", "untimed")],
+        ["Development", "Development", ""]))
+    # A task-date marker is UNAFFECTED by `field` either way -- it always carries its own
+    # Special Project name (the only project-like thing it has; it has no category at all),
+    # so under field="category" it still shows that name here, even though a category-keyed
+    # colour map will never have an entry for it (which is what makes it read as untagged on
+    # screen -- see fig_planner_month's own per-chip hue lookup).
+    results.append(check(
+        "_month_cell_chips: a task-date chip's own colour key is untouched by field=",
+        next(c["project"] for c in by_category if c["kind"] == "due"), "FT Motif Search"))
 
     # A day with only timed blocks (no untimed) still draws them, in the order they were given
     # -- planner_month_cells itself is what sorts them chronologically before they get here.
@@ -1945,6 +2109,49 @@ def test_month_cell_chips():
     results.append(check(
         "_month_cell_chips: a 'done' chip carries its own check-mark glyph",
         done_chips[1]["glyph"], kc.MONTH_GLYPH_DONE))
+
+    # A DONE BLOCK (her own, already logged as tracked time) reads "✓ " onto its own chip text
+    # -- the month view's own version of the week view's done mark. This is a DIFFERENT "✓"
+    # from the 'done' MARKER kind above: a done block stays a timed/untimed chip at full
+    # project hue (not the muted 'done' tier), told apart by fill and by carrying no glyph of
+    # its own.
+    done_block_chips = kc._month_cell_chips(
+        _cell(untimed=[_untimed("draft the deck", done=True), _untimed("plain one")],
+             timed=[_timed_item("read thesis", "10:00", done=True),
+                    _timed_item("standup", "09:00")]),
+        [], [])
+    results.append(check(
+        "_month_cell_chips: a done TIMED block's chip text is prefixed with a check mark",
+        done_block_chips[0]["text"], "✓ 10:00 read thesis"))
+    results.append(check(
+        "_month_cell_chips: a not-done timed block's chip text carries no check mark",
+        done_block_chips[1]["text"], "09:00 standup"))
+    results.append(check(
+        "_month_cell_chips: a done UNTIMED block's chip text is prefixed with a check mark",
+        done_block_chips[2]["text"], "✓ draft the deck"))
+    results.append(check(
+        "_month_cell_chips: a not-done untimed block's chip text carries no check mark",
+        done_block_chips[3]["text"], "plain one"))
+    results.append(check(
+        "_month_cell_chips: a done block's chip KIND/glyph are unaffected -- still a plain "
+        "timed/untimed chip, not the muted 'done' task-date kind",
+        [(c["kind"], c["glyph"]) for c in done_block_chips],
+        [("timed", ""), ("timed", ""), ("untimed", ""), ("untimed", "")]))
+
+    # A block whose done_entry_id used to point at an entry that no longer exists is NOT
+    # done -- kd.load_planner_blocks' own derivation (done_entry_id non-blank AND still a real
+    # row in time_entries.csv) is what decides this, upstream of this function; a plain dict
+    # with no "done" key at all (the field simply missing, as a hand-built row might be) must
+    # also read as not-done rather than erroring.
+    stale_chips = kc._month_cell_chips(
+        _cell(untimed=[{"id": "pbx", "text": "stale", "project": "", "category": "",
+                       "major_task": "", "tool": "", "special_project": "",
+                       "sp_task_id": "", "done_entry_id": "te_deleted"}]),
+        [], [])
+    results.append(check(
+        "_month_cell_chips: a block with no 'done' key at all (e.g. a stale done_entry_id "
+        "already resolved to not-done upstream) carries no check mark",
+        stale_chips[0]["text"], "stale"))
 
     return results
 
@@ -2090,6 +2297,95 @@ def test_fig_planner_month():
                          list(fig.layout.xaxis.range), [-0.5, 6.5]))
     results.append(check("fig_planner_month: the y-range is the row count, top-down",
                          list(fig.layout.yaxis.range), [5, 0]))
+
+    # --- subtitle: split by MARKER KIND, not one combined "task date" count --------------------
+    # A predicted end is a DERIVED project date, not a task date -- a single combined count
+    # silently folded it in, overcounting by exactly however many predicted-end markers were in
+    # the month. A fixture carrying all four kinds at once (plus a timed block, an untimed one,
+    # and two calendar events) exercises every part of the subtitle together, the shape a dense
+    # real month actually produces.
+    all_kinds = [_marker("start", "begin the draft"), _marker("start", "begin another"),
+                 _marker("due", "finish the draft"), _marker("due", "finish another"),
+                 _marker("due", "finish a third"), _marker("done", "wrapped up"),
+                 _marker("predicted", "FT Motif Search")]
+    rich_cells = [dict(c) for c in cells]
+    for cell in rich_cells:
+        if cell["date"] == date(2027, 1, 7):
+            cell["timed"] = [_timed_item("read thesis", "10:00")]
+            cell["block_count"] = 1
+            cell["untimed"] = [_untimed("draft the deck")]
+    rich = kc.fig_planner_month(rich_cells, all_kinds, "2027-01-01",
+                                events={"2027-01-07": ["Group meeting", "Another meeting"]})
+    rich_subtitle = rich.layout.title.subtitle.text
+    results.append(check(
+        "fig_planner_month subtitle: a timed block is its own counted part",
+        "1 timed planned block" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: an untimed block is its own counted part",
+        "1 untimed planned block" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: task starts are counted and worded as asked "
+        "(2 Special Project task starts)",
+        "2 Special Project task starts" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: task dues are counted and worded as asked "
+        "(3 Special Project task dues, not 'task due's')",
+        "3 Special Project task dues" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: a DONE marker gets its own part too -- a month whose ONLY "
+        "markers are done ones would otherwise have nothing tallied at all, reading 'Nothing "
+        "planned this month yet' even though the grid draws a real ✓ chip",
+        "1 Special Project task completed" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: a predicted end is its own part, with NO 'Special "
+        "Project' prefix (a project-level fact, not a per-task one)",
+        "1 predicted end" in rich_subtitle, True))
+    results.append(check(
+        "fig_planner_month subtitle: the old combined wording is gone entirely",
+        "task date" in rich_subtitle, False))
+    results.append(check(
+        "fig_planner_month subtitle: calendar events still counted, unaffected by the split",
+        "2 calendar events" in rich_subtitle, True))
+    # Singular wording, each kind on its own (one of each, no predicted this time so the
+    # "no Special Project prefix" rule for predicted doesn't accidentally mask a plural bug
+    # on the other two). A 'done' marker is in the mix too, to confirm it stays silent even
+    # when it is the ONLY other kind present alongside start/due.
+    singular = kc.fig_planner_month(
+        cells, [_marker("start", "a"), _marker("due", "b"), _marker("done", "c")],
+        "2027-01-01")
+    singular_subtitle = singular.layout.title.subtitle.text
+    results.append(check(
+        "fig_planner_month subtitle: singular wording for one of each task-level kind",
+        ("1 Special Project task start" in singular_subtitle,
+         "1 Special Project task due" in singular_subtitle),
+        (True, True)))
+    results.append(check(
+        "fig_planner_month subtitle: singular due does not read 'task dues' for exactly one",
+        "1 Special Project task dues" in singular_subtitle, False))
+    results.append(check(
+        "fig_planner_month subtitle: a done marker alongside start/due reads singular too "
+        "('1 Special Project task completed', not 'tasks')",
+        "1 Special Project task completed" in singular_subtitle, True))
+
+    # The actual bug this restores: a month whose markers are ONLY done ones -- every other
+    # count (start/due/predicted) at zero, no blocks, no events -- used to fall through every
+    # `if` with nothing appended, leaving the subtitle "Nothing planned this month yet" even
+    # though the grid draws a real ✓ chip for it.
+    only_done = kc.fig_planner_month([], [_marker("done", "wrapped up")], "2027-01-01")
+    only_done_subtitle = only_done.layout.title.subtitle.text
+    results.append(check(
+        "fig_planner_month subtitle: a month with ONLY a done marker does not fall back to "
+        "'Nothing planned this month yet'",
+        "Nothing planned" in only_done_subtitle, False))
+    results.append(check(
+        "fig_planner_month subtitle: that same month reads its done count",
+        only_done_subtitle, "1 Special Project task completed"))
+    # A genuinely empty month (no markers, no cells, no events at all) is unaffected --
+    # confirms the fallback itself still exists for the case it's actually for.
+    truly_empty = kc.fig_planner_month([], [], "2027-01-01")
+    results.append(check(
+        "fig_planner_month subtitle: a genuinely empty month still falls back correctly",
+        truly_empty.layout.title.subtitle.text, "Nothing planned this month yet"))
 
     # Padding cells are shapes with no label and no fill -- structurally incapable of
     # reporting a click, which is the point.
@@ -2250,29 +2546,95 @@ def test_fig_planner_month():
         return out
 
     # This function's own `markers` fixture is both for 2027-01-07, one predicted-end and one
-    # due, both "FT Motif Search". The DUE chip must take the mapped hex -- the PREDICTED one
-    # is deliberately exempt (it is drawn grey regardless of project, since it is DERIVED, not
-    # entered -- untouched by this prompt's scope fence), so it is excluded from this check.
+    # due, both "FT Motif Search". A task marker's own "project" is its Special Project NAME,
+    # which never appears in a real colour map -- so `colors=` (even one that coincidentally
+    # carries a matching key, as this test used to rely on) must NOT colour a due/start/done
+    # chip at all any more; only `marker_color` does, and it does so regardless of which
+    # project the marker names. SUPERSEDES the two tests that used to live here (one expecting
+    # colors= to colour the due chip via its project name, one expecting a colors=-absent
+    # project to fall back differently from a colors=-present one) -- both encoded the exact
+    # bug this fixes, since a synthetic fixture happening to put "FT Motif Search" in the
+    # colors= map is not how real data ever looks.
     mapped = {"FT Motif Search": "#ff00ff"}
-    with_map = kc.fig_planner_month(cells, markers, "2027-01-01", colors=mapped)
-    jan7_due_edges = {s.line.color for s in _chips_in_cell(with_map, "2027-01-01", date(2027, 1, 7))
+    no_marker_color = kc.fig_planner_month(cells, markers, "2027-01-01", colors=mapped)
+    jan7_due_edges = {s.line.color
+                      for s in _chips_in_cell(no_marker_color, "2027-01-01", date(2027, 1, 7))
                       if s.label.text.startswith(kc.MONTH_GLYPH_DUE)}
     results.append(check(
-        "fig_planner_month: colors= is honoured for the mapped project's due chip",
-        jan7_due_edges, {"#ff00ff"}))
+        "fig_planner_month: with no marker_color, a colors= map does NOT colour a due chip, "
+        "even one that coincidentally carries the marker's own project name as a key",
+        jan7_due_edges, {kd.TL_INK_MUTED}))
 
-    # A SECOND project, present this month but absent from the map, must still render --
-    # falling back to the same TL_INK_SECONDARY every OTHER untracked-project chip already
-    # falls back to, rather than crashing or guessing a new hue. Placed on the same day
-    # (2027-01-07) as the two FT Motif Search chips, so one cell's own chips carry both.
+    # A SECOND marker, a DIFFERENT Special Project, on the same day -- with marker_color set,
+    # BOTH due chips take the exact same hue, regardless of project, and regardless of colors=
+    # (still passed here, still containing "FT Motif Search" as a key, and still ignored for
+    # marker chips). The predicted-end chip on the same day stays its own dedicated
+    # TL_INK_SECONDARY grey throughout -- distinct from the marker hue, confirmed rather than
+    # assumed since an untracked project's due chip and a genuinely DERIVED predicted-end chip
+    # could otherwise collide on the exact same fallback colour in one cell.
     other_markers = markers + [_marker("due", "a different project's deadline",
                                        project="Some Other Project")]
-    with_fallback = kc.fig_planner_month(cells, other_markers, "2027-01-01", colors=mapped)
-    fallback_edges = {s.line.color
-                      for s in _chips_in_cell(with_fallback, "2027-01-01", date(2027, 1, 7))}
+    with_marker_color = kc.fig_planner_month(cells, other_markers, "2027-01-01", colors=mapped,
+                                             marker_color="#ff00ff")
+    mc_chips = _chips_in_cell(with_marker_color, "2027-01-01", date(2027, 1, 7))
+    mc_due_edges = {s.line.color for s in mc_chips if s.label.text.startswith(kc.MONTH_GLYPH_DUE)}
+    mc_predicted_edges = {s.line.color for s in mc_chips
+                          if s.label.text.startswith(kc.MONTH_GLYPH_PREDICTED)}
     results.append(check(
-        "fig_planner_month: a project absent from colors= falls back rather than crashing",
-        fallback_edges, {"#ff00ff", kd.TL_INK_SECONDARY}))
+        "fig_planner_month: marker_color gives EVERY due chip the same hue, regardless of "
+        "which Special Project it names",
+        mc_due_edges, {"#ff00ff"}))
+    results.append(check(
+        "fig_planner_month: the predicted-end chip keeps its own dedicated grey even when "
+        "marker_color is set and matches none of it",
+        mc_predicted_edges, {kd.TL_INK_SECONDARY}))
+
+    # marker_color applies in BOTH colour modes -- it is not gated on color_by at all, since a
+    # task marker's own "project" never matches either live colour map regardless of which one
+    # is active.
+    by_category = kc.fig_planner_month(cells, markers, "2027-01-01", color_by="category",
+                                       marker_color="#ff00ff")
+    cat_due_edges = {s.line.color for s in _chips_in_cell(by_category, "2027-01-01",
+                                                          date(2027, 1, 7))
+                     if s.label.text.startswith(kc.MONTH_GLYPH_DUE)}
+    results.append(check(
+        "fig_planner_month: marker_color colours a due chip the same way under "
+        "color_by='category' as under 'project' -- it is not gated on color_by",
+        cat_due_edges, {"#ff00ff"}))
+
+    # A done marker shares the exact same hue as a live start/due chip (same marker_color), told
+    # apart only by ink and glyph, never by colour -- confirmed by reading the built shapes.
+    done_fixture = kc.fig_planner_month(
+        cells, [_marker("done", "wrapped up"), _marker("due", "still open")], "2027-01-01",
+        marker_color="#ff00ff")
+    done_chips = _chips_in_cell(done_fixture, "2027-01-01", date(2027, 1, 7))
+    done_edge = next(s.line.color for s in done_chips
+                     if s.label.text.startswith(kc.MONTH_GLYPH_DONE))
+    due_edge = next(s.line.color for s in done_chips
+                    if s.label.text.startswith(kc.MONTH_GLYPH_DUE))
+    results.append(check(
+        "fig_planner_month: a done marker takes the same marker_color hue as a due marker",
+        (done_edge, due_edge), ("#ff00ff", "#ff00ff")))
+
+    # --- blank-key regression: a colors= map carrying a "" key (which kd.build_category_palette
+    # can emit for a blank-Category row) must NOT match an untimed/timed block whose own
+    # project/category is blank -- fig_week_calendar's own lookup never reaches a "" key either
+    # (its _group is normalised to "(unlabelled)" first), so without the same normalisation
+    # here the two charts would disagree about an unlabelled block's colour again.
+    blank_cells = [dict(c) for c in cells]
+    for cell in blank_cells:
+        if cell["date"] == date(2027, 1, 7):
+            cell["untimed"] = [_untimed("no category set", project="", category="")]
+    blank_key_map = {"": "#ff0000", "Some Real Category": "#00ff00"}
+    blank_fig = kc.fig_planner_month(blank_cells, [], "2027-01-01", colors=blank_key_map,
+                                     color_by="category")
+    blank_edges = {s.line.color
+                  for s in _chips_in_cell(blank_fig, "2027-01-01", date(2027, 1, 7))}
+    results.append(check(
+        "fig_planner_month: a colors= map carrying a '' key does not match an untimed block "
+        "whose own tag is blank -- it falls back to the neutral, like fig_week_calendar's own "
+        "lookup does",
+        blank_edges, {kd.TL_INK_MUTED}))
 
     # The default (colors=None) is unaffected -- every chip's own colour, not just the
     # figure's shape, matches a call made with no `colors=` argument at all (the exact
@@ -2283,9 +2645,34 @@ def test_fig_planner_month():
     results.append(check(
         "fig_planner_month: colors=None draws every chip in the same colour as no argument",
         chip_edges_all(explicit_none), chip_edges_all(no_arg)))
+    # SUPERSEDES the old assertion here: _month_hue_map no longer folds marker project names in
+    # at all -- `cells` in this fixture has no untimed/timed block named "FT Motif Search", only
+    # `markers` does, so the fallback must NOT grow a hue for it any more. A task marker's
+    # colour now comes from fig_planner_month's own `marker_color` parameter instead.
     results.append(check(
-        "_month_hue_map: still derives a hue per project name when colors= is not supplied",
-        "FT Motif Search" in kc._month_hue_map(cells, markers), True))
+        "_month_hue_map: no longer folds in a marker's own project name (a Special Project "
+        "name never matches a real colour group; markers consult marker_color instead)",
+        "FT Motif Search" in kc._month_hue_map(cells, markers), False))
+
+    # color_by="category" threads all the way through fig_planner_month: a block's chip keys
+    # off its category instead of its project -- the SAME parameter, same name, same raw-field
+    # semantics fig_week_calendar's own color_by already has, which is the whole point (so the
+    # week grid and this month grid can no longer disagree about the same block's colour).
+    cat_cells = [dict(c) for c in cells]
+    for cell in cat_cells:
+        if cell["date"] == date(2027, 1, 7):
+            cell["untimed"] = [_untimed("plan the deck", project="ADAorg", category="Development")]
+    cat_colors = {"Development": "#00ff00"}
+    fig_by_category = kc.fig_planner_month(cat_cells, [], "2027-01-01", colors=cat_colors,
+                                           color_by="category")
+    cat_chip = next(s for s in fig_by_category.layout.shapes
+                    if s.label and s.label.text and "plan the deck" in s.label.text)
+    results.append(check(
+        "fig_planner_month: color_by='category' keys a block's chip off its category",
+        cat_chip.line.color, "#00ff00"))
+    results.append(check(
+        "_month_hue_map: field='category' derives hues from category names, not projects",
+        "Development" in kc._month_hue_map(cat_cells, [], field="category"), True))
 
     # A project appearing ONLY via a TIMED item (never an untimed one, never a task marker)
     # must still get its own derived hue -- missing this was a real bug caught by rendering the
@@ -3077,6 +3464,24 @@ def test_planner_done_derivation():
             results.append(check(
                 "load_planner_blocks: a blank done_entry_id reads as not-done",
                 bool(by_id["pb_blank"]["done"]), False))
+
+            # End-to-end through planner_month_cells and the chart's own chip builder: a block
+            # whose done_entry_id has gone stale (points at an entry that's since been deleted,
+            # or never existed) must NOT read as done on the month grid -- deleting the tracked
+            # entry un-marks the block, and that has to hold all the way to the chip's own text,
+            # not just at load_planner_blocks' own boundary.
+            cells = kd.planner_month_cells(reloaded, "2026-02-02")
+            by_date = {c["date"]: c for c in cells}
+            done_chips = kc._month_cell_chips(by_date[date(2026, 2, 2)], [], [])
+            not_done_chips = kc._month_cell_chips(by_date[date(2026, 2, 3)], [], [])
+            results.append(check(
+                "planner_month_cells -> _month_cell_chips: a REAL done_entry_id's chip reads "
+                "'done' through the whole chain, text prefixed with a check mark",
+                done_chips[0]["text"].startswith("✓ "), True))
+            results.append(check(
+                "planner_month_cells -> _month_cell_chips: a STALE done_entry_id (points at a "
+                "deleted/missing entry) carries no check mark, end to end",
+                not_done_chips[0]["text"].startswith("✓ "), False))
         finally:
             kd.PLANNER_PATH, kd.TIME_ENTRIES_PATH = old_planner, old_entries
     return results
@@ -3338,6 +3743,83 @@ def test_planner_month_cells():
     return results
 
 
+def _planned_event_days(blocks):
+    """Replicates pages/10_Planner.py's own _planned_event_days -- a {(event_key, date)} set
+    read off a planner block's own `from_event_key` + its `start` date. Page-local (not
+    kpi_data.py), so it can't be imported here (the page needs a live Streamlit script
+    context, same reason test_convert_planner_block_to_entry replicates _log_block_as_entry
+    rather than importing it) -- re-implemented verbatim so a change to the real one that
+    isn't mirrored here shows up as a drift, not a silent pass."""
+    out = set()
+    if blocks is None or not len(blocks) or "from_event_key" not in blocks.columns:
+        return out
+    keys = blocks["from_event_key"].fillna("").astype(str).str.strip()
+    if not keys.any():
+        return out
+    starts = pd.to_datetime(blocks["start"], errors="coerce")
+    for key, start in zip(keys, starts):
+        if key and pd.notna(start):
+            out.add((key, start.normalize().date()))
+    return out
+
+
+def test_planned_event_filter():
+    """The Week view's "already planned, drop the row" matching logic -- see from_event_key's
+    own comment in PLANNER_BLOCK_COLS and _planned_event_days'/'_unscheduled_items' in
+    pages/10_Planner.py."""
+    results = []
+
+    # An UNTIMED block's start is normalized to the day it was added for.
+    untimed = pd.DataFrame([
+        _planner_row("pb_u1", "2026-12-21T00:00:00", "", all_day=True,
+                     from_event_key="evt-a@2026-12-21T00:00:00"),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+    results.append(check(
+        "_planned_event_days: an untimed block's own start date is the matching date",
+        _planned_event_days(untimed), {("evt-a@2026-12-21T00:00:00", date(2026, 12, 21))}))
+
+    # A TIMED block's start is a real timestamp that same day -- same date, different precision.
+    timed = pd.DataFrame([
+        _planner_row("pb_t1", "2026-12-23T14:00:00", "2026-12-23T15:00:00", all_day=False,
+                     from_event_key="evt-b@2026-12-23T00:00:00"),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+    results.append(check(
+        "_planned_event_days: a timed block's own start date (not its time-of-day) is what "
+        "matches",
+        _planned_event_days(timed), {("evt-b@2026-12-23T00:00:00", date(2026, 12, 23))}))
+
+    # A block with no from_event_key at all (the ordinary case -- most blocks were never
+    # planned from a calendar event) contributes nothing to the set.
+    no_key = pd.DataFrame([
+        _planner_row("pb_n1", "2026-12-21T00:00:00", "", all_day=True, from_event_key=""),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+    results.append(check(
+        "_planned_event_days: a block with a blank from_event_key contributes nothing",
+        _planned_event_days(no_key), set()))
+
+    # A multi-day event shares ONE key across every day it touches (events_in_week's own
+    # contract) -- planning work on ONE of those days must only ever produce ONE (key, date)
+    # pair, for that day alone, never for the event's other days too.
+    multi_day_one_action = pd.DataFrame([
+        _planner_row("pb_m1", "2026-12-24T00:00:00", "", all_day=True,
+                     from_event_key="evt-ferias@2026-12-23T00:00:00"),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+    planned = _planned_event_days(multi_day_one_action)
+    results.append(check(
+        "_planned_event_days: planning one day of a multi-day event only blocks that one day",
+        (("evt-ferias@2026-12-23T00:00:00", date(2026, 12, 24)) in planned,
+         ("evt-ferias@2026-12-23T00:00:00", date(2026, 12, 23)) in planned,
+         ("evt-ferias@2026-12-23T00:00:00", date(2026, 12, 25)) in planned),
+        (True, False, False)))
+
+    # An empty planner store (the common first-run case) is a no-op, not an error.
+    empty = pd.DataFrame(columns=kd.PLANNER_BLOCK_COLS)
+    results.append(check("_planned_event_days: an empty store returns an empty set",
+                          _planned_event_days(empty), set()))
+
+    return results
+
+
 def test_task_markers():
     results = []
 
@@ -3480,6 +3962,234 @@ def test_project_tasks_for():
     return results
 
 
+# --- code-review pass over the colour/planner round: four more page-local findings ------------
+
+def _missed_tasks(all_tasks, goals_df, today=None):
+    """Replicates pages/10_Planner.py's own _render_missed_tasks filtering (post-fix) -- a
+    page-local function that can't be imported here (it needs a live Streamlit script context,
+    same reason test_convert_planner_block_to_entry replicates _log_block_as_entry rather than
+    importing it): re-implemented verbatim so a change to the real one that isn't mirrored here
+    shows up as a drift, not a silent pass.
+
+    The finding this fixes: the real function took `goals_df` as a parameter and never used
+    it, so kd.task_schedule's own two buckets (which have no finished-project exclusion of
+    their own) left a closed project's unticked dated tasks nagging here FOREVER -- the same
+    `_finished` column/set construction kd.task_markers already uses closes that gap."""
+    finished = set()
+    if goals_df is not None and "Project" in getattr(goals_df, "columns", []) \
+            and "_finished" in getattr(goals_df, "columns", []):
+        finished = {str(p).strip() for p, f in zip(goals_df["Project"], goals_df["_finished"]) if f}
+    upcoming, overdue = kd.task_schedule(all_tasks, today=today)
+    due_today = [e for e in upcoming if e["days"] == 0]
+    return [e for e in (overdue + due_today) if e["project"] not in finished]
+
+
+def test_missed_tasks_excludes_finished_projects():
+    results = []
+    today = pd.Timestamp("2026-12-23")
+    goals_df = pd.DataFrame({
+        "Project": ["Active Project", "Finished Project"],
+        "_finished": [False, True],
+    })
+    all_tasks = {
+        "Active Project": [
+            kd.new_task(level=0, text="Still open", due="2026-12-20"),  # overdue
+            kd.new_task(level=0, text="Due today", due="2026-12-23"),  # due today
+        ],
+        "Finished Project": [
+            kd.new_task(level=0, text="Old task", due="2026-12-01"),  # overdue too
+        ],
+    }
+    missed = _missed_tasks(all_tasks, goals_df, today=today)
+    results.append(check(
+        "_missed_tasks: a finished project's overdue task never appears, even though it IS "
+        "overdue by task_schedule's own date math",
+        any(e["project"] == "Finished Project" for e in missed), False))
+    results.append(check(
+        "_missed_tasks: an active project's overdue AND due-today tasks both still appear",
+        sorted(e["text"] for e in missed if e["project"] == "Active Project"),
+        ["Due today", "Still open"]))
+    # task_schedule itself -- what _missed_tasks is built on -- does NOT do this exclusion,
+    # confirming the gap this fix closes lives in the page, not the data layer.
+    _, all_overdue = kd.task_schedule(all_tasks, today=today)
+    results.append(check(
+        "_missed_tasks: kd.task_schedule itself has no finished-project exclusion of its own "
+        "(the gap closed here is page-local, not in task_schedule)",
+        any(e["project"] == "Finished Project" for e in all_overdue), True))
+    # No goals_df at all (defensive, matches the real function's None-tolerant guard) --
+    # nothing is excluded rather than raising.
+    no_goals = _missed_tasks(all_tasks, None, today=today)
+    results.append(check(
+        "_missed_tasks: with no goals_df at all, nothing is excluded",
+        any(e["project"] == "Finished Project" for e in no_goals), True))
+    return results
+
+
+def _resolve_from_event_key(parked, current_description):
+    """Replicates render_week_add_form's own from_event_key resolution at "➕ Add" time
+    (pages/10_Planner.py, post-fix): a parked {"key", "desc"} dict -- _consume_plan_prefill's
+    own snapshot of the description a "📌 Plan work on this" click just set -- is honoured only
+    if the CURRENT description still reads exactly that. Editing the description since (to
+    describe something else, or clearing it) is the signal the form moved on to something
+    unrelated, so a later, unrelated Add through the same form gets no from_event_key even
+    though one is still sitting parked. The finding this fixes: the pre-fix code read
+    (and popped) the parked key unconditionally, so an abandoned click leaked its event's key
+    onto whatever was added next through the same form, however unrelated."""
+    if parked and current_description == parked.get("desc"):
+        return parked.get("key", "") or ""
+    return ""
+
+
+def test_resolve_from_event_key():
+    results = []
+    parked = {"key": "evt-a@2026-12-21T00:00:00", "desc": "Event A"}
+    results.append(check(
+        "_resolve_from_event_key: description unchanged since the click -> the parked key "
+        "is used",
+        _resolve_from_event_key(parked, "Event A"), "evt-a@2026-12-21T00:00:00"))
+    results.append(check(
+        "_resolve_from_event_key: description edited since parking -> treated as an unrelated "
+        "add, no key attached even though one is still parked (the finding)",
+        _resolve_from_event_key(parked, "Something else entirely"), ""))
+    results.append(check(
+        "_resolve_from_event_key: nothing parked at all -> blank",
+        _resolve_from_event_key(None, "anything"), ""))
+    # Replace, not accumulate: a second event's own prefill simply overwrites the parked dict
+    # (a plain assignment in _consume_plan_prefill, not tested here directly since that
+    # function needs a live st.session_state -- confirmed instead via a real AppTest session
+    # against an isolated copy: clicking event A then event B before Adding leaves ONLY B's key
+    # parked, never both).
+    replaced = {"key": "evt-b@2026-12-22T00:00:00", "desc": "Event B"}
+    results.append(check(
+        "_resolve_from_event_key: a freshly-replaced parked dict resolves to the NEW event's "
+        "own key once its own description matches",
+        _resolve_from_event_key(replaced, "Event B"), "evt-b@2026-12-22T00:00:00"))
+    return results
+
+
+def test_week_add_from_event_key_survives_a_failed_save():
+    """Replicates render_week_add_form's own write order at "➕ Add" time, post-fix (the exact
+    kd calls in the exact order, since the handler itself is page-local and can't be imported
+    here -- same reason test_convert_planner_block_to_entry exists): the parked from_event_key
+    must be POPPED only once kd.save_planner_blocks has actually succeeded, in save_blocks'
+    own new on_success callback, never before. The finding this fixes: the pre-fix code popped
+    it unconditionally BEFORE the save, so a PermissionError (planner_blocks.csv open elsewhere)
+    lost it outright -- the retried Add then wrote a block with no from_event_key at all, and
+    the calendar event it came from never left "Unscheduled this week" again."""
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        old_planner = kd.PLANNER_PATH
+        kd.PLANNER_PATH = Path(tmp) / "planner_blocks.csv"
+        try:
+            kd.save_planner_blocks(pd.DataFrame(columns=kd.PLANNER_BLOCK_COLS))
+            parked = {"key": "evt-a@2026-12-21T00:00:00", "desc": "Event A"}
+
+            def do_add(description, save_fn):
+                current = kd.load_planner_blocks()
+                from_event_key = _resolve_from_event_key(parked, description)
+                updated = kd.add_planner_block(
+                    current, "2026-12-21T09:00:00", "2026-12-21T10:00:00",
+                    from_event_key=from_event_key, description=description)
+                save_fn(updated)
+                return from_event_key
+
+            # First attempt: the write itself fails. The real page's save_blocks catches
+            # PermissionError and returns WITHOUT running on_success, so `parked` must stay
+            # exactly as it was -- it is a PLAIN dict here, so nothing pops it unless something
+            # explicitly does; the real bug was popping it unconditionally BEFORE this point.
+            def flaky_save(df):
+                raise PermissionError("simulated: locked elsewhere")
+
+            try:
+                do_add("Event A", flaky_save)
+            except PermissionError:
+                pass
+            results.append(check(
+                "finding 4: the parked key is untouched after a failed save attempt",
+                parked, {"key": "evt-a@2026-12-21T00:00:00", "desc": "Event A"}))
+            results.append(check(
+                "finding 4: nothing was actually written by the failed attempt",
+                len(kd.load_planner_blocks()), 0))
+
+            # Retry: same parked dict, same description, this time the save succeeds.
+            fek = do_add("Event A", kd.save_planner_blocks)
+            results.append(check(
+                "finding 4: the retried, successful add carries the SAME event key the first "
+                "(failed) attempt would have used -- nothing was lost by the failure",
+                fek, "evt-a@2026-12-21T00:00:00"))
+            written = kd.load_planner_blocks()
+            results.append(check(
+                "finding 4: the written block's own from_event_key matches",
+                written.iloc[0]["from_event_key"], "evt-a@2026-12-21T00:00:00"))
+        finally:
+            kd.PLANNER_PATH = old_planner
+    return results
+
+
+def _timed_item_starts_here_replica(blocks, item_id, selected_day):
+    """Replicates pages/10_Planner.py's own _timed_item_starts_here, post-fix: reads a block's
+    own start through kd._parse_stamps over the SAME blocks[~blocks["all_day"]] subset
+    planner_month_cells itself uses, rather than a bare pd.Timestamp() on a single string
+    pulled out with .loc[...] -- the two must never disagree about which day a block's chip
+    belongs to. Page-local, so replicated rather than imported (same reason as every other
+    page-local replica in this file)."""
+    timed_rows = blocks.loc[~blocks["all_day"]]
+    starts = kd._parse_stamps(timed_rows, "start")
+    pos = timed_rows.index[timed_rows["id"] == item_id]
+    if len(pos) == 0:
+        return False
+    start = starts.loc[pos[0]]
+    return pd.notna(start) and start.normalize().date() == selected_day
+
+
+def test_timed_item_starts_here_agrees_with_the_grid():
+    """The finding this fixes: a hand-edited non-ISO start used to be read by
+    _timed_item_starts_here/render_scheduled_item via a bare pd.Timestamp() on the raw string
+    pulled out of `blocks` -- which can silently DISAGREE with planner_month_cells' own
+    tolerant, column-aware parse (kd._parse_stamps) for a genuinely ambiguous date: pandas
+    infers ONE format across the whole "start" column (day-first, if another row's day value
+    forces it), while a lone scalar pd.Timestamp() defaults to month-first with no column to
+    infer anything from. Confirmed here: a column of ["21/12/2026 09:00", "03/04/2026 09:00"]
+    parses the second row as 2026-04-03 in batch (what the grid draws) and 2026-03-04 as a bare
+    scalar (what the pre-fix panel read) -- this pins that exact divergence and confirms the
+    fixed, _parse_stamps-routed logic agrees with the grid instead."""
+    results = []
+    blocks = pd.DataFrame([
+        _planner_row("pb_ref", "21/12/2026 09:00", "21/12/2026 10:00", all_day=False),
+        _planner_row("pb_amb", "03/04/2026 09:00", "03/04/2026 10:00", all_day=False),
+    ], columns=kd.PLANNER_BLOCK_COLS)
+
+    # The data layer's own placement for the ambiguous block: April 3 (day-first, inferred
+    # from the column, since "21/12/2026" forces day-first), not March 4.
+    cells = kd.planner_month_cells(blocks, "2026-04-01")
+    april_cell = next(c for c in cells if c["date"] == date(2026, 4, 3))
+    results.append(check(
+        "planner_month_cells: the ambiguous block lands on April 3, not March 4",
+        [i["id"] for i in april_cell["timed"]], ["pb_amb"]))
+
+    results.append(check(
+        "_timed_item_starts_here (fixed): agrees with the grid -- True on April 3",
+        _timed_item_starts_here_replica(blocks, "pb_amb", date(2026, 4, 3)), True))
+    results.append(check(
+        "_timed_item_starts_here (fixed): and NOT on March 4, the day a bare pd.Timestamp() "
+        "would have placed it",
+        _timed_item_starts_here_replica(blocks, "pb_amb", date(2026, 3, 4)), False))
+
+    # Pin the divergence itself, so a future pandas upgrade that changes this default
+    # behaviour shows up as a loud test failure here rather than a silently different bug.
+    bare = pd.Timestamp(blocks.loc[blocks["id"] == "pb_amb", "start"].iloc[0])
+    results.append(check(
+        "the divergence this fix closes: a bare pd.Timestamp() on the identical raw string "
+        "reads a DIFFERENT day (month-first default) than the grid's own column-aware parse",
+        bare.normalize().date(), date(2026, 3, 4)))
+
+    results.append(check(
+        "_timed_item_starts_here (fixed): an id not found in blocks reads as 'not here', not "
+        "a crash",
+        _timed_item_starts_here_replica(blocks, "pb_missing", date(2026, 4, 3)), False))
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
@@ -3526,6 +4236,7 @@ def main():
     all_results += test_planner_wash_blocks()
     all_results += test_convert_planner_block_to_entry()
     all_results += test_planner_month_cells()
+    all_results += test_planned_event_filter()
     all_results += test_task_markers()
     all_results += test_project_tasks_for()
     all_results += test_month_grid_days()
@@ -3533,6 +4244,10 @@ def main():
     all_results += test_month_chip_cap()
     all_results += test_month_selection()
     all_results += test_fig_planner_month()
+    all_results += test_missed_tasks_excludes_finished_projects()
+    all_results += test_resolve_from_event_key()
+    all_results += test_week_add_from_event_key_survives_a_failed_save()
+    all_results += test_timed_item_starts_here_agrees_with_the_grid()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

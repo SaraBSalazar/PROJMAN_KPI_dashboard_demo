@@ -3623,6 +3623,60 @@ MARGIN_TOP = 110
 # floor plus 4px of deliberate headroom -- MARGIN_TOP's own ~62px beyond this is exactly what
 # the title+subtitle text block (and the gap automargin held around it) was costing.
 MARGIN_TOP_NO_TITLE = 48
+# MARGIN_TOP/MARGIN_TOP_NO_TITLE above were both measured for a TWO-line day header (day name
+# + one hours span). The day header can now draw a THIRD line (see planned_day_hours in
+# fig_week_calendar) whenever any day in the figure has planned hours to show under
+# kind="tracked" -- a taller header needs a taller margin, so these two are the three-line
+# counterparts, each independently re-measured (never estimated by adding "one more line's
+# worth" to the figures above -- the two-line floor of 44 taught this project not to trust
+# that kind of arithmetic).
+#
+# MARGIN_TOP_NO_TITLE_3LINE was measured the SAME way as MARGIN_TOP_NO_TITLE: a kaleido PNG
+# pixel scan (cropped to day 0's own column, clear of the day-separator shapes, which a
+# full-width scan would otherwise misread as "header ink" at every candidate) across both
+# themes, two real weeks, both the week and single-day (days=[0]) view, and both the
+# sidebar-closed (1120px) and sidebar-open (820px, MIN_SUPPORTED_CHART_PX) widths -- 56
+# overlaps, 57 is clean in every one of those cases, confirming the header's own height is
+# still pure font geometry, independent of width/content/theme, for three lines as much as
+# two. 61 is that flush point plus the same 4px deliberate headroom MARGIN_TOP_NO_TITLE used.
+#
+# MARGIN_TOP_3LINE needed a DIFFERENT check: the pixel-scan-for-plot-overlap method above
+# doesn't apply here, because with show_title=True the collision risk isn't the header
+# bleeding into the plot -- it's the header colliding with the TITLE+SUBTITLE block sitting
+# above it (automargin keeps the header itself pinned a fixed distance above the plot
+# regardless of margin.t; a too-small margin squeezes the title block down into the header
+# instead). Confirmed by rendering and looking, not by the plot-overlap scan -- but unlike the
+# NO_TITLE case above, this is NOT a frozen-floor-then-clean-break transition: a re-measurement
+# directly off the SVG's own header/subtitle text y-coordinates found the gap between them
+# widens CONTINUOUSLY, by about 1 CSS px per 1-unit margin increase, with no sharp single-pixel
+# flush point. At 89 "Mon 21" reads as sitting on the subtitle text (gap under 1px); at 90 the
+# gap is already real but still thin (~3 CSS px) -- "clean" in the sense that it is
+# unambiguously positive, not in the sense that it reads comfortable. That matches what
+# happened next: the gap only widens to ~7px by 94, which read too tight regardless, and the
+# value that actually shipped is MARGIN_TOP_3LINE = MARGIN_TOP below, not 90 or 94. The
+# single-day view never shows this collision at any margin (its one header column is centered
+# well clear of the subtitle's own text, which is as far as it reaches), which is why the week
+# view -- day 0's column sitting immediately right of the subtitle -- is the one that has to
+# be checked.
+#
+# First shipped at 90 + a 4px headroom (94, matching MARGIN_TOP_NO_TITLE_3LINE's own
+# convention) -- that gap read too tight in the live app ("make it a bit higher"). Rendered it
+# side by side against the EXISTING two-line header's own gap (MARGIN_TOP=110, whose own flush
+# point sits around 84-86 -- a much larger ~24px of headroom than the 4px used here, not
+# itself documented as deliberate but clearly the look the two-line header already has): at 94
+# the gap visibly reads tighter than the two-line case; at 110 the two are indistinguishable.
+# Set to MARGIN_TOP's own value rather than a new number, so a planned day's header gets the
+# exact same breathing room as every other day already has, not a second, slightly different
+# one -- comfortably past the point where the gap is still just a few px wide (there is no
+# single "flush point" to clear here, see the note above; 110 is well into the range where the
+# transition has long since widened to a gap that reads as clearly separate).
+MARGIN_TOP_NO_TITLE_3LINE = 61
+MARGIN_TOP_3LINE = MARGIN_TOP
+# The planned line's own font size (the tracked line above it is an inherited 11px) -- smaller
+# than the tracked span so the two don't read as two tracked totals stacked on top of each
+# other; paired with TL_INK_MUTED (dimmer than this axis's own TL_INK_SECONDARY tickfont) at
+# the call site.
+PLANNED_HEADER_FONT_SIZE = 10
 MARGIN_BOTTOM = 60
 # The same for the sides. These matter for the LABEL WIDTH budget the way the top/bottom
 # pair matters for the height one: blocks are drawn in the plot area, so the pixels a
@@ -3778,19 +3832,62 @@ def _label_chars(px_per_x, span, lanes):
     return int((lane_px - 2 * LABEL_PAD_PX) / LABEL_PX_PER_CHAR)
 
 
-def _calendar_label(row, max_chars, drawn_minutes, two_line_minutes):
-    """What a tracked block says on its face: the project it's filed under leads, with its
-    description joining as a second line once the block is drawn tall enough to carry one
-    without reading as a sliver (the hover always has the description regardless, for a
-    block too short for even that). A block with no project falls back to the description
-    alone, and one with neither falls back to its major task."""
+def _calendar_label_fields(row):
+    """The (column, text) pairs a block's face is built from, in face order -- at most two.
+
+    THE single source for the face's priority rule, so nothing has to re-spell it: project
+    leads, description joins as a second line; or the major task alone when neither is set.
+    _calendar_label draws from this, and calendar_label_lead_field below answers "which column
+    will actually be drawn first" for a caller that only needs to know that, not the text
+    itself.
+
+    Stays PURE on purpose -- it answers "which fields does the face draw", never "what do they
+    say". A done block's "✓ " is applied by _calendar_label itself, from an opt-in `_done` flag
+    on the row, never by writing into a tag column at all -- the mark can then never change
+    what a block groups/colours as (see fig_week_calendar's own color_by, which reads this same
+    `project` column directly)."""
     project = str(row.get("project") or "").strip()
     description = str(row.get("description") or "").strip()
-    if not project:
-        return _truncate(description or str(row.get("major_task") or "").strip(), max_chars)
-    label = _truncate(project, max_chars)
-    if description and drawn_minutes >= two_line_minutes:
-        label += "<br>" + _truncate(description, max_chars)
+    pairs = [p for p in (("project", project), ("description", description)) if p[1]]
+    if pairs:
+        return pairs[:2]
+    major_task = str(row.get("major_task") or "").strip()
+    return [("major_task", major_task)] if major_task else []
+
+
+def calendar_label_lead_field(row):
+    """Which COLUMN _calendar_label will draw on this block's FIRST line, or None when the
+    face will be blank. Kept public, documented and tested even though nothing in production
+    calls it any more (the Planner's done-mark uses _calendar_label's own `_done` flag instead,
+    precisely so a done block no longer needs to touch a tag column at all) -- it still answers
+    the one question a future caller might need ("which field will this block's face actually
+    show first"), and its own drift-guard tests are worth keeping."""
+    pairs = _calendar_label_fields(row)
+    return pairs[0][0] if pairs else None
+
+
+def _calendar_label(row, max_chars, drawn_minutes, two_line_minutes):
+    """What a tracked block says on its face: the first two fields present, in the priority
+    order _calendar_label_fields defines -- project leads, description joins as a second line
+    once the block is drawn tall enough to carry one without reading as a sliver (the hover
+    always has the description regardless, for a block too short for even that); a block with
+    neither falls back to its major task.
+
+    A truthy `row.get("_done")` prefixes "✓ " onto the lead line -- an opt-in flag, never a tag
+    column, so marking a block done can never change what it groups/colours as. Only
+    pages/10_Planner.py ever sets it (on a copy of its own segments, never kpi_charts.py's own
+    data); the Time Tracker's calls carry no "_done" column at all, so row.get("_done") reads
+    None there and nothing changes for it -- confirmed this is what pandas Series.get actually
+    returns for a column that doesn't exist on the row at all, not assumed."""
+    pairs = _calendar_label_fields(row)
+    if not pairs:
+        return ""
+    lead_text = pairs[0][1]
+    if row.get("_done"):
+        lead_text = "✓ " + lead_text
+    label = _truncate(lead_text, max_chars)
+    if len(pairs) > 1 and drawn_minutes >= two_line_minutes:
+        label += "<br>" + _truncate(pairs[1][1], max_chars)
     return label
 
 
@@ -4039,6 +4136,23 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                 day_totals[d] += float(b.get("hours") or 0)
     shown_total = sum(day_totals.values())
 
+    # A THIRD header line, kind="tracked" only: the day's own planned total -- the grey wash
+    # behind the blocks, calendar events AND Planner blocks summed TOGETHER, unfiltered by
+    # kind (unlike the kind="planner" branch above, which has to skip a planner-kind block to
+    # avoid double-counting it against `segments`). The Planner's own call never reaches this
+    # -- its header already combines the two numbers into one ("already spoken for"), so a
+    # second, tracked-only reading of the same wash would just be redundant there. Per-day so
+    # a day with nothing planned draws no third line at all, rather than a row of "0h"s --
+    # `header_has_planned_line` (used below to pick the figure's own top margin) is true the
+    # moment ANY day in the week needs the extra room.
+    planned_day_hours = {d: 0.0 for d in days}
+    if kind == "tracked" and planned:
+        for b in planned:
+            d = int(b["day"])
+            if d in planned_day_hours:
+                planned_day_hours[d] += float(b.get("hours") or 0)
+    header_has_planned_line = any(v > 0 for v in planned_day_hours.values())
+
     title = title or f"Week of {format_week_label(week_start, week_start + pd.Timedelta(6, 'D'))}"
     fig = go.Figure()
 
@@ -4100,7 +4214,14 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     # blocks are drawn in the plot area alone, so that is what "60px per hour" has to mean and
     # what the label cutoffs below have to measure against. An explicit `height` is a whole-
     # figure number (that is what Plotly takes), so the margins come back off it here.
-    margin_top = MARGIN_TOP if show_title else MARGIN_TOP_NO_TITLE
+    # The day header draws a THIRD line (see planned_day_hours above) whenever any day in
+    # this figure has planned hours to show under kind="tracked" -- which needs more room
+    # than the two-line header the MARGIN_TOP/MARGIN_TOP_NO_TITLE pair was measured for, so
+    # the margin is chosen by how many lines the header actually draws, not a flat constant.
+    if header_has_planned_line:
+        margin_top = MARGIN_TOP_3LINE if show_title else MARGIN_TOP_NO_TITLE_3LINE
+    else:
+        margin_top = MARGIN_TOP if show_title else MARGIN_TOP_NO_TITLE
     plot_height = (height - margin_top - MARGIN_BOTTOM if height else
                    min(max((hi - lo) / 60 * PX_PER_HOUR, MIN_PLOT_HEIGHT), MAX_PLOT_HEIGHT))
     plot_height = max(plot_height, 1)
@@ -4237,9 +4358,17 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     )
     fig.update_xaxes(
         range=[days[0] - 0.5, days[-1] + 0.5], tickvals=days,
+        # The planned line (kind="tracked" only, see planned_day_hours above) is a dimmer,
+        # smaller span than the tracked one -- PLANNED_HEADER_FONT_SIZE/TL_INK_MUTED, against
+        # the tracked line's own 11px inherited from this axis's tickfont color -- so it
+        # reads as a secondary, softer number rather than a second tracked total. Omitted
+        # entirely for a day with nothing planned, even in a week where other days draw it.
         ticktext=[f"<b>{DAY_NAMES[d]} {(week_start + pd.Timedelta(d, 'D')).day}</b>"
                   f"<br><span style='font-size:11px'>"
                   f"{format_hm(day_totals[d]) if day_totals[d] else '—'}</span>"
+                  + (f"<br><span style='font-size:{PLANNED_HEADER_FONT_SIZE}px;"
+                     f"color:{TL_INK_MUTED}'>{format_hm(planned_day_hours[d])}</span>"
+                     if planned_day_hours.get(d) else "")
                   for d in days],
         side="top", showgrid=False, zeroline=False,
         tickfont=dict(size=12, color=TL_INK_SECONDARY),
@@ -4516,36 +4645,58 @@ def _month_events_by_date(events):
     return out
 
 
-def _month_project_of(item):
-    """Which project a planner block is coloured as: its special project when it has one, else
-    its plain project -- the same "special leads, since it is the larger container" priority
-    _calendar_label uses for what a week-calendar block says on its face."""
-    return (str(item.get("special_project") or "").strip()
-            or str(item.get("project") or "").strip())
+def _month_item_field(item, field):
+    """The raw tag VALUE a planner block is coloured by under `field` ("project" or
+    "category") -- read straight off the item, with NO "special project leads" fallback.
+
+    That fallback is a different function's job: _calendar_label_fields' "project leads"
+    priority decides what a block's FACE says (text), not which COLOUR GROUP it belongs to.
+    The two used to share one function here (the old _month_project_of, which this replaces),
+    and that is exactly why the month grid could colour the very same block differently from
+    fig_week_calendar's own week grid -- that chart has always grouped by the raw
+    `project`/`category` column alone (segments[color_by], see its own color_by docstring),
+    with no such fallback."""
+    return str(item.get(field) or "").strip()
 
 
-def _month_hue_map(cells, markers):
-    """The fallback project-to-hue map when no colors= parameter is passed. Derives a palette
-    hue per project NAME appearing anywhere on this month, assigned from a sorted name list so
-    the same month always draws the same way.
+def _month_hue_map(cells, markers, field="project"):
+    """The fallback tag-to-hue map when no colors= parameter is passed. Derives a palette hue
+    per NAME appearing anywhere on this month's BLOCKS (timed and untimed alike) under `field`
+    ("project" or "category"), assigned from a sorted name list so the same month always
+    draws the same way.
 
-    In the live Planner page, the caller (pages/10_Planner.py) supplies colors=PROJECT_COLORS,
+    In the live Planner page, the caller (pages/10_Planner.py) supplies colors=colors_for(...),
     so this fallback never runs. It is documented and tested for self-contained usage.
 
-    One consequence of the fallback's design: the same project is a DIFFERENT hue in a different
+    One consequence of the fallback's design: the same name is a DIFFERENT hue in a different
     month, since the name list is this month's. That is the honest trade for a self-contained
-    chart, and the project name is on the chip or in its hover either way."""
-    names = {_month_project_of(item) for cell in (cells or [])
+    chart, and the name is on the chip or in its hover either way.
+
+    `markers` is accepted for a stable call signature but is NOT folded into this map -- a task
+    marker's own "project" (its Special Project name) never appears in either live colour map
+    (confirmed against real data: Special Project names never match a project or category tag),
+    so a task marker chip never had a real colour group to look up here in the first place.
+    fig_planner_month's own `marker_color` parameter colours start/due/done chips directly
+    instead -- this fallback is for BLOCKS only."""
+    names = {_month_item_field(item, field) for cell in (cells or [])
              for item in cell.get("untimed", []) + cell.get("timed", [])}
-    names |= {str(m.get("project") or "").strip() for m in (markers or [])}
     palette = TL_PALETTE_DARK if _DARK else TL_PALETTE
     return {name: palette[i % len(palette)]
             for i, name in enumerate(sorted(n for n in names if n))}
 
 
-def _month_cell_chips(cell, day_markers, day_events):
+def _month_cell_chips(cell, day_markers, day_events, field="project"):
     """One day's chips, ORDERED BY WHAT SURVIVES THE CAP -- highest keep-priority first, so
     _month_chip_cap only ever has to take a prefix.
+
+    `field` ("project" or "category") is which raw tag a TIMED/UNTIMED block's own chip is
+    coloured by (see _month_item_field) -- matching fig_week_calendar's own color_by, so the
+    week grid and this month grid can no longer disagree about the same block's colour. A task
+    start/due/done/predicted marker is UNAFFECTED by `field` -- it always carries its own
+    Special Project name (the only project-like thing a task marker has; it has no category at
+    all), so under field="category" every one of those chips simply fails to match anything in
+    a category-keyed colour map and falls back to the neutral, which is what "untagged" means
+    for that tier in practice.
 
     The order, last-first, is: her own blocks (TIMED and UNTIMED both -- both are things SHE
     planned, so neither outranks the other), then her task start/due/done dates, then a
@@ -4558,25 +4709,39 @@ def _month_cell_chips(cell, day_markers, day_events):
     (text=project, task_id="").
 
     A TIMED item (`cell["timed"]`, already sorted chronologically by planner_month_cells) draws
-    its own clock time baked into the chip's text (e.g. "10:00 Read thesis") -- the day's own
-    corner number already carries the total, so the time is what a reader actually wants off a
-    timed chip itself; an untimed one has no time to show, so its solid fill is the only mark it
-    carries.
+    its own clock time baked into the chip's text (e.g. "10:00 Read thesis") -- since this is
+    the ONLY time any block states on the month view, the day's corner hour total having been
+    dropped (see fig_planner_month's own docstring), the start time is what the chip has to
+    carry; an untimed one has no time to show, so its solid fill is the only mark it carries.
 
     Each chip is {"kind", "text", "glyph", "project"} -- `project` empty for a calendar event,
-    which has none and so gets no hue."""
+    which has none and so gets no hue.
+
+    A DONE block (item["done"], the derived fact kd.load_planner_blocks computes -- a real,
+    still-existing done_entry_id, not merely one being set) gets "✓ " prefixed onto its own
+    text, mirroring the week view's own done mark (pages/10_Planner.py) so a block already
+    logged as tracked time reads the same way on both views instead of looking identical to
+    one that hasn't been. This is NOT the "done" KIND above (a completed TASK DATE, drawn
+    muted at its own tier with its own glyph) -- a done block stays a timed/untimed chip at
+    full project hue; only its text changes. The two "✓" meanings can share a cell (a done
+    block and a completed task date on the same day) -- told apart by fill (solid hue vs
+    muted) and glyph (bare vs MONTH_GLYPH_DONE)."""
     chips = []
     # Tier 1: her own blocks, timed first (in their own chronological order) then untimed --
     # both things she planned, so there is no reason for either to outrank the other beyond
     # that.
     for item in cell.get("timed", []):
-        chips.append({"kind": "timed", "glyph": "",
-                      "text": f"{item['time']} {str(item.get('text') or '').strip() or '(untitled)'}",
-                      "project": _month_project_of(item)})
+        text = f"{item['time']} {str(item.get('text') or '').strip() or '(untitled)'}"
+        if item.get("done"):
+            text = f"✓ {text}"
+        chips.append({"kind": "timed", "glyph": "", "text": text,
+                      "project": _month_item_field(item, field)})
     for item in cell.get("untimed", []):
-        chips.append({"kind": "untimed", "glyph": "",
-                      "text": str(item.get("text") or "").strip() or "(untitled)",
-                      "project": _month_project_of(item)})
+        text = str(item.get("text") or "").strip() or "(untitled)"
+        if item.get("done"):
+            text = f"✓ {text}"
+        chips.append({"kind": "untimed", "glyph": "", "text": text,
+                      "project": _month_item_field(item, field)})
     # Tier 2: task start/due/done dates, in the incoming order -- which on task_markers' own
     # sort (by date, then KIND, then project) puts dues ahead of starts (and "done" ahead of
     # both, alphabetically -- harmless, since nothing here depends on which of these three wins
@@ -4668,7 +4833,7 @@ def _month_cell_hover(day, cell, chips, dropped):
 
 
 def fig_planner_month(cells, markers, month_start, events=None, selected=None, colors=None,
-                      today=None):
+                      today=None, color_by="project", marker_color=None):
     """The Planner's month: six-or-fewer rows of seven days, Monday-first, one clickable cell per
     day. See the section comment above for what a cell carries and why each thing is drawn the
     way it is.
@@ -4712,15 +4877,37 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
     day that has any. Same stale-date guard as selectedpoints -- no ring for a day outside this
     month, same pixel-identical-to-no-selection contract.
 
-    `colors` is an OPTIONAL {project name: hex} map, exactly the shape and fallback behaviour
+    `colors` is an OPTIONAL {tag value: hex} map, exactly the shape and fallback behaviour
     fig_week_calendar's own `colors=` has (an absent key falls back to TL_INK_MUTED, never a
-    generated hue). Passing one keeps a project's chip the same colour across different months,
-    the same reason pages/8_Time_Tracker.py builds PROJECT_COLORS from ALL-TIME hours rather
+    generated hue). Passing one keeps a block's chip the same colour across different months,
+    the same reason pages/8_Time_Tracker.py builds its own palettes from ALL-TIME hours rather
     than one week's -- a colour that moves between months is not a colour you can recognise, and
     a month grid rebuilt from this month alone would also disagree with the week view sitting
     beside it on the same page. With no map (the default), the hue is derived IN the chart from
     this month's own names (see _month_hue_map) exactly as before this parameter existed, so an
     existing caller is unaffected.
+
+    `color_by` ("project" or "category", default "project") is which raw tag a TIMED/UNTIMED
+    block's own chip keys its colour by -- the SAME parameter name and the SAME raw-field
+    semantics fig_week_calendar's own `color_by` already has (segments[color_by], read
+    directly, no "special project leads" substitution). A task start/due/done marker and a
+    project's predicted end are unaffected by it either way -- see _month_cell_chips' own
+    docstring for why. Passing a `colors` map built for the OTHER field (e.g. category hues
+    while color_by="project") is not guarded against here -- it is the caller's job to keep the
+    two in step, the same way fig_week_calendar expects of its own caller.
+
+    `marker_color` is an OPTIONAL hex applied to every task start/due/done chip -- ONE hue for
+    all three, regardless of which Special Project the marker belongs to, and regardless of
+    `color_by`/`colors` (a task marker's own "project" is its Special Project NAME, which never
+    appears in either live colour map -- so it never had a real colour group to look up there in
+    the first place). The caller is expected to pass the "Special Projects" PROJECT tag's own
+    colour (e.g. `PROJECT_COLORS.get("Special Projects")`), so a real block tagged Special
+    Projects and a task date for one read as the same family -- deliberately true in BOTH colour
+    modes, which means a project-space colour can appear on a category-coloured chart. The
+    default, None, keeps every such chip TL_INK_MUTED, the exact pre-existing behaviour. A
+    project's PREDICTED END stays its own dedicated TL_INK_SECONDARY grey regardless of
+    `marker_color` -- it is DERIVED (kd.predicted_end), not entered, and that difference is the
+    point.
 
     A task's start..due span draws as TWO chips, one at each end, never as a bar across cells.
     A month grid wraps at week boundaries, so a Sunday->Monday span is two disconnected segments
@@ -4761,7 +4948,7 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
     # A supplied map wins outright; with none, the derivation this function has always done
     # (a hue per name THIS month draws, from a sorted list) is unchanged -- so an existing
     # caller that never passes colors= sees no difference at all.
-    hues = colors if colors is not None else _month_hue_map(cells, markers)
+    hues = colors if colors is not None else _month_hue_map(cells, markers, color_by)
 
     fig = go.Figure()
     # Accumulated as plain dicts, assigned to the figure ONCE at the end (one
@@ -4800,7 +4987,7 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
     legend_key_of = {"start": "task", "due": "task", "timed": "untimed"}
     legend_spec = {
         "untimed": ("Planned block", 100),
-        "task": (f"{MONTH_GLYPH_START} start · {MONTH_GLYPH_DUE} due (project hue)", 101),
+        "task": (f"{MONTH_GLYPH_START} start · {MONTH_GLYPH_DUE} due", 101),
         "done": (f"{MONTH_GLYPH_DONE} Completed", 102),
         "predicted": (f"{MONTH_GLYPH_PREDICTED} Predicted end", 103),
         "event": (f"{MONTH_GLYPH_EVENT} Calendar event", 104),
@@ -4835,7 +5022,7 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
                                      "untimed": [], "timed": []})
             day_markers = markers_by_date.get(day, [])
             day_events = events_by_date.get(day, [])
-            chips = _month_cell_chips(cell, day_markers, day_events)
+            chips = _month_cell_chips(cell, day_markers, day_events, color_by)
             shown, dropped = _month_chip_cap(chips)
 
             total_blocks += int(cell.get("block_count", 0) or 0)
@@ -4870,27 +5057,49 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
             # hover (see _month_cell_hover) or subtitle (see the subtitle-parts block below).
 
             for i, chip in enumerate(shown):
-                hue = hues.get(chip["project"]) or TL_INK_SECONDARY
                 if chip["kind"] in ("untimed", "timed"):
+                    # Normalised the same way fig_week_calendar's own `_group` is
+                    # (str(v or "").strip() or "(unlabelled)") before the lookup -- without
+                    # this, a blank project/category (chip["project"] == "") could match a ""
+                    # key a colour map built by kd.build_category_palette can carry for a
+                    # blank-Category row, even though fig_week_calendar's own lookup
+                    # (colors.get(group)) never reaches that key at all.
+                    group = chip["project"] or "(unlabelled)"
+                    hue = hues.get(group) or TL_INK_MUTED
                     fill, edge, ink, dash = hue, hue, _label_on(hue), "solid"
                 elif chip["kind"] == "predicted":
                     # Grey, not a project hue: this date was DERIVED (kd.predicted_end), not
                     # entered. That, alongside its own ⧗ glyph, is what tells it apart from a
                     # real due date landing in the same cell -- which it often will, since a
-                    # project's last due date is usually what predicts its end.
+                    # project's last due date is usually what predicts its end. Unaffected by
+                    # `marker_color` -- that difference is the point (see this function's own
+                    # docstring).
                     fill, edge = _rgba(TL_INK_SECONDARY, tint), TL_INK_SECONDARY
                     ink, dash = TL_INK_SECONDARY, "solid"
                 elif chip["kind"] == "event":
                     fill, edge = "rgba(0,0,0,0)", event_edge
                     ink, dash = TL_INK_SECONDARY, event_dash
                 elif chip["kind"] == "done":
-                    # MUTED, not a project hue and not TL_INK_SECONDARY (predicted's own grey):
-                    # this already happened, so it reads calmer than a still-live due date (hue
-                    # + TL_INK_PRIMARY text, below) and distinct from a derived predicted-end
-                    # mark (TL_INK_SECONDARY) -- its own third, fainter ink in this family.
-                    fill, edge = _rgba(TL_INK_MUTED, tint), TL_INK_MUTED
+                    # Same `marker_color` as a live start/due chip just below -- a done task
+                    # date is still a task date, just one that already happened. Ink stays
+                    # MUTED (not PRIMARY) so it still reads calmer than a still-live due date,
+                    # told apart from an untagged start/due chip (which shares this exact hue
+                    # whenever marker_color is None) by its own glyph (✓ vs ▶/◀) and ink (MUTED
+                    # vs PRIMARY).
+                    hue = marker_color or TL_INK_MUTED
+                    fill, edge = _rgba(hue, tint), hue
                     ink, dash = TL_INK_MUTED, "solid"
                 else:
+                    # "start"/"due": a task marker's own "project" is its Special Project NAME,
+                    # the only project-like thing it carries -- and that never appears in
+                    # either live colour map (project or category), so this chip never had a
+                    # real colour group to look up here in the first place. Every task
+                    # start/due/done chip takes ONE hue instead -- `marker_color`, passed by
+                    # the caller as the "Special Projects" PROJECT tag's own colour -- in BOTH
+                    # colour modes, so a real block tagged Special Projects and a task date for
+                    # one read as the same family. A caller that passes no marker_color keeps
+                    # this chip MUTED, the exact pre-existing behaviour.
+                    hue = marker_color or TL_INK_MUTED
                     fill, edge, ink, dash = _rgba(hue, tint), hue, TL_INK_PRIMARY, "solid"
                 y0 = row + MONTH_CHIP_TOP + i * MONTH_CHIP_PITCH
                 text = _truncate(chip["text"], _month_chip_chars(px_per_x, bool(chip["glyph"])))
@@ -4966,8 +5175,33 @@ def fig_planner_month(cells, markers, month_start, events=None, selected=None, c
         parts.append(f"{total_blocks} timed planned block{'' if total_blocks == 1 else 's'}")
     if total_untimed:
         parts.append(f"{total_untimed} untimed planned block{'' if total_untimed == 1 else 's'}")
-    if markers:
-        parts.append(f"{len(markers)} Special Project task date{'' if len(markers) == 1 else 's'}")
+    # Split by MARKER KIND, not one combined "task date" count -- `markers` holds four kinds
+    # (start/due/done/predicted, see kd.task_markers), and a predicted end is a DERIVED project
+    # date, not a task date at all; a single combined count silently folded it in (a month
+    # whose only markers are a predicted end and its own due dates would misreport the due
+    # count by one). Wording: "task start(s)" / "task due(s)" for the plural of "due", and
+    # "predicted end(s)" with no "Special Project" prefix (a predicted end is a project-level
+    # fact, not a per-task one). DONE markers get their own part too -- a month whose markers
+    # are ONLY done ones (every start/due/predicted count at zero, no blocks, no events) would
+    # otherwise fall through every `if` here with nothing appended, reading "Nothing planned
+    # this month yet" even though the grid is drawing a real ✓ chip. A done task's own chip
+    # (✓, muted) is still drawn on the grid and still counted in task_markers' own data
+    # regardless of this tally.
+    n_task_start = sum(1 for m in markers if m.get("kind") == "start")
+    n_task_due = sum(1 for m in markers if m.get("kind") == "due")
+    n_task_done = sum(1 for m in markers if m.get("kind") == "done")
+    n_predicted = sum(1 for m in markers if m.get("kind") == "predicted")
+    if n_task_start:
+        parts.append(f"{n_task_start} Special Project task start"
+                     f"{'' if n_task_start == 1 else 's'}")
+    if n_task_due:
+        parts.append(f"{n_task_due} Special Project task due"
+                     f"{'' if n_task_due == 1 else 's'}")
+    if n_task_done:
+        parts.append(f"{n_task_done} Special Project task{'' if n_task_done == 1 else 's'} "
+                     f"completed")
+    if n_predicted:
+        parts.append(f"{n_predicted} predicted end{'' if n_predicted == 1 else 's'}")
     n_events = sum(len(v) for v in events_by_date.values())
     if n_events:
         parts.append(f"{n_events} calendar event{'' if n_events == 1 else 's'}")

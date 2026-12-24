@@ -1025,9 +1025,11 @@ def task_dates_inconsistent(task):
 def task_schedule(all_tasks, today=None, within_days=None):
     """Split every dated, unfinished task across all special projects into (upcoming,
     overdue), each sorted by date -- soonest first for upcoming, most overdue first for
-    behind. Entries carry project, text, due and days (days until / days late), so a
-    caller can render both lists without re-deriving anything. `within_days` caps how far
-    ahead "upcoming" looks; overdue is always returned in full."""
+    behind. Entries carry project, text, due, days (days until / days late) and id (the
+    task's own id, for a caller that needs to act on it -- e.g. the Planner's missed-tasks
+    warning, which offers "plan work on this" against the specific task), so a caller can
+    render both lists -- or act on one -- without re-deriving anything. `within_days` caps
+    how far ahead "upcoming" looks; overdue is always returned in full."""
     today = (today or pd.Timestamp.now().normalize()).date()
     upcoming, overdue = [], []
     for project, tasks in all_tasks.items():
@@ -1038,7 +1040,7 @@ def task_schedule(all_tasks, today=None, within_days=None):
             if due is None:
                 continue
             entry = {"project": project, "text": (task.get("text") or "").strip() or "(untitled task)",
-                     "due": due, "days": (due - today).days}
+                     "due": due, "days": (due - today).days, "id": task.get("id", "")}
             (upcoming if due >= today else overdue).append(entry)
     if within_days is not None:
         upcoming = [e for e in upcoming if e["days"] <= within_days]
@@ -5195,11 +5197,24 @@ PLANNER_PATH = DATA_DIR / "planner_blocks.csv"
 
 PLANNER_BLOCK_COLS = [
     "id", "start", "end", "all_day", "project", "category", "major_task", "tool",
-    "special_project", "description", "sp_task_id", "done_entry_id",
+    "special_project", "description", "sp_task_id", "done_entry_id", "from_event_key",
 ]
 # NOTE: sp_task_id is WRITE-ONLY today (populated from Special Projects task picker, never read
 # back for display or logic). Deferred feature: linking a block's task to the task-completion
 # tracking and UI flow (chip display, hover, task-tick-when-done, etc.). Not a bug — intentional.
+#
+# from_event_key (added 2026-12-23): which Google Calendar all-day event (kcal.occurrence_key)
+# this block was planned from, via the Week view's "📌 Plan work on this" -- blank for a block
+# that wasn't. Unlike sp_task_id, this one IS read back: pages/10_Planner.py's
+# _unscheduled_items filters an already-planned event out of the "Unscheduled this week" list
+# by matching a block's own from_event_key AND its own start date against the event's key and
+# the specific day being listed (a multi-day all-day event shares one key across every day it
+# touches, per events_in_week's own docstring, so key alone would wrongly drop every day's row
+# at once). Deleting the block un-plans the event for free -- the filter reads live `blocks`,
+# so a removed row's (key, date) pair simply isn't in the set any more. Rescheduling a block to
+# a different day is NOT tracked specially: the match breaks and the event reappears in the
+# list, same as if it had never been planned -- a deliberate gap, not a bug (see the 2026-12-23
+# decision-log entry).
 
 
 def new_planner_id():
@@ -5356,13 +5371,20 @@ def _untimed_fields(row):
     """The display/tag fields common to every rendering of one planner block -- shared by
     planner_all_day_items (which adds a week-relative `day`), planner_month_cells' own
     untimed items (which buckets by `date` instead), and _timed_item_fields below (which
-    layers a clock time on top of this same base for a TIMED block's own month-view chip)."""
+    layers a clock time on top of this same base for a TIMED block's own month-view chip).
+
+    `done` is the DERIVED fact load_planner_blocks already computes (done_entry_id is
+    non-blank AND still a real row in time_entries.csv, not merely done_entry_id being set) --
+    read straight off `row` rather than re-derived here, since this function has no access to
+    the time log to re-check it against. Missing on a hand-built row with no `done` column
+    (row.get's own default) reads as not-done, same as a block that has never been logged."""
     return {
         "id": row.get("id", ""), "text": _planner_label(row),
         "project": row.get("project", ""), "category": row.get("category", ""),
         "major_task": row.get("major_task", ""), "tool": row.get("tool", ""),
         "special_project": row.get("special_project", ""),
         "sp_task_id": row.get("sp_task_id", ""), "done_entry_id": row.get("done_entry_id", ""),
+        "done": bool(row.get("done", False)),
     }
 
 
@@ -5372,8 +5394,11 @@ def _timed_item_fields(row, local_start):
     view. A midnight-crossing block gets one item per day it touches (see planner_month_cells'
     own timed loop), each with its own day's local_start -- the second day's portion starts at
     that day's midnight, so it reads 00:00 there, which is the honest reading of what actually
-    continues onto that day. The cell's own corner number already carries the day's total
-    hours, so the time is the one thing a reader actually wants off the chip itself."""
+    continues onto that day. Since 2026-12-23 this is the only time the month view states at
+    all -- the cell's corner hour total was dropped (see kpi_charts.fig_planner_month) -- so
+    the chip's own start time is all a reader gets there. NB `timed_hours` below is still
+    computed and still part of this function's documented output, but nothing draws it any
+    more; it is kept for a caller that wants the figure rather than deleted as unused."""
     fields = _untimed_fields(row)
     fields["time"] = local_start.strftime("%H:%M")
     return fields
