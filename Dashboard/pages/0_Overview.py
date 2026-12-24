@@ -184,6 +184,7 @@ with tab_week:
         SORT_COLS = {
             "Project": "Weekly entry name (chart)", "Category": "Category",
             "Major task": "Major task name (chart)", "Hrs": "Hrs", "Timesheet": "Timesheet updated",
+            "Tool/AI name": "Tool/AI name", "Special project": "Special project name",
         }
         if not READONLY:
             # Re-sorting remounts the editor under a new key, which would silently discard
@@ -223,10 +224,16 @@ with tab_week:
         else:
             st.caption("Edit hours directly, or fill in one of the blank rows at the bottom for a new entry "
                        "(save and reopen the tab for more blank rows once you run out) — nothing is written "
-                       "until you save. In the Project / Category / Major task cells you can pick an existing "
-                       "tag **or type a brand-new one**, and it's kept when you save.")
+                       "until you save. In the Project / Category / Major task / Tool-AI / Special project "
+                       "cells you can pick an existing tag **or type a brand-new one**, and it's kept when "
+                       "you save. Tool/AI name and Special project name are optional -- fill Tool/AI name "
+                       "when the row is time spent building a tool or AI Skill (so it shows up on the Tools "
+                       "page), and Special project name when it's time spent on one of the Special Projects "
+                       "initiatives (so it shows up on that page) -- a row can have either, both, or neither.")
 
             custom_tags = kd.load_custom_tags()
+            tools_df = kcache.load_tools()
+            goals_df = kcache.load_goals()
             # str-filtered: a row saved with that cell left blank round-trips through the
             # CSV as NaN (a float), and sorted() can't compare a float against the other
             # tags' strings -- drop it rather than let the whole tab crash on reload.
@@ -236,6 +243,14 @@ with tab_week:
             category_options = [c for c in CATEGORY_ORDER if c in _tag_values(df["Category"])]
             category_options += sorted(set(custom_tags["categories"]) - set(category_options))
             task_options = sorted(_tag_values(df["Major task name (chart)"]) | set(custom_tags["major_tasks"]))
+            tool_options = sorted(
+                (_tag_values(df["Tool/AI name"]) | set(custom_tags["tools"])
+                 | set(tools_df["Name"].dropna().astype(str).str.strip())) - {""}
+            )
+            special_project_options = sorted(
+                (_tag_values(df["Special project name"]) | set(custom_tags["special_projects"])
+                 | set(goals_df["Project"].dropna().astype(str).str.strip())) - {""}
+            )
 
             # Rendered as MultiselectColumn rather than SelectboxColumn so new tags can be
             # typed straight into a cell -- see kd.tag_to_cell / kd.tag_from_cell.
@@ -243,12 +258,15 @@ with tab_week:
                 "Weekly entry name (chart)": ("Project", "projects", project_options),
                 "Category": ("Category", "categories", category_options),
                 "Major task name (chart)": ("Major task", "major_tasks", task_options),
+                "Tool/AI name": ("Tool/AI name", "tools", tool_options),
+                "Special project name": ("Special project", "special_projects", special_project_options),
             }
 
             # Still worth keeping alongside the in-grid typing: it registers a tag you'll want
             # later without having to log a row for it now, and it lists what already exists so
             # near-duplicates ("code" vs "Code") are easy to spot before adding another one.
-            with st.expander("➕ New tag without logging time — add a project / category / major task up front"):
+            with st.expander("➕ New tag without logging time — add a project / category / major task / "
+                              "tool / special project up front"):
                 st.caption("Optional — you can also just type a new tag straight into the table below. "
                            "Tags added here are saved to custom_tags.json, so they stay in the dropdowns "
                            "even before any row uses them.")
@@ -264,9 +282,19 @@ with tab_week:
                         "Major task", task_options, index=None, accept_new_options=True,
                         key="new_task_input", placeholder="type a new major task")),
                 ]
+                nc4, nc5 = st.columns(2)
+                tag_inputs += [
+                    ("tools", nc4.selectbox(
+                        "Tool/AI name", tool_options, index=None, accept_new_options=True,
+                        key="new_tool_input", placeholder="type a new tool/AI name")),
+                    ("special_projects", nc5.selectbox(
+                        "Special project", special_project_options, index=None, accept_new_options=True,
+                        key="new_special_project_input", placeholder="type a new special project name")),
+                ]
                 if st.button("Add", key="add_new_tags_btn"):
                     existing = {"projects": project_options, "categories": category_options,
-                                "major_tasks": task_options}
+                                "major_tasks": task_options, "tools": tool_options,
+                                "special_projects": special_project_options}
                     fresh = {kind: [v] for kind, v in tag_inputs
                              if v and v.strip() not in existing[kind]}
                     known = [v for kind, v in tag_inputs if v and v.strip() in existing[kind]]
@@ -339,6 +367,8 @@ with tab_week:
                 "Project": [kd.tag_from_cell(c) for c in edited["Weekly entry name (chart)"]],
                 "Category": [kd.tag_from_cell(c) for c in edited["Category"]],
                 "Major task": [kd.tag_from_cell(c) for c in edited["Major task name (chart)"]],
+                "Tool/AI name": [kd.tag_from_cell(c) for c in edited["Tool/AI name"]],
+                "Special project": [kd.tag_from_cell(c) for c in edited["Special project name"]],
                 "Hrs": edited["Hrs"], "Min": edited["Min"],
             }, index=edited.index)
             st.caption("To remove a row, select it below (click its row) and then save — "

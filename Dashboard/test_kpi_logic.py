@@ -373,13 +373,15 @@ def test_apply_week_edits():
     results = []
 
     raw_cols = ["Weekly entry name (chart)", "Category", "Major task name (chart)",
-                "Hrs", "Min", "Timesheet updated", "Notes", "Hours (exact)"]
+                "Hrs", "Min", "Timesheet updated", "Tool/AI name", "Special project name",
+                "Notes", "Hours (exact)"]
     raw_df = pd.DataFrame({
         "Weekly entry name (chart)": ["ProjA", "ProjB", "ProjC"],
         "Category": ["Cat1", "Cat1", "Cat1"],
         "Major task name (chart)": ["TaskA", "TaskB", "TaskC"],
         "Hrs": [1, 2, 0], "Min": [0, 0, 30],
         "Timesheet updated": ["No", "No", "No"],
+        "Tool/AI name": ["", "", ""], "Special project name": ["", "", ""],
         "Notes": ["orig A", "orig B", "orig C"],
         "Hours (exact)": [1.0, 2.0, 0.5],
     }, index=[10, 20, 30])[raw_cols]
@@ -391,6 +393,7 @@ def test_apply_week_edits():
         "Major task name (chart)": ["TaskA", "TaskC", "TaskD"],
         "Hrs": [3, 0, 1], "Min": [15, 30, 0],
         "Timesheet updated": ["No", "No", "No"],
+        "Tool/AI name": ["", "", ""], "Special project name": ["", "", ""],
         "Notes": ["orig A edited", "orig C", "new D"],
     }, index=[0, 2, 3])
     # position 1 (ProjB, label 20) is missing -> deleted; position 3 (>= n_orig=3) is new
@@ -430,20 +433,20 @@ def test_timelog_push_preview():
     week_start = pd.Timestamp("2026-01-05")
 
     segments = pd.DataFrame([
-        dict(project="ProjA", category="Cat1", major_task="Task1",
-             description="work A", hours=2.5, running=False, day=0),
-        dict(project="ProjB", category="Cat1", major_task="Task2",
-             description="work B", hours=1.0, running=False, day=1),
-        dict(project="ProjC", category="Cat1", major_task="Task3",
-             description="work C", hours=0.75, running=False, day=2),
-        dict(project="ProjD", category="Cat1", major_task="Task4",
-             description="work D", hours=1.5, running=False, day=3),
+        dict(project="ProjA", category="Cat1", major_task="Task1", tool="",
+             special_project="", description="work A", hours=2.5, running=False, day=0),
+        dict(project="ProjB", category="Cat1", major_task="Task2", tool="",
+             special_project="", description="work B", hours=1.0, running=False, day=1),
+        dict(project="ProjC", category="Cat1", major_task="Task3", tool="",
+             special_project="", description="work C", hours=0.75, running=False, day=2),
+        dict(project="ProjD", category="Cat1", major_task="Task4", tool="",
+             special_project="", description="work D", hours=1.5, running=False, day=3),
         # Category left blank -- an entry started before it was labelled.
-        dict(project="ProjE", category="", major_task="Task5",
-             description="work E", hours=1.0, running=False, day=4),
+        dict(project="ProjE", category="", major_task="Task5", tool="",
+             special_project="", description="work E", hours=1.0, running=False, day=4),
         # Still running: time that hasn't stopped yet is not time you can report.
-        dict(project="ProjF", category="Cat1", major_task="Task6",
-             description="still going", hours=3.0, running=True, day=5),
+        dict(project="ProjF", category="Cat1", major_task="Task6", tool="",
+             special_project="", description="still going", hours=3.0, running=True, day=5),
     ])
 
     timelog_df = pd.DataFrame({
@@ -451,6 +454,8 @@ def test_timelog_push_preview():
         "Project": ["ProjA", "ProjB", "ProjD", "ProjD"],
         "Category": ["Cat1", "Cat1", "Cat1", "Cat1"],
         "Major task name (chart)": ["Task1", "Task2", "Task4", "Task4"],
+        "Tool/AI name": ["", "", "", ""],
+        "Special project name": ["", "", "", ""],
         "Hours (exact)": [2.0, 1.0, 1.5, 1.5],  # ProjD logged twice -> ambiguous to update
     }, index=[0, 1, 2, 3])
     timelog_raw = pd.DataFrame({
@@ -1390,17 +1395,27 @@ def test_calendar_label():
     # mutating a tag column at all -- mutating the lead field directly would be a different bug
     # for a project-only block, since `project` is the very column fig_week_calendar's
     # color_by="project" groups traces by), but it's kept, public and tested, for a future
-    # caller that needs to know which field a face will show first. This demo's own priority
-    # list has no special_project/tool fields at all (TIME_ENTRY_COLS carries neither) -- just
-    # project, then description, then major_task as the last resort.
+    # caller that needs to know which field a face will show first.
     LEAD_SHAPES = [
+        ("lead-only, special", dict(special_project="FT Motif"), "special_project"),
+        ("lead-only, tool", dict(tool="Plan"), "tool"),
+        ("special beats tool when both set",
+         dict(special_project="FT Motif", tool="Plan"), "special_project"),
         ("project-only", dict(project="ADAorg"), "project"),
         ("description-only", dict(description="write up"), "description"),
         ("major task is the last resort", dict(major_task="QC"), "major_task"),
+        ("special leads over project and description",
+         dict(special_project="FT Motif", project="Special Projects",
+              description="d"), "special_project"),
+        ("tool leads over project when there's no special project",
+         dict(tool="Plan", project="ADAorg", description="d"), "tool"),
         ("project leads over description",
          dict(project="ADAorg", description="write up"), "project"),
-        ("a whitespace-only project counts as blank",
-         dict(project="   ", description="write up"), "description"),
+        ("all five set -> still the special project",
+         dict(special_project="FT Motif", tool="Plan", project="ADAorg",
+              description="d", major_task="QC"), "special_project"),
+        ("a whitespace-only field counts as blank",
+         dict(special_project="   ", project="ADAorg"), "project"),
     ]
     for name, row, want in LEAD_SHAPES:
         results.append(check(

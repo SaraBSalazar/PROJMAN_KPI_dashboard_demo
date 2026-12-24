@@ -11,8 +11,8 @@ the time log", which folds the week's stretches into exactly the weekly rows the
 already has, shows you every row it would write first, and leaves the Week editor on the
 Overview page as the last word. Nothing here writes track_time.csv on its own.
 
-The project / category / major task dropdowns are the same vocabulary the Week editor
-offers (kd.tag_options), and a tag typed here is saved to
+The project / category / major task / tool / special-project dropdowns are the same
+vocabulary the Week editor offers (kd.tag_options), and a tag typed here is saved to
 custom_tags.json like one typed there — so time tracked on this page arrives in the time
 log already filed the way every chart in the dashboard expects."""
 
@@ -53,10 +53,11 @@ READONLY = st.session_state.get("readonly", False)
 TOKENS = ks.DARK if DARK else ks.LIGHT
 NOW = pd.Timestamp.now().floor("s")
 
-# Which tracker field each "group by" choice reads. The first three are what the rest of the
-# dashboard is keyed on; the last is whatever was typed on the stretch itself.
+# Which tracker field each "group by" choice reads. The first three are the three things the
+# rest of the dashboard is keyed on; the last three are the optional tags a row can also carry.
 LEVELS = {
     "Project": "project", "Category": "category", "Major task": "major_task",
+    "Tool / AI Skill": "tool", "Special project": "special_project",
     "Description": "description",
 }
 NONE_LEVEL = "— just the totals —"
@@ -118,17 +119,14 @@ entries = kcache.load_time_entries()
 planner_store = kcache.load_planner_blocks()
 timelog_df, CATEGORY_ORDER, CATEGORY_COLORS, _task_category, timelog_raw = kcache.load_timelog(dark=DARK)
 custom_tags = kd.load_custom_tags()
-options = kd.tag_options(timelog_df, custom_tags, CATEGORY_ORDER)
+options = kd.tag_options(timelog_df, custom_tags, kcache.load_tools(), kcache.load_goals(),
+                         CATEGORY_ORDER)
 
 # Tags used in the tracker or the planner but not (yet) anywhere else: a stretch filed under a
 # brand-new project, or a planner block tagged with one, is pickable again tomorrow without
-# having to be pushed to the time log first. Only the three fields this page's own grid/options
-# dict know about (project/category/major_task) -- a planner block's own "tool"/"special_project"
-# tags are a BRAND NEW, independent store (see kd.PLANNER_BLOCK_COLS) with no equivalent on
-# time_entries.csv here, so they are sourced for the Planner's own fields directly from
-# kd.load_tools()/the Special Projects sheet (see pages/10_Planner.py), not through this options
-# dict at all.
-TAG_FIELDS = {"project": "projects", "category": "categories", "major_task": "major_tasks"}
+# having to be pushed to the time log first.
+TAG_FIELDS = {"project": "projects", "category": "categories", "major_task": "major_tasks",
+              "tool": "tools", "special_project": "special_projects"}
 for field, key in TAG_FIELDS.items():
     seen = set(entries[field].unique()) | set(planner_store[field].unique())
     extra = sorted({str(v).strip() for v in seen if str(v).strip()} - set(options[key]))
@@ -145,20 +143,12 @@ def _planner_week_items(blocks, week_start):
 
     `done` comes straight from `blocks`' own derived column (kd.load_planner_blocks), not
     recomputed here -- a planner block already converted to a tracked entry has to come in
-    DONE, so the grid can show that and the Add button can refuse to log it twice.
-
-    NOTE for this demo repo: kd.planner_segments hands the timed-only blocks through
-    kd.entry_segments, whose own projection is TIME_ENTRY_COLS -- which here has no "tool"/
-    "special_project" columns at all (unlike the planner's own full PLANNER_BLOCK_COLS schema).
-    So `tool`/`special_project` are looked up from `blocks` directly, by id, rather than read
-    off the segments row the way project/category/major_task/description are."""
+    DONE, so the grid can show that and the Add button can refuse to log it twice."""
     seg = kd.planner_segments(blocks, week_start)
     if not len(seg):
         return []
     seg = seg.drop_duplicates(subset="id", keep="first")
     done_by_id = dict(zip(blocks["id"], blocks["done"]))
-    tool_by_id = dict(zip(blocks["id"], blocks["tool"]))
-    special_by_id = dict(zip(blocks["id"], blocks["special_project"]))
     items = []
     for _, row in seg.iterrows():
         start, end = pd.Timestamp(row["start"]), pd.Timestamp(row["end"])
@@ -168,9 +158,8 @@ def _planner_week_items(blocks, week_start):
             "from": start, "to": end,
             "hours": max((end - start).total_seconds() / 3600, 0.0),
             "project": row["project"], "category": row["category"],
-            "major_task": row["major_task"], "tool": tool_by_id.get(row["id"], ""),
-            "special_project": special_by_id.get(row["id"], ""),
-            "description": row["description"],
+            "major_task": row["major_task"], "tool": row["tool"],
+            "special_project": row["special_project"], "description": row["description"],
         })
     items.sort(key=lambda i: i["from"])
     return items
@@ -220,6 +209,8 @@ _, PROJECT_COLORS = kd.build_category_palette(
 CATEGORY_COLORS = extend_palette(CATEGORY_COLORS, set(entries["category"]))
 OTHER_COLORS = {
     "major_task": extend_palette({}, set(entries["major_task"])),
+    "tool": extend_palette({}, set(entries["tool"])),
+    "special_project": extend_palette({}, set(entries["special_project"])),
     "description": extend_palette({}, set(entries["description"])),
 }
 
@@ -628,6 +619,18 @@ def render_block_editor(selected):
             "Major task", options["major_tasks"], key=task_key, accept_new_options=True,
             index=None, placeholder="pick or type")
 
+        h1, h2 = st.columns(2)
+        tool_key = f"tt_sel_e_tool_{ident}"
+        _seed_clearable(tool_key, row["tool"], options["tools"])
+        sel_tool = h1.selectbox(
+            "Tool/AI name", options["tools"], key=tool_key, accept_new_options=True,
+            index=None, placeholder="optional")
+        special_key = f"tt_sel_e_special_{ident}"
+        _seed_clearable(special_key, row["special_project"], options["special_projects"])
+        sel_special = h2.selectbox(
+            "Special project", options["special_projects"], key=special_key,
+            accept_new_options=True, index=None, placeholder="optional")
+
         sel_desc = st.text_input("Description", value=str(row["description"]), key=f"tt_sel_e_desc_{ident}")
 
         b1, b2, b3, _rest = st.columns([1.1, 1.5, 1, 2.5])
@@ -646,7 +649,8 @@ def render_block_editor(selected):
                     # Notes has no input here any more -- carry the row's own stored note
                     # through unchanged, rather than letting an unrelated edit blank it.
                     id=ident, description=sel_desc, notes=row["notes"], project=sel_project,
-                    category=sel_category, major_task=sel_task)
+                    category=sel_category, major_task=sel_task, tool=sel_tool,
+                    special_project=sel_special)
                 if running_now:
                     updated.loc[updated["id"] == ident, "end"] = ""  # reopened: still running
                 _clear_selection()
@@ -659,7 +663,8 @@ def render_block_editor(selected):
             _follow_timer(started_at)
             save_entries(
                 kd.start_entry(entries, started_at, description=sel_desc,
-                               project=sel_project, category=sel_category, major_task=sel_task),
+                               project=sel_project, category=sel_category, major_task=sel_task,
+                               tool=sel_tool, special_project=sel_special),
                 "Timer started from that block.")
         if b3.button("🗑 Delete", key=f"tt_sel_delete_{ident}"):
             _clear_selection()
@@ -789,7 +794,8 @@ if running is not None:
                          help="Stop now and remember these tags, so you can pick it back up "
                               "with one click."):
                 paused_fields = {k: str(running[k] or "").strip() for k in
-                                 ("description", "project", "category", "major_task")}
+                                 ("description", "project", "category", "major_task",
+                                  "tool", "special_project")}
                 # The same instant is written to the entry and read by the paused card's
                 # clock, so the number on screen is the one that actually went to disk.
                 stopped_at = pd.Timestamp.now().floor("s")
@@ -863,13 +869,27 @@ else:
         start_clicked = c[4].button("▶ Start", type="secondary" if paused else "primary",
                                     key="tt_start", width="stretch")
 
+        with st.expander("Optional tags — tool / AI Skill, special project"):
+            e1, e2 = st.columns(2)
+            tool = e1.selectbox("Tool/AI name", options["tools"], index=None,
+                                accept_new_options=True, key="tt_tool",
+                                placeholder="only if you're building one",
+                                help="Fill this in when the stretch is time spent building a "
+                                     "tool or AI Skill, so it reaches the Tools page.")
+            special = e2.selectbox("Special project", options["special_projects"], index=None,
+                                   accept_new_options=True, key="tt_special",
+                                   placeholder="only if it's one of them",
+                                   help="Fill this in when the stretch belongs to one of the "
+                                        "Special Projects initiatives, so it reaches that page.")
+
         if start_clicked:
             _clear_paused()
             started_at = pd.Timestamp.now().floor("s")
             _follow_timer(started_at)
             save_entries(
                 kd.start_entry(entries, started_at, description=desc,
-                               project=project, category=category, major_task=task),
+                               project=project, category=category, major_task=task,
+                               tool=tool, special_project=special),
                 "Timer started." + (" The one that was running was stopped."
                                     if running is not None else ""))
 
@@ -996,7 +1016,7 @@ m1.metric("Tracked this week", kd.format_hm(tracked_hours))
 m2.metric("Entries", int(segments["id"].nunique()) if len(segments) else 0)
 m3.metric("Days with time on them", int(segments["day"].nunique()) if len(segments) else 0)
 m4.metric("Rows the time log is missing", n_to_push,
-          help="Combinations of project / category / major task whose "
+          help="Combinations of project / category / major task / tool / special project whose "
                "tracked hours this week aren't in track_time.csv yet, or no longer match it. "
                "Send them down in the panel on the Breakdown tab.")
 
@@ -1422,10 +1442,7 @@ with tab_cal:
                     # values, not the grid (which has no columns for them) -- same as Planner's
                     # own _log_block_as_entry. Project/Category/Major task come from the grid's
                     # own (editable, pre-filled) cells instead, so a last-minute correction here
-                    # still lands the way it would for a Google event. tool/special_project are
-                    # not real columns on this demo's time_entries.csv (TIME_ENTRY_COLS has no
-                    # such fields) -- kd.add_entry's own fields-filter silently drops them, same
-                    # as it already does for any unrecognized kwarg.
+                    # still lands the way it would for a Google event.
                     new_id = kd.new_entry_id()
                     updated = kd.add_entry(
                         updated, item["from"], item["to"], id=new_id,
@@ -1540,6 +1557,8 @@ with tab_cal:
                 "Category": tag_cells(editable["category"]),
                 "Major task": tag_cells(editable["major_task"]),
                 "Description": list(editable["description"]),
+                "Tool/AI name": tag_cells(editable["tool"]),
+                "Special project": tag_cells(editable["special_project"]),
             }).reset_index(drop=True),
             # dtype=object on the tag columns explicitly: on a week with no entries the blanks
             # would otherwise come out all-NA float, which MultiselectColumn rejects.
@@ -1550,10 +1569,10 @@ with tab_cal:
                 "End": pd.Series([None] * N_BLANK_ROWS, index=blanks, dtype=object),
                 "Duration": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
                 **{col: pd.Series([[] for _ in range(N_BLANK_ROWS)], index=blanks, dtype=object)
-                   for col in ("Project", "Category", "Major task")},
+                   for col in ("Project", "Category", "Major task", "Tool/AI name", "Special project")},
                 "Description": pd.Series([""] * N_BLANK_ROWS, index=blanks, dtype=object),
             })[["🗑", "Date", "Start", "End", "Duration", "Project", "Category", "Major task",
-                "Description"]],
+                "Description", "Tool/AI name", "Special project"]],
         ])
 
         st.caption("Edit a stretch's times or tags, or fill a blank row at the bottom for one you "
@@ -1585,7 +1604,9 @@ with tab_cal:
                 **{label: st.column_config.MultiselectColumn(
                     label, options=options[key], accept_new_options=True, color="primary",
                     help="Pick a tag, or type a new one and press Enter. One tag per cell.")
-                   for label, key in (("Category", "categories"), ("Major task", "major_tasks"))},
+                   for label, key in (("Category", "categories"), ("Major task", "major_tasks"),
+                                      ("Tool/AI name", "tools"),
+                                      ("Special project", "special_projects"))},
                 "Project": st.column_config.MultiselectColumn(
                     "Project", options=project_options(keep=list(editable["project"])),
                     accept_new_options=True, color="primary", format_func=pin_label,
@@ -1602,7 +1623,8 @@ with tab_cal:
                     continue
                 tags = {}
                 for field, label in (("project", "Project"), ("category", "Category"),
-                                     ("major_task", "Major task")):
+                                     ("major_task", "Major task"), ("tool", "Tool/AI name"),
+                                     ("special_project", "Special project")):
                     overfilled |= kd.tag_cell_overfilled(row[label])
                     tags[field] = kd.tag_from_cell(row[label])
                 date, start_t, end_t = row["Date"], row["Start"], row["End"]
@@ -1752,8 +1774,8 @@ with tab_break:
     # Lives in this tab rather than at the page root: this is the view that already sums the
     # week into "where did the time go", so sending it to the time log is the natural next
     # step from here. The push itself still groups by its own fixed project / category /
-    # major task shape -- track_time.csv's shape -- regardless of whatever two levels the
-    # grid above is grouped by right now.
+    # major task / tool / special project shape -- track_time.csv's shape -- regardless of
+    # whatever two levels the grid above is grouped by right now.
     st.divider()
     # Same mechanism as the entries editor above: `key=` + `bind="query-params"` makes this
     # a real stateful widget, so every open/close (however triggered) is tracked in
@@ -1766,7 +1788,7 @@ with tab_break:
                      key="tt_push_exp", bind="query-params", expanded=False):
         st.caption(
             "The week's stretches folded into the shape track_time.csv already has: one row "
-            "per project / category / major task. Everything here is "
+            "per project / category / major task / tool / special project. Everything here is "
             "a proposal — untick a row to leave it alone, and change the hours, the Timesheet flag "
             "or the note before writing. Rows the time log has and the tracker doesn't are "
             "never touched, and a timer still running isn't counted. Afterwards the Overview "
@@ -1782,6 +1804,7 @@ with tab_break:
                 "Status": "⚠️ not filed" if p["unfiled"] else STATUS_LABEL[p["status"]],
                 "Project": p["project"] or "—", "Category": p["category"] or "—",
                 "Major task": p["major_task"] or "—",
+                "Tool/AI": p["tool"] or "—", "Special project": p["special_project"] or "—",
                 "Tracked": kd.format_hm(p["hours"]),
                 # The same split the Breakdown tab shows, from kd.day_row — a weekly row is
                 # only checkable against the week you remember if it says which days it came
@@ -1812,14 +1835,15 @@ with tab_break:
             # still-running segment), so this doesn't reset the grid once a second.
             push_sig = "-".join(
                 "|".join(str(p.get(f, "")) for f in
-                         ("project", "category", "major_task", "hrs", "min"))
+                         ("project", "category", "major_task", "tool", "special_project",
+                          "hrs", "min"))
                 for p in proposals)
             push_key = f"tt_push_{week_start.date()}_{push_sig}"
             edited_preview = st.data_editor(
                 preview, num_rows="fixed", width="stretch", hide_index=True,
                 key=push_key,
-                disabled=["Status", "Project", "Category", "Major task", "Tracked",
-                          "Which days", "In the log now"],
+                disabled=["Status", "Project", "Category", "Major task", "Tool/AI",
+                          "Special project", "Tracked", "Which days", "In the log now"],
                 column_config={
                     "Send": st.column_config.CheckboxColumn("Send", default=False, width="small"),
                     "Hrs": st.column_config.NumberColumn("Hrs", min_value=0, step=1, width="small"),

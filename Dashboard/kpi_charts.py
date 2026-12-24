@@ -3835,20 +3835,24 @@ def _label_chars(px_per_x, span, lanes):
 def _calendar_label_fields(row):
     """The (column, text) pairs a block's face is built from, in face order -- at most two.
 
-    THE single source for the face's priority rule, so nothing has to re-spell it: project
-    leads, description joins as a second line; or the major task alone when neither is set.
-    _calendar_label draws from this, and calendar_label_lead_field below answers "which column
-    will actually be drawn first" for a caller that only needs to know that, not the text
-    itself.
+    THE single source for the face's priority rule, so nothing has to re-spell it: the lead
+    (special project, else tool, whichever is set -- special leads when BOTH are, since it's
+    the larger container and the tool is usually still visible in the hover), then project,
+    then description; or the major task alone when none of those three is set. _calendar_label
+    draws from this, and calendar_label_lead_field below answers "which column will actually
+    be drawn first" for a caller that only needs to know that, not the text itself.
 
     Stays PURE on purpose -- it answers "which fields does the face draw", never "what do they
     say". A done block's "✓ " is applied by _calendar_label itself, from an opt-in `_done` flag
     on the row, never by writing into a tag column at all -- the mark can then never change
-    what a block groups/colours as (see fig_week_calendar's own color_by, which reads this same
-    `project` column directly)."""
-    project = str(row.get("project") or "").strip()
-    description = str(row.get("description") or "").strip()
-    pairs = [p for p in (("project", project), ("description", description)) if p[1]]
+    what a block groups/colours as (see fig_week_calendar's own color_by, which reads a plain
+    `project`/`category` column directly, not this lead field)."""
+    lead = next(((col, str(row.get(col) or "").strip()) for col in ("special_project", "tool")
+                 if str(row.get(col) or "").strip()), None)
+    pairs = [p for p in (lead,
+                         ("project", str(row.get("project") or "").strip()),
+                         ("description", str(row.get("description") or "").strip()))
+             if p and p[1]]
     if pairs:
         return pairs[:2]
     major_task = str(row.get("major_task") or "").strip()
@@ -3868,10 +3872,10 @@ def calendar_label_lead_field(row):
 
 def _calendar_label(row, max_chars, drawn_minutes, two_line_minutes):
     """What a tracked block says on its face: the first two fields present, in the priority
-    order _calendar_label_fields defines -- project leads, description joins as a second line
-    once the block is drawn tall enough to carry one without reading as a sliver (the hover
-    always has the description regardless, for a block too short for even that); a block with
-    neither falls back to its major task.
+    order _calendar_label_fields defines. So a block with a special project or tool leads with
+    that and the project joins as a second line once the block is tall enough; a block with
+    neither is unchanged -- project leads, description joins. The hover always has the full
+    detail regardless, for a block too short for even one line.
 
     A truthy `row.get("_done")` prefixes "✓ " onto the lead line -- an opt-in flag, never a tag
     column, so marking a block done can never change what it groups/colours as. Only

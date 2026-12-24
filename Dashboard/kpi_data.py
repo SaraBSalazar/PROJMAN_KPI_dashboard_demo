@@ -301,6 +301,16 @@ def load_timelog(dark=False):
     df["Major task name (chart)"] = df["Major task name (chart)"].replace(MAJOR_TASK_RENAMES)
     df["Month"] = pd.Categorical(df["Month"], categories=MONTH_ORDER, ordered=True)
 
+    # Tool/AI name and Special project name tag which tool/AI Skill or which special project a
+    # row's hours went toward -- optional on top of the row's own Project/Category/Major task,
+    # and blank on most rows. A blank cell round-trips through the CSV as NaN, not "" -- left
+    # unnormalized, that NaN would reach _key_text (str(value or "").strip()) as the literal
+    # text "nan" (bool(float("nan")) is True), breaking every match against a real, empty-string
+    # "" from entry_segments/TIME_ENTRY_COLS. `if col in df.columns else ""` keeps this
+    # forward-compatible with a file predating these two columns.
+    for col in ("Tool/AI name", "Special project name"):
+        df[col] = df[col].fillna("").astype(str).str.strip() if col in df.columns else ""
+
     week_ordinal = df["Week"].str.extract(r"^(\d+)").astype(int)[0]
     if len(df):
         week_start, week_end = zip(*(
@@ -612,7 +622,7 @@ def ordinal_week_label(week_start):
 
 EDIT_COLS = [
     "Weekly entry name (chart)", "Category", "Major task name (chart)",
-    "Hrs", "Min", "Timesheet updated", "Notes",
+    "Hrs", "Min", "Timesheet updated", "Tool/AI name", "Special project name", "Notes",
 ]
 
 
@@ -625,7 +635,7 @@ def _row_hours(row):
 
 
 def new_timelog_row(week_start, project, category, major_task, hrs, mins,
-                    timesheet="No", notes=""):
+                    timesheet="No", notes="", tool="", special_project=""):
     """One track_time.csv row, with the file's Month / Month-and-year / Week / Year columns
     derived from the week's Monday. Shared by the Week editor's new rows and the time
     tracker's push, so both write exactly the same shape.
@@ -646,6 +656,8 @@ def new_timelog_row(week_start, project, category, major_task, hrs, mins,
         "Month": month_name,
         "Month and year (chart)": f"{month_name} {week_start.year}",
         "Notes": notes,
+        "Tool/AI name": tool,
+        "Special project name": special_project,
         "Week": ordinal_week_label(week_start),
         "Weekly entry name (chart)": project,
         "Year": week_start.year,
@@ -697,7 +709,8 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
             week_start, project=r.get("Weekly entry name (chart)", ""),
             category=r.get("Category", ""), major_task=r.get("Major task name (chart)", ""),
             hrs=hrs, mins=mins, timesheet=str(r.get("Timesheet updated", "") or "").strip(),
-            notes=r.get("Notes", ""),
+            notes=r.get("Notes", ""), tool=r.get("Tool/AI name", ""),
+            special_project=r.get("Special project name", ""),
         ))
     if rows_to_add:
         updated_raw = pd.concat([updated_raw, pd.DataFrame(rows_to_add)], ignore_index=True)
@@ -784,12 +797,13 @@ def date_from_cell(value):
 
 # --- Persistent custom tags for the week editor dropdowns ---------------------------------
 CUSTOM_TAGS_PATH = DATA_DIR / "custom_tags.json"
-_TAG_KINDS = ("projects", "categories", "major_tasks")
+_TAG_KINDS = ("projects", "categories", "major_tasks", "tools", "special_projects")
 
 
 def load_custom_tags():
     """User-added dropdown tags that aren't (yet) used in any saved row, so they survive
-    app restarts: {"projects": [...], "categories": [...], "major_tasks": [...]}."""
+    app restarts: {"projects": [...], "categories": [...], "major_tasks": [...],
+    "tools": [...], "special_projects": [...]}."""
     empty = {k: [] for k in _TAG_KINDS}
     if not CUSTOM_TAGS_PATH.exists():
         return empty
@@ -800,12 +814,13 @@ def load_custom_tags():
     return {k: [str(v) for v in data.get(k, [])] for k in _TAG_KINDS}
 
 
-def add_custom_tags(projects=(), categories=(), major_tasks=()):
+def add_custom_tags(projects=(), categories=(), major_tasks=(), tools=(), special_projects=()):
     """Append new tags (deduplicated, blanks dropped) and persist. Returns the list of
     tags actually added."""
     tags = load_custom_tags()
     added = []
-    for kind, values in (("projects", projects), ("categories", categories), ("major_tasks", major_tasks)):
+    for kind, values in (("projects", projects), ("categories", categories), ("major_tasks", major_tasks),
+                         ("tools", tools), ("special_projects", special_projects)):
         for v in values:
             v = str(v).strip()
             if v and v not in tags[kind]:
@@ -4519,7 +4534,8 @@ def year_at_a_glance(projects, meetings, df_period=None):
 TIME_ENTRIES_PATH = DATA_DIR / "time_entries.csv"
 
 TIME_ENTRY_COLS = [
-    "id", "start", "end", "project", "category", "major_task", "description", "notes",
+    "id", "start", "end", "project", "category", "major_task", "description", "tool",
+    "special_project", "notes",
 ]
 
 # Tracker field -> the track_time.csv column it folds into. These three are also the key a
@@ -4528,6 +4544,8 @@ TRACKER_TO_TIMELOG = {
     "project": "Weekly entry name (chart)",
     "category": "Category",
     "major_task": "Major task name (chart)",
+    "tool": "Tool/AI name",
+    "special_project": "Special project name",
 }
 ROLLUP_KEYS = list(TRACKER_TO_TIMELOG)
 # The same five columns under the names load_timelog's PARSED frame uses: it renames
@@ -5135,6 +5153,7 @@ def apply_timelog_push(timelog_raw, proposals, week_start):
                 week_start, project=p.get("project", ""), category=p.get("category", ""),
                 major_task=p.get("major_task", ""), hrs=hrs, mins=mins,
                 timesheet=p.get("timesheet", "No"), notes=p.get("notes", "") or "",
+                tool=p.get("tool", ""), special_project=p.get("special_project", ""),
             ))
 
     if to_add:
@@ -5142,13 +5161,15 @@ def apply_timelog_push(timelog_raw, proposals, week_start):
     return out, n_updated, len(to_add)
 
 
-def tag_options(timelog_df, custom_tags, category_order=()):
-    """The three dropdown vocabularies the Week editor and the time tracker share: every
-    tag already used in the time log, plus the ones typed up front into custom_tags.json.
+def tag_options(timelog_df, custom_tags, tools_df=None, goals_df=None, category_order=()):
+    """The five dropdown vocabularies the Week editor and the time tracker share: every tag
+    already used in the time log, plus the ones typed up front into custom_tags.json, plus
+    the tools inventory's and the ratings sheet's own names (so a tool can be picked the day
+    it is added, before any time is logged against it).
 
     Categories come back in `category_order` -- the palette's own order, so the dropdown
     reads the way the charts do -- with anything outside it sorted on the end; the other four
-    two are sorted. Returns {"projects", "categories", "major_tasks"}."""
+    are sorted. Returns {"projects", "categories", "major_tasks", "tools", "special_projects"}."""
     def used(col):
         if col not in getattr(timelog_df, "columns", []):
             return set()
@@ -5157,6 +5178,12 @@ def tag_options(timelog_df, custom_tags, category_order=()):
     projects = used("Project") | used("Weekly entry name (chart)")
     categories = used("Category") | set(custom_tags.get("categories", []))
     major_tasks = used("Major task name (chart)")
+    tools = used("Tool/AI name")
+    specials = used("Special project name")
+    if tools_df is not None and "Name" in getattr(tools_df, "columns", []):
+        tools |= {str(v).strip() for v in tools_df["Name"].dropna() if str(v).strip()}
+    if goals_df is not None and "Project" in getattr(goals_df, "columns", []):
+        specials |= {str(v).strip() for v in goals_df["Project"].dropna() if str(v).strip()}
 
     ordered_categories = [c for c in category_order if c in categories]
     ordered_categories += sorted(categories - set(ordered_categories))
@@ -5164,6 +5191,8 @@ def tag_options(timelog_df, custom_tags, category_order=()):
         "projects": sorted(projects | set(custom_tags.get("projects", []))),
         "categories": ordered_categories,
         "major_tasks": sorted(major_tasks | set(custom_tags.get("major_tasks", []))),
+        "tools": sorted(tools | set(custom_tags.get("tools", []))),
+        "special_projects": sorted(specials | set(custom_tags.get("special_projects", []))),
     }
 
 
@@ -5187,11 +5216,6 @@ def tag_options(timelog_df, custom_tags, category_order=()):
 # same semicolon-separated/utf-8-sig file shape, the same naive-local iso_stamp text for
 # start/end, and planner_segments below hands a block straight to entry_segments to get the
 # same midnight-splitting, week-clipping, drawn-height and lane-packing for free.
-#
-# NOTE for this demo repo: unlike time_entries.csv (which here has no tool/special_project
-# columns), a planner block DOES carry its own "tool" and "special_project" fields -- this is
-# a brand new, independent store, and those two tags are sourced from the demo's own
-# kd.load_tools()/Special Projects data (see pages/10_Planner.py), not from TIME_ENTRY_COLS.
 
 PLANNER_PATH = DATA_DIR / "planner_blocks.csv"
 

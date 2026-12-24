@@ -94,20 +94,7 @@ custom_tags = kd.load_custom_tags()
 goals_df = kcache.load_goals()
 all_tasks = kcache.load_project_tasks()
 
-options = kd.tag_options(timelog_df, custom_tags, CATEGORY_ORDER)
-
-# This demo's kd.tag_options takes no tools_df/goals_df and returns no "tools"/
-# "special_projects" keys at all -- time_entries.csv here carries no such columns (see
-# pages/8_Time_Tracker.py's own 3-field TAG_FIELDS). The Planner's own planner_blocks.csv
-# schema is independent (kd.PLANNER_BLOCK_COLS) and DOES carry both, so their option lists are
-# built here directly from the demo's own equivalent data, the same source each page that
-# actually owns that data reads from: kd.load_tools()'s own "Name" column (pages/3_Tools.py's
-# own convention) for tools, and the Special Projects ratings sheet's own "Project" column
-# (goals_df, already loaded above) for special projects.
-tools_df = kcache.load_tools()
-options["tools"] = sorted({str(n).strip() for n in tools_df["Name"] if str(n).strip()})
-options["special_projects"] = sorted(
-    {str(p).strip() for p in goals_df.get("Project", []) if str(p).strip()})
+options = kd.tag_options(timelog_df, custom_tags, kcache.load_tools(), goals_df, CATEGORY_ORDER)
 
 # A tag typed only into the planner (not yet in the time log) still has to stay pickable —
 # same extension the Time Tracker does for its own store (pages/8_Time_Tracker.py).
@@ -770,12 +757,7 @@ def _log_block_as_entry(block_row, start, end):
     second write fails, the first has already landed, so that is reported clearly rather than
     left as a silent inconsistency -- never the other way round, since a done_entry_id
     pointing at an entry that was never written would read as done forever (load_planner_blocks
-    only derives `done` from an id that's actually a real row in time_entries.csv).
-
-    tool/special_project aren't real columns on this demo's time_entries.csv (TIME_ENTRY_COLS
-    has no such fields) -- kd.add_entry's own fields-filter silently drops them, same as it
-    already does for any unrecognized kwarg, so they are passed through unchanged anyway for
-    parity with the private dashboard's own schema."""
+    only derives `done` from an id that's actually a real row in time_entries.csv)."""
     new_id = kd.new_entry_id()
     live_entries = kcache.load_time_entries()
     updated_entries = kd.add_entry(
