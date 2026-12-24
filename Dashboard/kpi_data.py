@@ -3053,7 +3053,8 @@ CV_OUTPUT_SECTION = {
     "Other": None,
 }
 
-CV_OUTPUT_FIELDS = ["kind", "title", "where", "date", "detail", "scale", "projects", "url"]
+CV_OUTPUT_FIELDS = ["kind", "title", "where", "date", "length", "financing", "detail", "scale",
+                    "projects", "url"]
 
 
 def load_cv_outputs():
@@ -3071,12 +3072,12 @@ def export_cv_outputs_to_excel(all_outputs):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "ADA outputs"
-    ws.append(["Period", "Kind", "Title", "Where", "Date", "Detail", "Scale",
-               "Related projects", "URL"])
+    ws.append(["Period", "Kind", "Title", "Where", "Date", "Length", "Financing", "Detail",
+               "Scale", "Related projects", "URL"])
     for period_label, entries in all_outputs.items():
         for entry in entries:
             ws.append([period_label] + [entry.get(f, "") for f in CV_OUTPUT_FIELDS])
-    for col, width in zip("ABCDEFGHI", (18, 20, 50, 30, 14, 50, 18, 20, 40)):
+    for col, width in zip("ABCDEFGHIJK", (18, 20, 50, 30, 14, 14, 30, 50, 18, 20, 40)):
         ws.column_dimensions[col].width = width
     wb.save(CV_OUTPUTS_XLSX_PATH)
 
@@ -3284,6 +3285,26 @@ def cv_output_counts(publications, conferences):
         "preprints": len(pubs) - len(papers),
         "posters": posters, "talks": talks, "contributions": posters + talks,
     }
+
+
+def cv_delivered_tools(gains):
+    """Tools and Special Projects whose Gains-tracked state is Delivered or In use -- read
+    the same way the Gains page counts them (kcache.load_expected_gains()["developments"]),
+    so the CV's output tally and the Gains page can never disagree about what's been
+    delivered."""
+    developments = gains["developments"]
+
+    def rows_for(state):
+        subset = developments[developments["state"] == state]
+        names = [(str(project), "Special Project" if str(category) == "Special Project"
+                                  else "Tool / AI Skill")
+                 for project, category in zip(subset["Project"], subset["Category"])]
+        return sorted(names)
+
+    delivered = rows_for("Delivered")
+    in_use = rows_for("In use")
+    return {"delivered": len(delivered), "in_use": len(in_use),
+            "delivered_names": delivered, "in_use_names": in_use}
 
 
 # --- The CV's "current role" numbers, read live from the tracker ---------------------------

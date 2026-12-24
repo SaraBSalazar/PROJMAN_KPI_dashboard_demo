@@ -658,6 +658,94 @@ def fig_hours_by_project(projects, df_period=None):
     return fig
 
 
+def _hours_by_tag(df, tag_col, title, empty_text, split_maintenance=False):
+    """Shared by fig_hours_by_tool and fig_hours_by_special_project: hours summed from the
+    time log's `tag_col` tag (Tool/AI name or Special project name), one bar per tag value,
+    descending -- same shape as fig_hours_by_project. Hover names which logged Project
+    tag(s) that time came from.
+
+    `split_maintenance=True` (fig_hours_by_special_project only) additionally splits each
+    bar into a Maintenance / Non-Maintenance stack, based on the time log's own `Category`
+    column -- no new field needed. Tag order (x-axis) is always by TOTAL hours descending,
+    unaffected by the split."""
+    tags = df[tag_col] if tag_col in df.columns else pd.Series("", index=df.index)
+    tagged = df[tags != ""]
+    tags = tags[tags != ""]
+
+    hours = tagged.groupby(tags)["Hours (exact)"].sum().sort_values(ascending=False)
+    source_projects = tagged.groupby(tags)["Project"].apply(
+        lambda s: sorted({p for p in s.astype(str).str.strip() if p})
+    )
+
+    fig = go.Figure()
+    if len(hours):
+        palette = TL_PALETTE_DARK if _DARK else TL_PALETTE
+        if split_maintenance:
+            is_maint = tagged["Category"] == "Maintenance" if "Category" in tagged.columns else pd.Series(False, index=tagged.index)
+            for is_maint_segment, label, color in (
+                (False, "Non-Maintenance", palette[0]),
+                (True, "Maintenance", palette[1 % len(palette)]),
+            ):
+                seg = tagged[is_maint == is_maint_segment]
+                seg_tags = tags.loc[seg.index]
+                seg_hours = seg.groupby(seg_tags)["Hours (exact)"].sum().reindex(hours.index, fill_value=0.0)
+                seg_source = seg.groupby(seg_tags)["Project"].apply(
+                    lambda s: sorted({p for p in s.astype(str).str.strip() if p})
+                ).reindex(hours.index, fill_value=[])
+                fig.add_trace(go.Bar(
+                    x=hours.index, y=seg_hours.values, name=label,
+                    marker_color=color, marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
+                    text=[format_hm(v) if v > 0 else "" for v in seg_hours.values], textposition="inside",
+                    textfont=dict(color=TL_SURFACE, size=10), cliponaxis=False,
+                    hovertext=[
+                        f"<b>{name}</b> — {label} ({format_hm(h)})<br>Project: "
+                        + (", ".join(seg_source.get(name, []) or []) or "—")
+                        for name, h in seg_hours.items()
+                    ],
+                    hoverinfo="text",
+                ))
+            fig.update_layout(showlegend=True)
+        else:
+            fig.add_trace(go.Bar(
+                x=hours.index, y=hours.values,
+                # Same themed read as "Hours by project" above -- not a frozen hex literal.
+                marker_color=palette[0],
+                marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
+                text=[format_hm(v) for v in hours.values], textposition="outside",
+                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
+                hovertext=[
+                    f"<b>{name}</b> ({format_hm(h)})<br>Project: "
+                    + (", ".join(source_projects[name]) or "—")
+                    for name, h in hours.items()
+                ],
+                hoverinfo="text",
+            ))
+        fig.update_yaxes(range=[0, hours.max() * 1.15])
+    else:
+        _empty(fig, empty_text)
+    fig.update_xaxes(showgrid=False)
+    fig.update_yaxes(title_text="Hours logged", showgrid=True, gridcolor=TL_GRID)
+    fig.update_layout(
+        **base_layout(title, width=900, height=450, bgcolor=TL_SURFACE, font_color=TL_INK_PRIMARY),
+        barmode="stack",
+    )
+    return fig
+
+
+def fig_hours_by_tool(df):
+    """Hours spent building each tool/AI Skill, read from the time log's 'Tool/AI name' tag
+    -- same shape as 'Hours by project', just grouped by tool instead of project."""
+    return _hours_by_tag(df, "Tool/AI name", "Hours by tool / AI Skill", "No tool/AI time logged yet")
+
+
+def fig_hours_by_special_project(df):
+    """Hours spent on each special project, read from the time log's 'Special project
+    name' tag -- same shape as 'Hours by project', just grouped by special project.
+    Each bar is split Maintenance / Non-Maintenance (time log 'Category' column)."""
+    return _hours_by_tag(df, "Special project name", "Hours by special project",
+                          "No special-project time logged yet", split_maintenance=True)
+
+
 def _project_bullets(projects, mask, empty_text="(none)"):
     """'• GEN_014 — Short description' per matching row, one per line, for a hover list."""
     sub = projects.loc[mask]

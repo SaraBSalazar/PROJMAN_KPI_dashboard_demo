@@ -693,6 +693,7 @@ ks.header("Special Projects",
 page_nav([("What's next", "whats-next"), ("Goals chart", "goals-chart"),
           ("Project card", "project-card"), ("Timeline", "timeline"),
           ("All projects", "timeline-all"), ("All ratings", "all-ratings"),
+          ("Hours by special project", "hours-by-special-project"),
           ("By type, field & collaboration", "by-type-and-field")])
 # --- Overview: headline numbers + breakdown charts ------------------------------------------
 # Same shape as the Tools page's own overview (3_Tools.py) -- a quick headcount before the
@@ -1051,6 +1052,16 @@ else:
                         st.session_state["goals_deleted_warning"] = deleted_names
                     st.success("Saved. Reloading...")
                     st.rerun()
+
+    st.subheader("Hours by special project", anchor="hours-by-special-project")
+    st.caption("Hours actually spent on each special project, from the personal time log's "
+               "Special project name tag. Hover a bar to see which project(s) that time was logged under.")
+    timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
+    st.plotly_chart(
+        kc.fig_hours_by_special_project(timelog_df), width="stretch",
+        alt="Bar chart of hours actually tracked against each special project, split into "
+            "Maintenance and non-Maintenance time, ordered by total hours spent.",
+    )
 
     st.subheader("By type, field & collaboration", anchor="by-type-and-field")
     st.caption("Hover a bar to see which projects make up each slice.")

@@ -251,7 +251,8 @@ def output_section(heading, anchor_id, kinds, caption, title_label, where_label,
     for row in rows:
         render_card(
             _clean(row.get("title")), _clean(row.get("url")),
-            [_clean(row.get("where")), _clean(row.get("date")), _clean(row.get("scale"))],
+            [_clean(row.get("where")), _clean(row.get("date")), _clean(row.get("length")),
+             _clean(row.get("scale"))],
             _clean(row.get("detail")), row.get("projects"),
             badge=_clean(row.get("kind")) if len(kinds) > 1 else None,
         )
@@ -273,6 +274,10 @@ def output_section(heading, anchor_id, kinds, caption, title_label, where_label,
                 "title": st.column_config.TextColumn(title_label, width="large", required=True),
                 "where": st.column_config.TextColumn(where_label),
                 "date": st.column_config.DateColumn("Date", format="YYYY-MM-DD"),
+                "length": st.column_config.TextColumn(
+                    "Length", help="How long it ran, e.g. '3 days', '1 week'"),
+                "financing": st.column_config.TextColumn(
+                    "Financing/Contributors", help="Who funded it or helped put it together"),
                 "detail": st.column_config.TextColumn(detail_label, width="large"),
                 "scale": st.column_config.TextColumn(scale_label or "Scale",
                                                      help="Students, attendees, hours — whatever "

@@ -887,6 +887,53 @@ def test_delivered_still_in_use():
     return results
 
 
+# --- load_tools / load_goals: a genuinely all-blank Status/Delivered to/Why deprecated
+# column must never come back as float64 -- Streamlit's data_editor hard-errors trying to
+# edit a float64 column through a TextColumn/SelectboxColumn config, and pandas defaults an
+# all-NaN column to float64 the moment nobody has set any of these on any row yet (the real
+# state Special_Projects_Ratings.xlsx was in until the first project ever got one). ---------
+
+def test_load_tools_and_goals_never_return_float64_status_columns():
+    results = []
+    status_cols = ("Status", "Delivered to", "Why deprecated")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tools_path = Path(tmp) / "tools_test.xlsx"
+        pd.DataFrame({
+            "Name": ["ToolA", "ToolB"],
+            "Description": ["desc A", "desc B"],
+        }).to_excel(tools_path, sheet_name="Tools", index=False)
+        old_tools_path = kd.TOOLS_PATH
+        kd.TOOLS_PATH = tools_path
+        try:
+            tools_df = kd.load_tools()
+        finally:
+            kd.TOOLS_PATH = old_tools_path
+        for col in status_cols:
+            results.append(check(
+                f"load_tools: all-blank {col!r} column is never float64",
+                tools_df[col].dtype == object, True))
+
+        goals_path = Path(tmp) / "goals_test.xlsx"
+        pd.DataFrame({
+            "Project": ["ProjX"],
+            "Goal": ["01 - Reach more research groups"],
+            "Development": [1], "Impact": [1], "Maintenance": [1], "Visibility": [1],
+        }).to_excel(goals_path, sheet_name="Special Projects Ratings", index=False)
+        old_goals_path = kd.GOALS_PATH
+        kd.GOALS_PATH = goals_path
+        try:
+            goals_df = kd.load_goals()
+        finally:
+            kd.GOALS_PATH = old_goals_path
+        for col in status_cols:
+            results.append(check(
+                f"load_goals: all-blank {col!r} column is never float64",
+                goals_df[col].dtype == object, True))
+
+    return results
+
+
 # --- order_project_options: dropdown ordering rules --------------------------------------
 
 def test_order_project_options():
@@ -4226,6 +4273,7 @@ def main():
     all_results += test_delivered_still_in_use()
     all_results += test_parent_carryover()
     all_results += test_save_delivered()
+    all_results += test_load_tools_and_goals_never_return_float64_status_columns()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()

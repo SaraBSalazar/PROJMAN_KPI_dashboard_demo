@@ -55,12 +55,14 @@ courses = kd.cv_section_with_outputs(cv, "courses_certifications", all_outputs)
 volunteering = kd.cv_section_with_outputs(cv, "volunteering_languages", all_outputs)
 counts = kd.cv_output_counts(publications, conferences)
 ada_outputs = kd.cv_outputs_flat(all_outputs)
+ada_pubs = kd.cv_outputs_flat(all_pubs)
 try:
     gains = kcache.load_expected_gains()
+    tools_summary = kd.cv_delivered_tools(gains)
 except (FileNotFoundError, PermissionError):
     # Same optional-degrade as the rest of this page's live numbers -- gains.xlsx open in
     # Excel, or missing outright, shouldn't take the whole CV down with it.
-    gains = None
+    gains, tools_summary = None, None
 
 if st.session_state.pop("cv_save_warning", None):
     st.warning(f"Saved, but couldn't update {kd.CV_XLSX_PATH.name} — close it in Excel to "
@@ -153,10 +155,11 @@ if EDIT:
                 save("Summary saved.")
 
 show(cvv.written_stats(cv["cv_stats"], "Institutional experience", "Institutional experience"))
+show(cvv.outputs_stats(counts, cv["cv_stats"], tools_summary))
 
 # --- The live block ------------------------------------------------------------------------
 ks.anchor("current-role")
-show(cvv.current_role(metrics, ada_outputs, kd.format_days,
+show(cvv.current_role(metrics, ada_outputs, ada_pubs, kd.format_days,
                       heading="Current role: Advanced Data Analysis group"),
      cvv.year_table(metrics, all_outputs, kd.format_days))
 
@@ -199,8 +202,6 @@ if EDIT:
     section_editor("cv_stats", "The written-down headline numbers", required="label",
                    caption="The stat cards as written in the CV. Anything about the current role "
                            "is deliberately NOT kept here — those come from the tracker.")
-
-show(cvv.outputs_stats(counts, cv["cv_stats"]))
 
 # --- Details ---------------------------------------------------------------------------------
 # A plain anchor div ahead of the heading, not an id on the <h2> itself -- Streamlit's markdown

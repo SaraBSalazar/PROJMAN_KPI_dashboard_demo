@@ -267,6 +267,11 @@ else:
     m4.metric(f"Built in {latest_period}" if latest_period else "Built this period",
               int((built_vals == latest_period).sum()) if latest_period else 0)
 
+    timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
+    st.caption("Hours actually spent building each tool/AI Skill, from the personal time "
+               "log's Tool/AI name tag. Hover a bar to see which project(s) that time was logged under.")
+    st.plotly_chart(kc.fig_hours_by_tool(timelog_df), width="stretch")
+
     st.caption("Hover a bar to see which tools it covers.")
     c1, c2, c3 = st.columns(3)
     with c1:

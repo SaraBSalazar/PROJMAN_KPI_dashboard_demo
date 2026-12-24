@@ -286,14 +286,19 @@ RUNTIME_JS = """
 </script>
 """
 
+# Ordered to match the dashboard's own sidebar grouping (KPI_Report.py's st.navigation
+# call): "Reporting" is Overview (+ the Week/Month/Year/Turnaround views built from it) then
+# Publications & Courses, "Development" is Special projects, Tools, then Gains & Outputs.
 TABS = [
     ("overview", "Overview"),
     ("week", "Week"),
     ("month", "Month"),
     ("year", "Year"),
     ("turnaround", "Turnaround"),
+    ("publications", "Publications &amp; Courses"),
     ("special", "Special projects"),
     ("tools", "Tools &amp; AI Skills"),
+    ("gains", "Gains &amp; Outputs"),
 ]
 
 # fid -> {"light": {...}, "dark": {...}}, serialised into the page once at the end.
@@ -357,13 +362,91 @@ def switch(group, label, options, build_body):
             f'<select id="sel-{esc(group)}">{opts}</select></div>{bodies}</div>')
 
 
+def output_card(title, url, meta_bits, detail, tags_text, badge=None):
+    """One publications/courses/teaching/conference/outreach card -- the static-page version
+    of pages/6_Publications_Courses.py's render_card(): a linked title, its meta bits joined
+    with " · ", the detail body, and the project tags as pills. `tags_text` is the stored
+    comma-separated string (see kd.tags_from_cell), not a list -- split here the same way
+    page 6's own tag_chips() does."""
+    title_text = esc(title) if title else "(untitled)"
+    title_html = (f'<a href="{esc(url)}" target="_blank" rel="noopener">{title_text}</a>'
+                 if url else title_text)
+    badge_html = f'<div class="meta">{esc(badge)}</div>' if badge else ""
+    meta = " &middot; ".join(esc(b) for b in meta_bits if b)
+    tags = [t.strip() for t in str(tags_text or "").split(",") if t.strip()]
+    tags_html = "".join(f'<span class="tag">{esc(t)}</span>' for t in tags)
+    return (f'<div class="card">{badge_html}<h4>{title_html}</h4>'
+            + (f'<div class="meta">{meta}</div>' if meta else "")
+            + (f'<p>{esc(detail)}</p>' if detail else "")
+            + (f'<div>{tags_html}</div>' if tags_html else "")
+            + "</div>")
+
+
+def output_cards(rows, kinds=None):
+    """A `.cards` grid for one Publications & Courses section, or its empty-section note --
+    same fallback text page 6 shows when nothing has been logged for a period yet."""
+    if not rows:
+        return note("Nothing logged for this period yet.")
+    multi_kind = kinds is not None and len(kinds) > 1
+    cards = "".join(
+        output_card(row.get("title"), row.get("url"),
+                    [row.get("where"), row.get("date"), row.get("length"), row.get("scale")],
+                    row.get("detail"), row.get("projects"),
+                    badge=row.get("kind") if multi_kind else None)
+        for row in rows
+    )
+    return f'<div class="cards">{cards}</div>'
+
+
+def publications_body(period_label, all_pubs, all_outputs):
+    """Publications & Courses for one reporting period -- the five sections page 6 has
+    (Publications; Courses & training; Teaching & juries; Conferences; Outreach & other),
+    read-only: no editing controls, and the storage mechanics (publications.json/
+    cv_outputs.json, mirrored to Excel) are working detail that belongs on the live page,
+    not here."""
+    pub_entries = all_pubs.get(period_label, [])
+    entries = all_outputs.get(period_label, [])
+
+    def _count(kinds):
+        return sum(1 for e in entries if e.get("kind") in kinds)
+
+    def section(heading, kinds):
+        rows = sorted((e for e in entries if e.get("kind") in kinds),
+                      key=lambda r: str(r.get("date") or ""), reverse=True)
+        return f"<h3>{heading}</h3>" + output_cards(rows, kinds)
+
+    pub_cards = output_cards([{"title": p.get("title"), "url": p.get("url"),
+                              "where": p.get("venue"), "date": p.get("date"),
+                              "projects": p.get("projects")} for p in pub_entries])
+
+    return (
+        f'<h2>Publications &amp; Courses — {esc(period_label)}</h2>'
+        + tiles(
+            tile("Publications", len(pub_entries)),
+            tile("Courses & training", _count(["Course attended", "Certification"])),
+            tile("Teaching & juries", _count(["Course taught", "Thesis jury"])),
+            tile("Conference contributions", _count(["Conference poster", "Conference talk"])),
+        )
+        + "<h3>Publications</h3>" + pub_cards
+        + section("Courses &amp; training", ["Course attended", "Certification"])
+        + section("Teaching &amp; juries", ["Course taught", "Thesis jury"])
+        + section("Conferences", ["Conference poster", "Conference talk"])
+        + section("Outreach &amp; other", ["Outreach", "Other"])
+    )
+
+
 # ================================================================================================
-# Period-dependent views: Overview / Week / Month / Year / Turnaround for one reporting period
+# Period-dependent views: Overview / Week / Month / Year / Turnaround / Publications for one
+# reporting period
 # ================================================================================================
 
-def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_category, today):
+def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_category, today,
+                  all_pubs, all_outputs):
     """Every panel belonging to one reporting period, keyed so the period picker can swap
-    the whole set at once (as choosing another period in the dashboard would)."""
+    the whole set at once (as choosing another period in the dashboard would). `all_pubs`/
+    `all_outputs` are publications.json/cv_outputs.json loaded once in build() -- neither
+    store is split per-period on disk, so re-reading them here for every period would just
+    repeat work."""
     df_period = kd.filter_to_period(df, period)
     projects = kd.load_projects(period["file"], period["sheet"])
     # Real, tracker-registered projects -- for "Projects touched" tiles (see the same set
@@ -607,11 +690,15 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
         turn.append('<h3>Pauses</h3><ul class="section-note">' + "".join(pause_lines) + "</ul>")
     out.append(panel("turnaround", "".join(turn), period=pkey))
 
+    # ---- Publications & Courses ------------------------------------------------------------
+    out.append(panel("publications", publications_body(period["label"], all_pubs, all_outputs),
+                     period=pkey))
+
     return out
 
 
 # ================================================================================================
-# Period-independent views: Special projects, Tools
+# Period-independent views: Special projects, Tools, Gains & Outputs
 # ================================================================================================
 
 def special_panel():
@@ -771,6 +858,152 @@ def tools_panel(tl_palette):
     return panel("tools", "".join(body))
 
 
+def gains_panel():
+    """What the Special Projects and Tools built along the way are expected to deliver, and
+    how much is Delivered / In use / still Potential -- period-independent like special_panel
+    and tools_panel, since gains.xlsx cross-checks live status rather than one period's data."""
+    try:
+        data = kd.load_expected_gains(
+            kd.load_goals(), kd.load_tools(), kd.build_project_lookup(kd.discover_periods()))
+    except (FileNotFoundError, PermissionError):
+        return panel("gains", "<h2>Gains &amp; Outputs</h2>"
+                     + note("Couldn't read the gains workbook (or one of the files it "
+                            "cross-checks against -- Special_Projects_Ratings.xlsx, "
+                            "tools.xlsx). One of them was open in Excel (or locked by "
+                            "OneDrive) while exporting."))
+
+    developments = data["developments"]
+    gains_long = data["gains_long"]
+    gain_summary = data["gain_summary"]
+    gain_columns = data["gain_columns"]
+    gain_groups = data["gain_groups"]
+    ungrouped_gains = data["ungrouped_gains"]
+    reuse = data["reuse"]
+    value = data["value"]
+    notes = data["notes"]
+    unmatched_tools = data["unmatched_tools"]
+    unmatched_projects = data["unmatched_projects"]
+    unmatched_reuse_ids = data["unmatched_reuse_ids"]
+    project_lookup = data["project_lookup"]
+    in_use_label = kd.GAIN_STATE_LABELS["In use"]
+
+    # Theme-dependent colour dicts, picked off `d` inside each fig() lambda exactly as page 5
+    # picks them off st.context.theme.type -- never baked in once, since fig() draws every
+    # chart in both themes from the one spec.
+    state_colors = lambda d: kd.GAIN_STATE_COLORS_DARK if d else kd.GAIN_STATE_COLORS
+    group_colors = lambda d: kd.GAIN_GROUP_COLORS_DARK if d else kd.GAIN_GROUP_COLORS
+    ada_color = lambda d: kd.ADA_PERSONAL_COLOR_DARK if d else kd.ADA_PERSONAL_COLOR
+
+    body = ['<h2>Gains &amp; Outputs</h2>']
+    body.append(note("What the Special Projects and tools built along the way are expected "
+                     "to deliver -- and how much of that is already being delivered, vs. "
+                     "still ahead."))
+
+    n_dev = len(developments)
+    n_delivered = int((developments["state"] == "Delivered").sum())
+    n_in_use = int((developments["state"] == "In use").sum())
+    n_potential = int((developments["state"] == "Potential").sum())
+    n_gain_types = len(gain_summary)
+    n_untouched = int((gain_summary["n_active"] == 0).sum())
+    n_built_out = int(reuse["came_from_n"].notna().sum())
+    n_external = int(developments["External users"].sum())
+    n_market = int(developments["Market-equivalent value"].sum())
+
+    body.append(tiles(
+        tile("Developments", n_dev),
+        tile("Delivered", n_delivered),
+        tile(in_use_label, n_in_use),
+        tile("Still potential", n_potential),
+    ))
+    body.append(tiles(
+        tile("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}"),
+        tile("Built out of real user projects", n_built_out),
+        tile("With potential external reach", n_external),
+        tile("With a market equivalent", n_market),
+    ))
+
+    body.append("<h3>What delivers what</h3>")
+    body.append(fig(lambda d: kc.fig_gains_matrix(
+        gains_long, developments, state_colors(d), gain_columns, gain_groups, group_colors(d))))
+
+    body.append("<h3>Audience &amp; outputs</h3>")
+    # audience_coverage/reuse_coverage live in kpi_data.py (moved from this page) so the
+    # subtitle numbers the chart shows can never drift from the page's own working -- see
+    # their docstrings for why the counts don't just add up to every development.
+    aud_subtitle, _ = kd.audience_coverage(developments)
+    body.append(fig(lambda d: kc.fig_audience_outputs(
+        developments, state_colors(d), ada_color(d), subtitle=aud_subtitle)))
+
+    body.append("<h3>Value potential</h3>")
+    body.append(note("Researched market prices for what an equivalent service would cost "
+                     "elsewhere -- shown only to convey potentiality, never totalled."))
+    if len(value):
+        def _price(row):
+            # Blank rather than an invented number when no price was researched, same as
+            # page 5's own _price() -- the basis text already sits in its own column.
+            if row["unit_price"] is None:
+                return "—"
+            unit = str(row.get("Unit", "")).strip()
+            unit = "" if unit.lower() in ("", "nan", "none") else f" / {unit}"
+            return f"€{row['unit_price']:,.0f}{unit}"
+
+        rows_html = "".join(
+            f"<tr><td>{esc(row['Project'])}</td><td>{esc(row['Audience'])}</td>"
+            f"<td>{esc(row['Value basis'])}</td><td class=\"num\">{esc(_price(row))}</td>"
+            f"<td>{esc(kd.GAIN_STATE_LABELS.get(row['state'], row['state']))}</td></tr>"
+            for _, row in value.iterrows()
+        )
+        body.append(
+            '<div class="tablewrap"><table><thead><tr><th>Development/tool</th>'
+            '<th>Audience</th><th>What the price is based on</th><th>Market equivalent</th>'
+            f'<th>Status</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
+        )
+    else:
+        body.append(note("No value rows recorded yet."))
+
+    body.append("<h3>Reuse: built out of real user work, and who benefits</h3>")
+    reuse_subtitle, _ = kd.reuse_coverage(reuse, developments)
+    body.append(fig(lambda d: kc.fig_reuse_both_directions(
+        reuse, state_colors(d), project_lookup, subtitle=reuse_subtitle)))
+
+    body.append("<h3>Lineage: development evolution</h3>")
+    # Same guard as page 5: a lineage edge is development -> development only (never a user
+    # project), and today's workbook can easily have zero of those -- draw the explanatory
+    # note instead of an empty chart.
+    n_evolved = int(reuse["came_from_developments"].map(len).sum())
+    if not n_evolved:
+        body.append(note("No development has evolved into another yet — every "
+                         "<strong>Came from</strong> entry on the Reuse sheet today names a "
+                         "user project, never another development/tool."))
+    else:
+        body.append(fig(lambda d: kc.fig_lineage_tree(
+            developments, reuse, state_colors(d), parent_status=data["lineage_parent_status"])))
+
+    # Data health: only worth a section if there's actually something to flag -- same
+    # condition page 5 uses to decide whether this heading appears at all.
+    if unmatched_tools or unmatched_projects or unmatched_reuse_ids or ungrouped_gains or notes:
+        body.append("<h3>Data health</h3>")
+        if unmatched_tools:
+            body.append(note("Tools with no row in the gains store at all: "
+                             + esc(", ".join(unmatched_tools))))
+        if unmatched_projects:
+            body.append(note("Special Projects with no row in the gains store at all: "
+                             + esc(", ".join(unmatched_projects))))
+        if unmatched_reuse_ids:
+            body.append(note("Reuse user project ids with no match in the project tracker "
+                             "(any reporting period): " + esc(", ".join(unmatched_reuse_ids))))
+        if ungrouped_gains:
+            body.append(note(f"Gain column(s) not yet assigned to a group (shown under "
+                             f"{esc(kd.GAIN_FALLBACK_GROUP)} for now): "
+                             + esc(", ".join(ungrouped_gains))))
+        if notes:
+            body.append('<p class="section-note"><strong>Notes &amp; assumptions</strong></p>'
+                        '<ul class="section-note">'
+                        + "".join(f"<li>{esc(n)}</li>" for n in notes) + "</ul>")
+
+    return panel("gains", "".join(body))
+
+
 def build():
     df, category_order, colors_light, task_category, raw_df = kd.load_timelog(dark=False)
     _, _, colors_dark, _, _ = kd.load_timelog(dark=True)
@@ -781,15 +1014,21 @@ def build():
     periods = kd.discover_periods()
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
 
+    # Read once here rather than inside period_panels: neither store is split per reporting
+    # period on disk, so re-reading them for every period would just repeat the same work.
+    all_pubs = kd.load_publications()
+    all_outputs = kd.load_cv_outputs()
+
     panels, period_options = [], []
     for i, period in enumerate(periods):
         pkey = f"p{i}"
         period_options.append(f'<option value="{pkey}"{" selected" if i == 0 else ""}>'
                               f'{esc(period["label"])}</option>')
         panels.extend(period_panels(pkey, period, df, raw_df, category_order, cat_colors,
-                                    task_category, today))
+                                    task_category, today, all_pubs, all_outputs))
     panels.append(special_panel())
     panels.append(tools_panel(tl_palette))
+    panels.append(gains_panel())
 
     tab_buttons = "".join(
         f'<button class="tab" type="button" role="tab" data-tab="{key}" '

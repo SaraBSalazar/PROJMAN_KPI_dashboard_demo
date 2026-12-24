@@ -59,9 +59,12 @@ def css(dark=False):
 .cv .stat ul.mini li span {{ display: inline; margin: 0; font-size: 13px; color: {t['ink2']}; }}
 .cv .stat ul.mini li b {{ display: inline; font: 600 13px/1.3 {SANS}; color: {t['accent']};
   white-space: nowrap; }}
+.cv .stat ul.mini li .mv {{ flex: none; display: flex; flex-direction: column;
+  align-items: flex-end; gap: 2px; }}
 .cv .chips {{ display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }}
 .cv .chips i {{ font-style: normal; background: {t['accent_soft']}; color: {t['accent']};
   border-radius: 99px; padding: 2px 10px; font-size: 13px; }}
+.cv .chips i.e {{ background: {t['line']}; color: {t['muted']}; }}
 .cv .bar {{ display: flex; align-items: center; gap: 10px; margin-top: 10px; }}
 .cv .bar > span {{ display: block; flex: none; width: 58px; margin: 0; color: {t['ink2']};
   font-weight: 600; font-size: 13px; }}
@@ -163,10 +166,26 @@ def stat(value=None, label="", mini=None, chips=None, lab=None, bars=None,
         out.append(f'<div class="bar"><span>{esc(name)}</span><div class="trk">'
                    f'<i style="width:{pct}%"></i></div><b>{esc(level)}</b></div>')
     if mini:
+        # `val` is normally one pre-joined string (one line); a list/tuple instead stacks
+        # each part on its own line -- for a mini row with three or four short parts (a
+        # course's length, headcount, date), that reads easier than cramming them onto one
+        # nowrap line that has to compete with the title for width.
+        def value_html(val):
+            if isinstance(val, (list, tuple)):
+                parts = [esc(v) for v in val if v]
+                return '<div class="mv">' + "".join(f"<b>{p}</b>" for p in parts) + "</div>"
+            return f"<b>{esc(val)}</b>"
         out.append('<ul class="mini">' + "".join(
-            f"<li><span>{esc(name)}</span><b>{esc(val)}</b></li>" for name, val in mini) + "</ul>")
+            f"<li><span>{esc(name)}</span>{value_html(val)}</li>" for name, val in mini) + "</ul>")
     if chips:
-        out.append('<div class="chips">' + "".join(f"<i>{esc(c)}</i>" for c in chips if c) + "</div>")
+        # A chip is either a plain string (current, like the course-topics card) or a
+        # (text, earlier) pair -- an earlier-work skill item inside a card whose area is
+        # otherwise current, muted the same way the "Earlier work" badge itself is.
+        def chip(c):
+            text, earlier = c if isinstance(c, tuple) else (c, False)
+            return f'<i class="e">{esc(text)}</i>' if earlier else f"<i>{esc(text)}</i>"
+        out.append('<div class="chips">' + "".join(chip(c) for c in chips
+                                                     if (c[0] if isinstance(c, tuple) else c)) + "</div>")
     out.append("</div>")
     return "".join(out)
 
@@ -239,12 +258,16 @@ def _arrow(values, suffix=""):
     return " → ".join(str(p) for p in parts) + (f" {suffix}" if parts and suffix else "")
 
 
-def current_role(metrics, outputs, format_days, heading="Current role"):
+def current_role(metrics, outputs, pubs, format_days, heading="Current role"):
     """The live block: nothing here is written down anywhere, it is all computed from the
     tracker, the tools inventory and the output stores.
 
     `heading` is the caller's to choose -- it is the one line on this page that names the
-    institution, and not every copy of this dashboard is at the same one."""
+    institution, and not every copy of this dashboard is at the same one.
+
+    `pubs` is the ADA-period publications, flattened the same way as `outputs`
+    (kd.cv_outputs_flat on publications.json) -- publications.json predates cv_outputs.json
+    and never got a "kind", so it can't go through `kind()` below and needs its own card."""
     periods = metrics["periods"]
     totals = metrics["totals"]
     if not periods:
@@ -274,11 +297,29 @@ def current_role(metrics, outputs, format_days, heading="Current role"):
 
     taught = kind(["Course taught"])
     if taught:
+        # Students is logged as a bare number -- "students" is added here rather than asked
+        # for on every row.
+        def students(t):
+            n = str(t.get("scale") or "").strip()
+            return f"{n} students" if n else ""
+
         cards.append(stat(
             value=len(taught), wide=True,
-            label=("course" if len(taught) == 1 else "courses") + " built and taught",
-            mini=[(_join([t.get("title"), t.get("where")]),
-                   _join([t.get("scale"), fmt_date(t.get("date"))])) for t in taught]))
+            label=("course" if len(taught) == 1 else "courses") + " taught, built and taught",
+            # `detail` joins the name line, not the stat-value column on the right -- that
+            # column is `white-space: nowrap` (by design, so "3 Day"/"40 students"/a date
+            # each stay one tidy line), which a free-text note like "Support and review
+            # materials only" would blow straight through, squeezing the title into single
+            # words down the left instead of overflowing the card.
+            mini=[(_join([t.get("title"), t.get("where"), t.get("detail")]),
+                   [t.get("length"), students(t), fmt_date(t.get("date"))])
+                  for t in taught]))
+
+    if pubs:
+        cards.append(stat(
+            value=len(pubs), wide=True, label="publications since the role began",
+            mini=[(_join([p.get("title"), p.get("venue")], " — "), fmt_date(p.get("date")))
+                  for p in pubs]))
 
     posters = kind(["Conference poster", "Conference talk"])
     if posters:
@@ -358,8 +399,10 @@ def year_table(metrics, outputs_by_period, format_days):
                    table + note)
 
 
-def outputs_stats(counts, cv_stats, extra=None):
-    """The "Outputs" grid, counted from the lists rather than written down."""
+def outputs_stats(counts, cv_stats, tools=None, extra=None):
+    """The "Outputs" grid, counted from the lists rather than written down. `tools` is
+    kd.cv_delivered_tools()'s result -- the lifetime Delivered/In use tally from the Gains
+    workbook, the same numbers the Gains page itself counts."""
     cards = [
         stat(value=counts["papers"],
              label=f"peer-reviewed papers ({counts['first_author']} first author)"
@@ -367,6 +410,12 @@ def outputs_stats(counts, cv_stats, extra=None):
         stat(value=counts["contributions"],
              label=f"conference contributions: {counts['posters']} posters, {counts['talks']} orals"),
     ]
+    if tools and (tools["delivered"] or tools["in_use"]):
+        cards.append(stat(
+            value=tools["delivered"], wide=True,
+            label="tools & special projects delivered"
+                  + (f" · {tools['in_use']} more in active use" if tools["in_use"] else ""),
+            mini=tools["delivered_names"]))
     cards += extra or []
     return stats_grid(cards, "Outputs")
 
@@ -492,24 +541,31 @@ def expertise(cv_stats, skill_rows, courses, heading="Specific expertise"):
 
 def _skill_cards(rows):
     """One card per skill area, current focus first -- with "Python (High)" style entries
-    pulled out into the original's proficiency meters instead of being chips like the rest."""
-    areas, status_of = {}, {}
+    pulled out into the original's proficiency meters instead of being chips like the rest.
+
+    An area can hold a mix of current and earlier-work items (e.g. OMICs data analysis:
+    still doing lipidomics, done with ChIP-seq) -- the card's own badge reads "Current
+    focus" whenever ANY item there still is, but each chip keeps its own item's status, so
+    the earlier ones read muted rather than disappearing into the current ones."""
+    areas, area_statuses = {}, {}
     for row in rows:
         area = str(row.get("area", "")).strip()
-        areas.setdefault(area, []).append(str(row.get("item", "")).strip())
-        status_of.setdefault(area, str(row.get("status", "")).strip())
+        status = str(row.get("status", "")).strip()
+        areas.setdefault(area, []).append((str(row.get("item", "")).strip(), status))
+        area_statuses.setdefault(area, set()).add(status)
 
     cards = []
-    for area, items in sorted(areas.items(), key=lambda kv: status_of[kv[0]] != "Current focus"):
-        status = status_of[area]
+    for area, items in sorted(areas.items(),
+                              key=lambda kv: "Current focus" not in area_statuses[kv[0]]):
+        status = "Current focus" if "Current focus" in area_statuses[area] else "Earlier work"
         bars, chips = [], []
-        for item in items:
+        for item, item_status in items:
             match = _LEVEL_RE.match(item)
             if match:
                 name, level = match.group(1), match.group(2)
                 bars.append((name, level, _LEVELS.get(level.lower(), 50)))
             else:
-                chips.append(item)
+                chips.append((item, item_status == "Earlier work"))
         tag_class = "tg" if status == "Current focus" else "tg e"
         lab = f'{esc(area)}<em class="{tag_class}">{esc(status)}</em>'
         cards.append(stat(lab=lab, bars=bars, chips=chips, wide=True,
