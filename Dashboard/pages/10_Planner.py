@@ -571,19 +571,13 @@ def _timed_fields_or_error(day, start_text, end_text, parsed_start, parsed_end):
 
 def _timed_block_stamps():
     """start/end for every TIMED planner block (blocks[~blocks["all_day"]]), parsed through
-    kd._parse_stamps -- the EXACT same tolerant, batch-aware parse planner_month_cells itself
-    uses to decide which day a block's chip lands on, over the identical row subset. Anything
-    here that needs to know when a block starts/ends has to read it the same way, not via a
-    bare pd.Timestamp() on a single string pulled out with .loc[...] -- that either raises on a
-    value _parse_stamps' own per-row retry reads fine, or, more insidiously, silently
-    DISAGREES with it: pandas infers ONE format across the whole "start"/"end" column (the same
-    mechanism _parse_stamps' own docstring describes), so an ambiguous hand-edited date (e.g.
-    "03/04/2026", day-or-month unclear) can come back day-first from that column-wide
-    inference while a lone scalar pd.Timestamp() -- no column to infer anything from --
-    defaults to month-first, reading a DIFFERENT day for the identical string. Recomputed on
-    each call rather than cached -- this page's own real data is a handful of rows, so the cost
-    is negligible next to the correctness guarantee of never drifting from what
-    planner_month_cells itself just decided."""
+    kd._parse_stamps -- the same parse planner_month_cells itself uses to decide which day a
+    block's chip lands on, over the identical row subset. Anything here that needs to know when
+    a block starts/ends has to read it that way (or through kd.parse_stamp for one value), not
+    via a bare pd.Timestamp() on the stored string: that reads a hand-edited "03/04/2026" as
+    4 March where the grid draws 3 April. Recomputed on each call rather than cached -- this
+    page's own real data is a handful of rows, so the cost is negligible next to never
+    drifting from what planner_month_cells itself just decided."""
     timed_rows = blocks.loc[~blocks["all_day"]]
     return (timed_rows, kd._parse_stamps(timed_rows, "start"),
             kd._parse_stamps(timed_rows, "end"))
@@ -678,7 +672,9 @@ def render_scheduled_item(item, selected_day, timed=False):
                 msg = "Rescheduled." if (extra and timed) \
                     else ("Scheduled — it now draws on the Week view." if extra else "Updated.")
                 save_blocks(kd.update_planner_block(blocks, item["id"], **fields, **extra), msg)
-        if b2.button("🗑 Delete", key=f"pl_item_delete_{item['id']}"):
+        if ks.confirm_delete(b2.button("🗑 Delete", key=f"pl_item_delete_{item['id']}"),
+                             "pl_ask_item", (selected_day, item["id"]),
+                             "Delete this from your plan?"):
             save_blocks(kd.delete_planner_blocks(blocks, [item["id"]]), "Removed.")
         # fields, not row -- see render_block_panel's own comment on this same swap.
         _special_project_link(fields["special_project"], f"item_{item['id']}")
@@ -815,8 +811,8 @@ def render_block_panel(selected):
         st.session_state.pop("pl_block_selected", None)
         return
     row = match.iloc[0]
-    start = pd.Timestamp(row["start"])
-    end = pd.Timestamp(row["end"]) if str(row["end"]).strip() else start
+    start = kd.parse_stamp(row["start"])
+    end = kd.parse_stamp(row["end"]) if str(row["end"]).strip() else start
 
     with st.container(border=True, key="pl_block_panel"):
         head, close = st.columns([6, 1])
@@ -860,7 +856,9 @@ def render_block_panel(selected):
                                                   **fields)
                 st.session_state.pop("pl_block_selected", None)
                 save_blocks(updated, "Block updated.")
-        if b2.button("🗑 Delete", key=f"pl_blk_delete_{ident}"):
+        if ks.confirm_delete(b2.button("🗑 Delete", key=f"pl_blk_delete_{ident}"),
+                             "pl_ask_block", ident,
+                             f"Delete this block ({start:%A %d %B}, {start:%H:%M}–{end:%H:%M})?"):
             st.session_state.pop("pl_block_selected", None)
             save_blocks(kd.delete_planner_blocks(blocks, [ident]), "Block deleted.")
 
@@ -911,7 +909,7 @@ def _planned_event_days(blocks):
     keys = blocks["from_event_key"].fillna("").astype(str).str.strip()
     if not keys.any():
         return out
-    starts = pd.to_datetime(blocks["start"], errors="coerce")
+    starts = kd._parse_stamps(blocks, "start")
     for key, start in zip(keys, starts):
         if key and pd.notna(start):
             out.add((key, start.normalize().date()))
@@ -1461,6 +1459,9 @@ if view_label == "Month":
                "clock time. Today's own cell is tinted.")
 
     selected_day = st.session_state.get("pl_month_selected")
+    # A delete question left open on a day panel that has since closed or moved to another day.
+    if st.session_state.get("pl_ask_item", (selected_day,))[0] != selected_day:
+        st.session_state.pop("pl_ask_item")
     if selected_day is not None:
         _render_missed_tasks(all_tasks, goals_df)
         render_day_panel(selected_day, cells, markers)
@@ -1576,6 +1577,10 @@ else:
 
     st.caption("Click a block to change its time or tags, or delete it.")
 
+    # Same for the block panel: closed, or moved to another block.
+    if st.session_state.get("pl_ask_block") != (st.session_state.get("pl_block_selected")
+                                                or (None, None))[1]:
+        st.session_state.pop("pl_ask_block", None)
     if st.session_state.get("pl_block_selected"):
         render_block_panel(st.session_state["pl_block_selected"])
 

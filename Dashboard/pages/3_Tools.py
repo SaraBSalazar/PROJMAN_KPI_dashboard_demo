@@ -109,7 +109,8 @@ def render_tool_editor(tools_df, row):
     """The pencil under a tool's card: opens that tool's full record for editing in place,
     renaming included, and saves straight back to tools.xlsx."""
     current = _clean(row["Name"])
-    key = "".join(ch for ch in current if ch.isalnum()) or "tool"
+    # The row index too, so two rows with the same name can't collide on a widget key.
+    key = f"{current}_{row.name}"
     names = sorted({_clean(n) for n in tools_df["Name"] if _clean(n)})
 
     with st.expander("✏️ Edit this tool"):
@@ -175,11 +176,11 @@ def render_tool_editor(tools_df, row):
                 others = [n for n in names if n != current]
                 if not clean_name:
                     st.error("Name can't be empty.")
-                elif clean_name in others:
+                elif clean_name != current and kd.name_taken(clean_name, others):
                     st.error(f"Another tool is already called \"{clean_name}\" — pick a different name.")
                 else:
                     edited = tools_df.copy()
-                    mask = edited["Name"].astype(str).str.strip() == current
+                    mask = edited.index == row.name  # by row, not name: names can repeat
                     for col, value in (("Name", clean_name), ("Description", description),
                                        ("Type of tool", type_of_tool), ("Built in", built_in),
                                        ("Use", use), ("Project Origin", origin),
@@ -204,8 +205,8 @@ def render_tool_editor(tools_df, row):
                                 st.session_state["gains_rename_warning"] = (
                                     f"Tool saved, but couldn't rename \"{current}\" to "
                                     f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
-                                    "locked by OneDrive). Close it, then re-save this tool's "
-                                    "name once more so its gains-store row follows."
+                                    "locked by OneDrive). Close it, then change the name by hand in "
+                                    "the Project column of its Overview sheet."
                                 )
                         # The grid below caches its own edits against the old values.
                         st.session_state.pop("tools_editor", None)
@@ -373,31 +374,39 @@ else:
             orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
             if pos in orig_names.index and orig_names.loc[pos]
         ]
-        try:
-            kd.save_tools(edited)
-        except PermissionError:
-            st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
-                     "Close it and click Save again; your edits are still in the table above.")
+        name_problem = kd.grid_name_problem(orig_names, edited["Name"], renames)
+        if name_problem:
+            st.error(name_problem)
         else:
-            for old, new in renames:
-                try:
-                    kge.rename_development(old, new)
-                except PermissionError:
-                    st.warning(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
-                               "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
-                               "Rename it there by hand once it's closed.")
-            for name in new_names:
-                try:
-                    kge.add_development(name, "Tools", "", "", "")
-                except PermissionError:
-                    st.warning(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
-                               "it's open in Excel (or locked by OneDrive). Add it from the "
-                               "card's Reuse & lineage section once it's closed.")
-            # Deleting a tool here never touches gains.xlsx -- whether an orphaned gains-store
-            # row should then be removed or kept as history is the user's call, not a default
-            # to guess at (unlike a rename or a genuinely new row, both of which have one
-            # obviously-right thing to do).
-            if deleted_names:
-                st.session_state["tools_deleted_warning"] = deleted_names
-            st.success("Saved. Reloading...")
-            st.rerun()
+            try:
+                kd.save_tools(edited)
+            except PermissionError:
+                st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
+                         "Close it and click Save again; your edits are still in the table above.")
+            else:
+                problems = []
+                for old, new in renames:
+                    try:
+                        kge.rename_development(old, new)
+                    except PermissionError:
+                        problems.append(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
+                                        "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
+                                        "Rename it there by hand once it's closed.")
+                for name in new_names:
+                    try:
+                        kge.add_development(name, "Tools", "", "", "")
+                    except PermissionError:
+                        problems.append(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
+                                        "it's open in Excel (or locked by OneDrive). Add it from the "
+                                        "Gains & Outputs page once it's closed.")
+                if problems:
+                    # Parked, not drawn here: the rerun below would wipe it.
+                    st.session_state["gains_rename_warning"] = "\n\n".join(problems)
+                # Deleting a tool here never touches gains.xlsx -- whether an orphaned gains-store
+                # row should then be removed or kept as history is the user's call, not a default
+                # to guess at (unlike a rename or a genuinely new row, both of which have one
+                # obviously-right thing to do).
+                if deleted_names:
+                    st.session_state["tools_deleted_warning"] = deleted_names
+                st.success("Saved. Reloading...")
+                st.rerun()

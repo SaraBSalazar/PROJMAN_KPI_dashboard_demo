@@ -5,6 +5,7 @@ Click a bubble to open its project card plus a per-project completion checklist 
 
 import datetime as dt
 import json
+from functools import partial
 
 import pandas as pd
 import streamlit as st
@@ -127,10 +128,13 @@ def render_card(row, tasks=(), collab_lookup=None):
         if collab:
             status_bits.append(f"🤝 {collab} (ADA team)")
     # "Last Updated" is a plain, always-optional date stamp (kd.load_goals already normalizes
-    # it to an ISO string or "") -- shown only when someone has actually set one.
+    # it to an ISO string, "", or a hand-typed cell's own text when that isn't a date) --
+    # shown only when someone has actually set one.
     last_updated = _clean(row.get("Last Updated"))
     if last_updated:
-        status_bits.append(f"🕒 Updated {dt.date.fromisoformat(last_updated).strftime('%d %b %Y')}")
+        if not kd.unreadable_goal_date(last_updated):
+            last_updated = dt.date.fromisoformat(last_updated).strftime("%d %b %Y")
+        status_bits.append(f"🕒 Updated {last_updated}")
     if status_bits:
         st.caption(" · ".join(status_bits))
 
@@ -171,18 +175,11 @@ def _scroll_to_project_card(token):
     area scrolls inside its own container, not the window, and scrollIntoView finds whichever
     ancestor actually scrolls.
 
-    The call site must call this only once per genuine click-driven selection (see where
-    `sp_scroll_pending` is set, right where `clicked_project` is first read non-empty) --
-    firing on every rerun would yank the page back up to the card on an unrelated edit, like
-    typing in the edit form below it. It's deliberately NOT gated on the dropdown's own
-    "!= last_raw_click" dedup: Plotly's click-to-select toggles a point OFF on a repeat click,
-    so a real second click on the same bubble reports an empty selection (confirmed
-    empirically) and never reaches here at all -- the NEXT click that reselects the point is
-    what needs to scroll, even though its raw click value already matches what's one click
-    before. `token` is embedded in the emitted
-    markup so two reselections of the SAME bubble still differ in content from whatever ran in
-    between; Streamlit reuses a DOM node for identical content across reruns, and an unchanged
-    node would not re-run its <script>."""
+    The call site must call this only once per genuine click-driven selection (see
+    `_sync_chart_click`, where `sp_scroll_pending` is set) -- firing on every rerun would yank
+    the page back up to the card on an unrelated edit, like typing in the edit form below it.
+    `token` is embedded in the emitted markup because Streamlit reuses a DOM node for identical
+    content across reruns, and an unchanged node would not re-run its <script>."""
     # json.dumps, not html.escape: the value lands inside a JS string literal, and HTML
     # entities are not decoded inside a <script> block, so html.escape would be both the
     # wrong escaper and no protection. json.dumps emits its own quotes.
@@ -198,6 +195,57 @@ def _scroll_to_project_card(token):
     }})();
     </script>
     """, unsafe_allow_javascript=True)
+
+
+def _sync_chart_click(event, project_names, tracker_key):
+    """Turn a chart's selection event into "select this project and scroll to its card".
+
+    Shared by the bubble chart and the all-projects timeline, each with its OWN `tracker_key`:
+    both charts keep reporting their selection on every later rerun, so one shared tracker would
+    see the two values take turns and re-sync on each run.
+
+    Acts only when this chart's raw click differs from last run -- so a persisted selection never
+    stomps a manual dropdown change, and never overrides the scroll the OTHER chart just asked
+    for. Plotly toggles a point OFF on a repeat click (confirmed empirically: an EMPTY
+    selection), which pops the tracker, so the next reselect counts as new again.
+
+    "No customdata" (the bubble chart's legend-only traces) reads as "no selection"."""
+    points = (event or {}).get("selection", {}).get("points", [])
+    first_point = points[0] if points else None
+    customdata = (first_point.get("customdata") if isinstance(first_point, dict) else None) or []
+    if not customdata:
+        st.session_state.pop(tracker_key, None)
+        return
+    # The trace is part of the identity: a timeline project is two overlapping bars.
+    raw_click = (first_point.get("curve_number"), str(customdata[0]).strip())
+    if raw_click == st.session_state.get(tracker_key):
+        return
+    st.session_state[tracker_key] = raw_click
+    clicked = raw_click[1]
+    if clicked in project_names:
+        st.session_state["selected_project_name"] = clicked
+        # One-shot scroll token, consumed where the card renders. Numbered so that two clicks in
+        # a row on the same project still emit different markup (see _scroll_to_project_card).
+        st.session_state["_sp_scroll_seq"] = st.session_state.get("_sp_scroll_seq", 0) + 1
+        st.session_state["sp_scroll_pending"] = f"{clicked}#{st.session_state['_sp_scroll_seq']}"
+
+
+def _release_other_chart(tracker_key, generation_key):
+    """`on_select` callback: a selection on one chart releases the OTHER chart's.
+
+    A chart left selected would treat the next click on that same point as Plotly's toggle-off,
+    so "bubble, timeline bar, same bubble again" did nothing on the third click. A chart's
+    selection can't be written from Python, so the other chart gets a new widget key instead,
+    which remounts it unselected. A callback because it runs before either chart is drawn."""
+    if st.session_state.pop(tracker_key, None) is not None:
+        st.session_state[generation_key] = st.session_state.get(generation_key, 0) + 1
+
+
+def _release_both_charts():
+    """`on_change` for the project dropdown: once another project is picked by hand, a click on
+    the bar or bubble still selected must count as a new click, not as Plotly's toggle-off."""
+    _release_other_chart("_last_raw_click", "_goals_chart_gen")
+    _release_other_chart("_last_raw_timeline_click", "_timeline_gen")
 
 
 def _span_label(start, due):
@@ -228,10 +276,13 @@ def _rerun(charts=False):
     """Redraw after a task edit.
 
     The checklist lives in an st.fragment, so by default only the checklist is redrawn --
-    the three Plotly charts on this page are left alone, which is what made editing feel
-    slow (every tick or keystroke re-rendered all of them in the browser). Edits that
-    genuinely change the charts (a date, a done flag, a deletion) pass charts=True to
-    redraw the whole page instead."""
+    the page's seven Plotly charts are left alone, which is what made editing feel slow
+    (every tick or keystroke re-rendered them all in the browser). Edits that change
+    something outside the checklist pass charts=True to redraw the whole page instead: a
+    date, a done flag, a deletion, a text edit on a DATED task (start or finish), and any
+    change to how many top-level tasks a project on the timeline has (see _on_timeline).
+    Task text is also drawn by the "Coming up" / "Behind" panel and both timelines, all of
+    which skip undated tasks, so only an undated task's text edit can keep the cheap rerun."""
     if not charts:
         try:
             st.rerun(scope="fragment")
@@ -239,6 +290,13 @@ def _rerun(charts=False):
             # Only legal during a fragment rerun; on a full page run redraw everything.
             pass
     st.rerun()
+
+
+def _on_timeline(tasks):
+    """Whether this project has a bar on the all-projects timeline, i.e. any dated task. That
+    bar's label, fill and status count TOP-LEVEL tasks, dated or not, so adding one, or moving
+    one in or out of the top level, changes it."""
+    return any(kd.task_span(t) != (None, None) for t in tasks)
 
 
 def render_task_row(all_tasks, project_name, task, structure=False):
@@ -300,7 +358,8 @@ def render_task_row(all_tasks, project_name, task, structure=False):
         _save_tasks(all_tasks)
         # Rerun so a top-level task's new text immediately becomes its section heading --
         # without this the heading kept showing the previous text (or "(untitled task)").
-        _rerun()
+        # A dated task's text is also on the panel and timelines (see _rerun).
+        _rerun(charts=kd.task_span(task) != (None, None))
 
     start = _clearable_date(
         cols["start"], "Planned start", start_date, f"start_{task['id']}", label_visibility="collapsed",
@@ -356,11 +415,7 @@ def render_task_row(all_tasks, project_name, task, structure=False):
         return
 
     if cols["add"].button("➕", key=f"add_{task['id']}", help="Add a sub-task below this one"):
-        idx = _task_index(tasks, task["id"])
-        level = task["level"]
-        end = idx + 1
-        while end < len(tasks) and tasks[end]["level"] > level:
-            end += 1
+        end = kd.subtree_end(tasks, _task_index(tasks, task["id"]))
         tasks.insert(end, kd.new_task(level=min(task["level"] + 1, MAX_TASK_LEVEL)))
         _save_tasks(all_tasks)
         _rerun()
@@ -368,21 +423,30 @@ def render_task_row(all_tasks, project_name, task, structure=False):
     if cols["out"].button("⬅", key=f"out_{task['id']}", help="Outdent", disabled=task["level"] == 0):
         task["level"] = max(task["level"] - 1, 0)
         _save_tasks(all_tasks)
-        _rerun()
+        _rerun(charts=task["level"] == 0 and _on_timeline(tasks))
 
     idx = _task_index(tasks, task["id"])
     can_indent = idx > 0 and task["level"] < min(tasks[idx - 1]["level"] + 1, MAX_TASK_LEVEL)
     if cols["in"].button("➡", key=f"in_{task['id']}", help="Indent", disabled=not can_indent):
         task["level"] += 1
         _save_tasks(all_tasks)
-        _rerun()
+        _rerun(charts=task["level"] == 1 and _on_timeline(tasks))
 
     if cols["del"].button("🗑️", key=f"del_{task['id']}", help="Delete (and any sub-tasks)"):
-        level = task["level"]
-        end = idx + 1
-        while end < len(tasks) and tasks[end]["level"] > level:
-            end += 1
+        end = kd.subtree_end(tasks, idx)
+        gone = tasks[idx:end]
         del tasks[idx:end]
+        # Drop the widget state these rows left in session_state, for every row in the slice
+        # (the sub-tree goes with the clicked task). The "_src" shadows are plain keys, which
+        # Streamlit never culls, so they'd otherwise linger for the rest of the session.
+        for t in gone:
+            # "section_" is the section expander's key (render_tasks). It puts nothing in
+            # session_state today (no on_change), so this only matters if that ever changes.
+            for field in ("done", "text", "section"):
+                st.session_state.pop(f"{field}_{t['id']}", None)
+            for field in ("start", "due", "doneon"):
+                st.session_state.pop(f"{field}_{t['id']}", None)
+                st.session_state.pop(f"{field}_{t['id']}_src", None)
         _save_tasks(all_tasks)
         _rerun(charts=True)
 
@@ -402,7 +466,9 @@ def render_tasks(project_name):
                 "if it's open there, and it'll catch up next time this page loads. Nothing "
                 "is lost: the checklists themselves are safely saved.", icon="📄")
     all_tasks = kcache.load_project_tasks()
-    tasks = all_tasks.setdefault(project_name, [])
+    # .get, not setdefault: merely viewing a project with no checklist must not insert an
+    # empty entry that the next save would write to the JSON (and the Excel mirror).
+    tasks = all_tasks.get(project_name, [])
 
     done_count = sum(1 for t in tasks if t.get("done"))
     pred = kd.predicted_end(tasks)
@@ -416,9 +482,9 @@ def render_tasks(project_name):
     if not READONLY:
         add_col, mode_col = st.columns([1, 1.4])
         if add_col.button("➕ Add task", key=f"add_top_{project_name}"):
-            tasks.append(kd.new_task(level=0))
+            all_tasks.setdefault(project_name, []).append(kd.new_task(level=0))
             _save_tasks(all_tasks)
-            _rerun()
+            _rerun(charts=_on_timeline(tasks))
         structure = mode_col.toggle(
             "Rearrange", key=f"structure_{project_name}", persist_state="session",
             help="Show the add / indent / outdent / delete buttons on each row. Off by "
@@ -457,7 +523,10 @@ def render_tasks(project_name):
         # default too keeps one consistent rule rather than a second state to learn. (This is
         # a visual-clutter fix, not a render-cost one -- st.expander's content still mounts
         # even while collapsed.)
-        with st.expander(label, expanded=False):
+        # key= on the head task's id, because the label is that task's own text and done mark:
+        # without a key the label IS the expander's identity, so editing either one drew a
+        # new, collapsed expander and the section shut under the edit.
+        with st.expander(label, expanded=False, key=f"section_{head['id']}"):
             for t in section:
                 render_task_row(all_tasks, project_name, t, structure=structure)
 
@@ -489,7 +558,7 @@ def render_goal_editor(goals_df, row, project_names):
         st.session_state[toggle_key] = False
 
     # A toggle, not an expander: a collapsed expander still mounts every widget inside it in
-    # the browser, and this form is eleven of them (four sliders included). Off by default it
+    # the browser, and this form is nineteen of them (four sliders included). Off by default it
     # costs nothing to draw.
     if not st.toggle("✏️ Edit this project", key=toggle_key):
         return
@@ -515,7 +584,8 @@ def render_goal_editor(goals_df, row, project_names):
                 key=f"gfield_{old_name}", accept_new_options=True,
                 placeholder="e.g. Multiomics, Outreach, Project Management",
                 help="Domain tag for this project -- grows from whatever gets typed here, no "
-                     "fixed list. Also groups and colours the bubble chart below.",
+                     "fixed list. Also groups and colours the bubble chart above when that is "
+                     "set to colour by Field.",
             )
 
             def _text(label, col, height=None):
@@ -620,7 +690,7 @@ def render_goal_editor(goals_df, row, project_names):
                 others = [n for n in project_names if n != old_name]
                 if not clean_name:
                     st.error("Project name can't be empty.")
-                elif clean_name in others:
+                elif clean_name != old_name and kd.name_taken(clean_name, others):
                     st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
                 else:
                     edited = goals_df[kd.GOALS_EDIT_COLS].copy()
@@ -637,14 +707,18 @@ def render_goal_editor(goals_df, row, project_names):
                     # writing a blank Completed, which `_finished` on the next load would read
                     # right back as "not finished" even though the checkbox says otherwise.
                     edited.loc[mask, "Completed"] = (
-                        (completed_on or dt.date.today()).isoformat() if finished else ""
+                        (completed_on or dt.date.today()).isoformat() if finished
+                        else kd.unreadable_goal_date(row.get("Completed"))
                     )
                     edited.loc[mask, "Status"] = status
                     edited.loc[mask, "Why deprecated"] = why_deprecated if status == "Deprecated" else ""
                     edited.loc[mask, "Delivered"] = delivered
                     edited.loc[mask, "Delivered to"] = delivered_to
                     edited.loc[mask, "Active"] = active
-                    edited.loc[mask, "Last Updated"] = last_updated.isoformat() if last_updated else ""
+                    edited.loc[mask, "Last Updated"] = (
+                        last_updated.isoformat() if last_updated
+                        else kd.unreadable_goal_date(row.get("Last Updated"))
+                    )
                     for col, value in stars.items():
                         edited.loc[mask, col] = value
                     try:
@@ -663,8 +737,8 @@ def render_goal_editor(goals_df, row, project_names):
                                 st.session_state["gains_rename_warning"] = (
                                     f"Ratings saved, but couldn't rename \"{old_name}\" to "
                                     f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
-                                    "locked by OneDrive). Close it, then re-save this project's "
-                                    "name once more so its gains-store row follows."
+                                    "locked by OneDrive). Close it, then change the name by hand in "
+                                    "the Project column of its Overview sheet."
                                 )
                             st.session_state["_renamed_to"] = clean_name
                         # The ratings grid below caches its own edits against the old values.
@@ -690,15 +764,26 @@ def render_goal_editor(goals_df, row, project_names):
 
 ks.header("Special Projects",
           "Goal ratings, per-project task checklists, and predicted timelines")
-page_nav([("What's next", "whats-next"), ("Goals chart", "goals-chart"),
-          ("Project card", "project-card"), ("Timeline", "timeline"),
-          ("All projects", "timeline-all"), ("All ratings", "all-ratings"),
-          ("Hours by special project", "hours-by-special-project"),
-          ("By type, field & collaboration", "by-type-and-field")])
-# --- Overview: headline numbers + breakdown charts ------------------------------------------
-# Same shape as the Tools page's own overview (3_Tools.py) -- a quick headcount before the
-# actionable "what's next" panel and the goals chart below.
-anchor("special-projects-overview")
+# The one definition of the jump links. The flag marks a link whose section is only drawn when
+# the ratings sheet has rows (the `else:` further down), so an empty sheet leaves it out rather
+# than advertising a target that isn't on the page. Written into this slot now so the nav stays
+# at the top of the page; the slot is filled once goals_df is known, below.
+PAGE_NAV = [
+    ("What's next", "whats-next", False),
+    ("Goals chart", "goals-chart", True),
+    ("Project card", "project-card", True),
+    ("Timeline", "timeline", True),
+    ("All projects", "timeline-all", True),
+    ("All ratings", "all-ratings", True),
+    ("Hours by special project", "hours-by-special-project", True),
+    ("By type, field & collaboration", "by-type-and-field", True),
+]
+nav_slot = st.container()
+
+# --- Overview: headline numbers --------------------------------------------------------------
+# Same tiles as the Tools page's own overview (3_Tools.py) -- a quick headcount before the
+# actionable "what's next" panel and the goals chart below. The breakdown charts that sit with
+# them there are this page's last section instead.
 # One by-name join against the gains store's Overview sheet, built once and reused everywhere
 # this page shows "Collaboration level" -- how a project's work was split WITHIN THE ADA TEAM
 # (your own share vs. a colleague's), never about an external facility/collaborator -- (the
@@ -730,11 +815,14 @@ if len(_overview_goals_df):
     m3.metric("Started", _sp_started)
 
 # --- What's next / what's late, across every special project -------------------------------
-# Leads the page: this is the one actionable, time-sensitive panel here, so it comes before
-# the overview chart and project drill-down rather than being buried under them.
+# First after the headline numbers: this is the one actionable, time-sensitive panel here, so it comes before
+# the goals chart and project drill-down rather than being buried under them. Finished projects
+# are left out, as in the Planner's own missed-tasks warning, and so is a checklist whose
+# project is no longer on the sheet, since there is no card to open it from.
 anchor("whats-next")
 sched_tasks = kcache.load_project_tasks()
-upcoming, overdue = kd.task_schedule(sched_tasks, within_days=60)
+upcoming, overdue = kd.task_schedule(
+    kd.open_project_tasks(sched_tasks, _overview_goals_df), within_days=60)
 
 
 def render_schedule(entries, empty_text, late):
@@ -813,9 +901,14 @@ if goals_deleted_warning:
         "Removed from Special_Projects_Ratings.xlsx: " + ", ".join(goals_deleted_warning)
         + ". Their gains-store row(s), if any, were left exactly as they were -- deleting a "
         "project here doesn't touch gains.xlsx one way or the other. Go to **Gains & Outputs** "
-        "if you want to decide what happens to that history.",
+        "if you want to decide what happens to that history. Any task checklist was kept too: it "
+        "is hidden while no project has that name, and comes back if one is added again.",
         icon="⚠️",
     )
+
+with nav_slot:
+    page_nav([(label, aid) for label, aid, needs_rows in PAGE_NAV
+              if len(goals_df) or not needs_rows])
 
 if not len(goals_df):
     st.info("Special_Projects_Ratings.xlsx has no rows yet.")
@@ -827,7 +920,9 @@ else:
     )
     fig = kc.fig_goals_at_a_glance(goals_df, color_by=color_by)
     event = st.plotly_chart(
-        fig, key="goals_chart", on_select="rerun", selection_mode="points", width="stretch",
+        fig, key=f"goals_chart_{st.session_state.get('_goals_chart_gen', 0)}",
+        on_select=partial(_release_other_chart, "_last_raw_timeline_click", "_timeline_gen"),
+        selection_mode="points", width="stretch",
         alt="Clickable bubble chart of every special project: x is Development effort, y is "
             "Impact, bubble size is Visibility, and colour groups projects by Type or Field. "
             "Bubble opacity shows how the work was split within the ADA team -- full for mostly "
@@ -836,15 +931,6 @@ else:
     )
     quadrant_key()
 
-    points = (event or {}).get("selection", {}).get("points", [])
-    # Guarded like kc.calendar_selection: only the per-project bubble trace (and the done-glyph
-    # text trace, same shape) carries customdata -- the two legend-only traces ("✓ Finished",
-    # "Minor ADA contribution (lighter)") have no customdata key at all, since their x/y are
-    # [None]. Nothing here suggests either is actually selectable via a click today, but nothing
-    # guaranteed it either, so this reads "no customdata" as "no selection" rather than crashing.
-    first_point = points[0] if points else None
-    customdata = (first_point.get("customdata") if isinstance(first_point, dict) else None) or []
-    clicked_project = customdata[0] if customdata else None
     project_names = sorted(goals_df["Project"].astype(str).str.strip().unique())
 
     # A rename from the edit panel below can't set the selectbox's own session key directly
@@ -862,38 +948,12 @@ else:
     open_project = st.session_state.pop("sp_open_project", None)
     if open_project in project_names:
         st.session_state["selected_project_name"] = open_project
-        # Same one-shot scroll a bubble click gets (see where sp_scroll_pending is set
-        # alongside _last_raw_click below) -- landing on this page with the right project
+        # Same one-shot scroll a bubble click gets (see _sync_chart_click, where
+        # sp_scroll_pending is set) -- landing on this page with the right project
         # picked but the card itself still below the fold reads as "it didn't really work".
         st.session_state["sp_scroll_pending"] = open_project
 
-    # A bubble click's selection state persists across every later rerun (not just the one
-    # right after the click), so only push it into the dropdown when the RAW click value has
-    # actually changed since the last run -- otherwise it would keep stomping a manual dropdown
-    # change made afterwards. Tracked separately from whether we actually synced: Plotly's
-    # click-to-select toggles a point OFF on a repeat click of the same bubble (confirmed
-    # empirically: a second identical click reports an EMPTY selection) before a third click can
-    # reselect it, so a re-click always passes through None in between -- popping the raw-value
-    # tracker on that None means the THIRD click (reselecting the same project the dropdown was
-    # since manually moved away from) is correctly seen as new again and re-syncs the dropdown,
-    # rather than comparing equal to a stale "last synced" value from before the manual change.
-    last_raw_click = st.session_state.get("_last_raw_click")
-    if clicked_project is not None:
-        clicked_clean = str(clicked_project).strip()
-        if clicked_clean in project_names:
-            # One-shot scroll-to-card token: fired on every ACTUAL click-driven selection
-            # Plotly reports, deliberately NOT gated on "!= last_raw_click" like the dropdown
-            # write just below -- Plotly's click-to-select toggles a point OFF on a repeat
-            # click of the same bubble (confirmed empirically: a second identical click
-            # reports an EMPTY selection), so a THIRD click reselecting the same point still
-            # needs to scroll even though nothing about the raw-click tracking changed the
-            # dropdown. Consumed where the card itself renders, below.
-            st.session_state["sp_scroll_pending"] = clicked_clean
-            if clicked_clean != last_raw_click:
-                st.session_state["selected_project_name"] = clicked_clean
-        st.session_state["_last_raw_click"] = clicked_project
-    else:
-        st.session_state.pop("_last_raw_click", None)
+    _sync_chart_click(event, project_names, "_last_raw_click")
 
     st.subheader("All special projects", anchor="timeline-all")
     # Pin the axis to the whole reporting year so projects sit on a stable calendar rather
@@ -907,18 +967,24 @@ else:
     year_range = (periods[0]["start"], periods[0]["end"]) if periods else None
     st.caption(
         "Each project from the month its first planned task falls in to the month it should "
-        "finish, labelled with tasks done; hover a bar for its tasks. "
+        "finish, labelled with top-level tasks done (the checklist below counts sub-tasks too); "
+        "hover a bar for its top-level tasks, click it to open its card. "
         + (f"The axis covers the full {periods[0]['label']} reporting year, extended to the "
            "last planned month when a project runs past it. " if periods else "")
         + "Projects without planned dates don't appear — add dates to a project's tasks to place it here."
     )
-    st.plotly_chart(
+    timeline_event = st.plotly_chart(
         kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range),
-        width="stretch", key="chart_all_timelines",
-        alt="Horizontal timeline bar for every special project, spanning its first planned task "
-            "to its predicted finish, with a progress fill for the share of tasks done and a "
-            "colour for whether it's complete, on track, or overdue.",
+        width="stretch", key=f"chart_all_timelines_{st.session_state.get('_timeline_gen', 0)}",
+        on_select=partial(_release_other_chart, "_last_raw_click", "_goals_chart_gen"),
+        selection_mode="points",
+        alt="Clickable horizontal timeline bar for every special project, spanning its first "
+            "planned task to its predicted finish, with a progress fill for the share of "
+            "top-level tasks done and a colour for whether it's complete, on track, or overdue. Click a bar to "
+            "select that project below.",
     )
+    # Read before the selectbox below exists, same as the bubble chart's click above.
+    _sync_chart_click(timeline_event, project_names, "_last_raw_timeline_click")
 
     st.subheader("Project card", anchor="project-card")
     default_name = st.session_state.get("selected_project_name", project_names[0])
@@ -926,9 +992,10 @@ else:
         default_name = project_names[0]
     selected_name = st.selectbox(
         "Select project", project_names, key="selected_project_name", persist_state="session",
+        on_change=_release_both_charts,
         **_seed("selected_project_name", index=project_names.index(default_name)),
     )
-    st.caption("Pick a project here, or click its bubble above -- either one updates the other.")
+    st.caption("Pick a project here, or click its bubble or timeline bar above.")
 
     row = goals_df.loc[goals_df["Project"].astype(str).str.strip() == selected_name].iloc[0]
 
@@ -938,9 +1005,8 @@ else:
     # previous round (explicitly asked for this time, not an oversight).
     with st.container(key="sp_project_card", border=True):
         render_card(row, kcache.load_project_tasks().get(selected_name, []), _collab_lookup)
-    # One-shot: only fires on a NEW bubble click (see where sp_scroll_pending is set
-    # alongside _last_raw_click above), never on a rerun from something else on the page,
-    # such as typing in the edit form below or a project-tasks edit.
+    # One-shot: only fires on a NEW chart click (see _sync_chart_click), never on a rerun from
+    # something else on the page, such as typing in the edit form below or a project-tasks edit.
     scroll_token = st.session_state.pop("sp_scroll_pending", None)
     if scroll_token:
         _scroll_to_project_card(scroll_token)
@@ -967,10 +1033,6 @@ else:
 
     st.subheader("All ratings", anchor="all-ratings")
     edit_df = goals_df[kd.GOALS_EDIT_COLS].copy()
-    # DateColumn needs a real date dtype, not the plain ISO text kd.load_goals stores "Last
-    # Updated" as (same text-column shape "Completed" uses) -- save_goals converts it straight
-    # back to ISO text on write, so this is a display-only conversion.
-    edit_df["Last Updated"] = pd.to_datetime(edit_df["Last Updated"], errors="coerce")
     # Collapsed by default: the editable grid is the heaviest thing on the page to draw, and
     # day-to-day editing now happens in the per-project pencil above.
     if st.toggle("Show the full ratings table (add or bulk-edit projects here)",
@@ -980,6 +1042,11 @@ else:
         else:
             st.caption("Edit any cell, or add a new row (only Project is required — blank star "
                        "ratings default to 1), then save.")
+            # DateColumn needs a real date dtype, not the plain ISO text kd.load_goals keeps
+            # these as. Display-only: save_goals writes ISO text back. Kept out of the read-only
+            # table above, which shows that text (and any non-date text) as it is.
+            for date_col in ("Completed", "Last Updated"):
+                edit_df[date_col] = pd.to_datetime(edit_df[date_col], errors="coerce")
             edited = st.data_editor(
                 edit_df, num_rows="dynamic", width="stretch", key="goals_editor",
                 column_config={
@@ -990,6 +1057,7 @@ else:
                     "Delivered to": st.column_config.TextColumn("Delivered to"),
                     "Why deprecated": st.column_config.TextColumn("Why deprecated"),
                     "Active": st.column_config.CheckboxColumn("Active", default=True),
+                    "Completed": st.column_config.DateColumn("Completed", format="DD/MM/YYYY"),
                     "Last Updated": st.column_config.DateColumn("Last Updated", format="DD/MM/YYYY"),
                 },
             )
@@ -1023,35 +1091,47 @@ else:
                     orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
                     if pos in orig_names.index and orig_names.loc[pos]
                 ]
-                try:
-                    kd.save_goals(edited)
-                except PermissionError:
-                    st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel (or "
-                             "locked by OneDrive). Close it and click Save again; your edits are "
-                             "still in the table above.")
+                name_problem = kd.grid_name_problem(orig_names, edited["Project"], renames)
+                if name_problem:
+                    st.error(name_problem)
                 else:
-                    for old, new in renames:
-                        try:
-                            kge.rename_development(old, new)
-                        except PermissionError:
-                            st.warning(f"Ratings saved, but couldn't rename \"{old}\" to \"{new}\" "
-                                       "in gains.xlsx -- it's open in Excel (or locked by "
-                                       "OneDrive). Rename it there by hand once it's closed.")
-                    for name in new_names:
-                        try:
-                            kge.add_development(name, "Special Project", "", "", "")
-                        except PermissionError:
-                            st.warning(f"Ratings saved, but couldn't add \"{name}\" to gains.xlsx "
-                                       "-- it's open in Excel (or locked by OneDrive). Add it from "
-                                       "the card's Reuse & lineage section once it's closed.")
-                    # Deleting a project here never touches gains.xlsx -- whether an orphaned
-                    # gains-store row should then be removed or kept as history is the user's call,
-                    # not a default to guess at (unlike a rename or a genuinely new row, both of
-                    # which have one obviously-right thing to do).
-                    if deleted_names:
-                        st.session_state["goals_deleted_warning"] = deleted_names
-                    st.success("Saved. Reloading...")
-                    st.rerun()
+                    try:
+                        kd.save_goals(kd.keep_unreadable_goal_dates(
+                            edited, goals_df, editor_state.get("edited_rows") or {}))
+                    except PermissionError:
+                        st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel (or "
+                                 "locked by OneDrive). Close it and click Save again; your edits are "
+                                 "still in the table above.")
+                    else:
+                        problems = []
+                        for old, new in renames:
+                            warning = kd.rename_project_tasks(old, new)
+                            if warning:
+                                st.session_state["tasks_save_warning"] = warning
+                            try:
+                                kge.rename_development(old, new)
+                            except PermissionError:
+                                problems.append(f"Ratings saved, but couldn't rename \"{old}\" to \"{new}\" "
+                                                "in gains.xlsx -- it's open in Excel (or locked by "
+                                                "OneDrive). Rename it there by hand once it's closed.")
+                        for name in new_names:
+                            try:
+                                kge.add_development(name, "Special Project", "", "", "")
+                            except PermissionError:
+                                problems.append(f"Ratings saved, but couldn't add \"{name}\" to gains.xlsx "
+                                                "-- it's open in Excel (or locked by OneDrive). Add it from "
+                                                "the Gains & Outputs page once it's closed.")
+                        if problems:
+                            # Parked, not drawn here: the rerun below would wipe it.
+                            st.session_state["gains_rename_warning"] = "\n\n".join(problems)
+                        # Deleting a project here never touches gains.xlsx -- whether an orphaned
+                        # gains-store row should then be removed or kept as history is the user's call,
+                        # not a default to guess at (unlike a rename or a genuinely new row, both of
+                        # which have one obviously-right thing to do).
+                        if deleted_names:
+                            st.session_state["goals_deleted_warning"] = deleted_names
+                        st.success("Saved. Reloading...")
+                        st.rerun()
 
     st.subheader("Hours by special project", anchor="hours-by-special-project")
     st.caption("Hours actually spent on each special project, from the personal time log's "
@@ -1068,7 +1148,8 @@ else:
     c1, c2, c3 = st.columns(3)
     with c1:
         st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Type"], "By type",
-                                            PALETTE[0], names=_overview_goals_df["Project"]),
+                                            PALETTE[0], names=_overview_goals_df["Project"],
+                                            noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by Type, each bar listing "
                              "which projects it covers on hover.")
@@ -1076,7 +1157,8 @@ else:
         # Field values are kept literal, not merged (e.g. "Multi-Omics" vs "MultiOmics" are
         # intentionally distinct tags, never merged on a guessed spelling match).
         st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Field"], "By field",
-                                            PALETTE[1], names=_overview_goals_df["Project"]),
+                                            PALETTE[1], names=_overview_goals_df["Project"],
+                                            noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by Field (domain tag), each "
                              "bar listing which projects it covers on hover.")
@@ -1089,7 +1171,8 @@ else:
         # it in with genuinely missing data.
         _collab_series = _overview_goals_df["_collab_level"].replace({"": "Mostly mine"})
         st.plotly_chart(kc.fig_tools_counts(_collab_series, "By collaboration (ADA team)",
-                                            PALETTE[2], names=_overview_goals_df["Project"]),
+                                            PALETTE[2], names=_overview_goals_df["Project"],
+                                            noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by how their work was split "
                              "within the ADA team -- mostly one person's own vs. collaborative "

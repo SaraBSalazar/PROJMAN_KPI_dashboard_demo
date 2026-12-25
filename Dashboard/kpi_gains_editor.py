@@ -107,9 +107,9 @@ def _parent_options(overview, tools_df, exclude_id):
 def _labels_for(tokens, options):
     """Pre-select the multiselect: the labels whose token is already in the cell. A token with
     no option at all (a project id since removed from the tracker, a typo from the Excel days)
-    is carried through as its own label so saving doesn't silently delete it -- except
-    st.multiselect requires every `default` to be a real option, so that fallback only works
-    for a token nothing below can resolve.
+    is carried through as its own label so saving doesn't silently delete it. st.multiselect
+    requires every `default` to be a real option, so _with_unresolved must have added those
+    labels to `options` first.
 
     A lineage-parent token can also be a STALE bare name: _parent_options only offers a tracked
     development under its id-based option (f"{name} · {id}"), never its bare name, the moment it
@@ -134,6 +134,12 @@ def _labels_for(tokens, options):
     ]
 
 
+def _with_unresolved(tokens, options):
+    """`options` plus each token none of them resolves, offered as its own label."""
+    return {**options, **{label: label for label in _labels_for(tokens, options)
+                          if label not in options}}
+
+
 def _own_default(widget_key, tokens, options):
     """`default=` for one of the two multiselects the copy button can seed -- the row's own
     saved tokens, unless that widget already holds a session_state value of its own.
@@ -151,10 +157,11 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
     ids and lineage parents are one column by design (kd._classify_lineage_token sorts them
     out on read), with the ids first so the cell still reads naturally in Excel.
 
-    "Came from (n)" is only touched when ids are actually listed. A handful of rows carry a
-    typed count with no ids ("built out of 1 project, we never wrote down which" -- a real
-    tracker collects a few of those), and clearing the list must not throw that
-    away -- it is real information this editor has no way to recover.
+    "Came from (n)" is only touched when ids are listed now or were before. A handful of rows
+    carry a typed count with no ids ("built out of 1 project, we never wrote down which" -- a
+    real tracker collects a few of those), and saving with an empty list must not throw that
+    away -- it is real information this editor has no way to recover. A count
+    that came WITH ids is cleared along with them.
 
     `collab_level`, when given (not None), also writes kd.GAIN_COLLAB_COL onto this
     development's OWN Overview row -- a graded tag that otherwise has nothing to do with Reuse,
@@ -171,7 +178,7 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
     # NaN), and writing text into one row of it is deprecated and will raise in a later
     # pandas. Both of these genuinely hold text -- "User projects served (n)" carries the
     # literal "Constant use" alongside numbers -- so cast up front rather than per write.
-    for col in ("Came from: user projects", "User projects served: list",
+    for col in ("Came from: user projects", "Came from (n)", "User projects served: list",
                  "User projects served (n)"):
         if col in reuse.columns:
             reuse[col] = reuse[col].astype(object)
@@ -181,10 +188,14 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
         kd.format_lineage_token(t, kd.LINEAGE_OUTPUT if t in output_tokens else kd.LINEAGE_EVOLVED)
         for t in parent_tokens
     ]
+    had_ids = any(kd._USER_PROJECT_ID_RE.match(t) for t in
+                  _split_tokens(reuse.loc[mask, "Came from: user projects"].iloc[0]))
     reuse.loc[mask, "Came from: user projects"] = ", ".join(project_ids + written_parents)
     reuse.loc[mask, "User projects served: list"] = ", ".join(serves_ids)
     if project_ids:
         reuse.loc[mask, "Came from (n)"] = len(project_ids)
+    elif had_ids:
+        reuse.loc[mask, "Came from (n)"] = ""
     reuse.loc[mask, "User projects served (n)"] = (
         "Constant use" if constant_use else (len(serves_ids) if serves_ids else "")
     )
@@ -293,7 +304,9 @@ def _save_delivered(name, delivered_to, tools_df, goals_df):
 
 
 def add_development(name, category, goal, status, output_level):
-    """Give a live tool / Special Project a row in the gains store, and return its new id.
+    """Give a live tool / Special Project a row in the gains store, and return its id. A name
+    that already has a row (a tool deleted from tools.xlsx, then added again) keeps that one:
+    cards find their row by name, so a second would be unreachable and counted twice.
 
     Adds the row to Overview, Gains and Reuse together -- all three are keyed by ID and the
     page joins across them, so a development present in one and missing from another is the
@@ -302,6 +315,9 @@ def add_development(name, category, goal, status, output_level):
     the grid is for. Value stays untouched -- most developments never get a price."""
     sheets = kd.load_gains_sheets()
     overview = sheets["Overview"]
+    existing = _dev_row(name, overview)
+    if existing is not None:
+        return existing["ID"]
     dev_id = kd.next_development_id(overview, category)
     sheets["Overview"] = pd.concat([overview, pd.DataFrame([{
         "ID": dev_id, "Category": category, "Goal": goal, "Project": name,
@@ -384,10 +400,8 @@ def render_reuse_editor(name, key_prefix, readonly=False):
         # render_goal_editor's own "Edit this project" toggle, which only ever wraps the
         # actual editable form and never a "nothing here yet" message.
         st.caption(f"**{name}** has no row in the gains store yet, so it doesn't appear on "
-                   "the Gains & Outputs page at all. Add one to start recording what it "
-                   "was built out of and what it delivers.")
-        st.caption("You can also add it from the Gains & Outputs page, where you can tick "
-                   "its gains at the same time.")
+                   "the Gains & Outputs page's charts. Add it from that page to start "
+                   "recording what it was built out of and what it delivers.")
         return
 
     dev_id = row["ID"]
@@ -412,6 +426,9 @@ def render_reuse_editor(name, key_prefix, readonly=False):
     # instantiation -- on the very next run the save's rerun produces.
     if st.session_state.pop(f"_close_{toggle_key}", False):
         st.session_state[toggle_key] = False
+    save_warning = st.session_state.pop(f"_reuse_warning_{wkey}", None)
+    if save_warning:
+        st.warning(save_warning, icon="⚠️")
 
     # A toggle, not an expander -- matches render_goal_editor's own "✏️ Edit this project"
     # control, one consistent "open an editable section" idiom on this card instead of two
@@ -433,6 +450,8 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                             if not kd._USER_PROJECT_ID_RE.match(t))
     from_parents = list(parent_relations)
     already_output = [t for t, rel in parent_relations.items() if rel == kd.LINEAGE_OUTPUT]
+    project_opts = _with_unresolved(from_projects + serves, project_opts)
+    parent_opts = _with_unresolved(from_parents, parent_opts)
 
     # --- "Copy the parent's facts" (the button itself lives inside the form, below) ----
     # Streamlit refuses any write to a widget's own session_state key once that widget has
@@ -558,7 +577,8 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                                                         "from_whom": from_whom}
                     else:
                         st.session_state.pop(carry_key, None)
-                st.rerun()
+                    # Only here: a rerun after either message above would wipe it.
+                    st.rerun()
         if saved:
             try:
                 _save_reuse(
@@ -573,21 +593,25 @@ def render_reuse_editor(name, key_prefix, readonly=False):
             except PermissionError:
                 st.error(_LOCKED_MSG)
             else:
-                note = ""
+                note, problem = "", ""
                 if carry:
                     try:
                         written = _save_delivered(name, carry["delivered_to"],
                                                   tools_df, goals_df)
                     except PermissionError:
-                        note = (" Couldn't copy over Delivered, though — tools.xlsx / "
-                                "Special_Projects_Ratings.xlsx is open in Excel (or locked "
-                                "by OneDrive). Close it and click \"Copy the parent's "
-                                "facts\" again.")
+                        problem = ("tools.xlsx / Special_Projects_Ratings.xlsx is open in "
+                                   "Excel (or locked by OneDrive). Close it and click \"Copy "
+                                   "the parent's facts\" again.")
                     else:
-                        note = (f" Marked Delivered in {written}, from {carry['from_whom']}."
-                                if written else
-                                f" Couldn't copy over Delivered — \"{name}\" has no row "
-                                "in tools.xlsx or Special_Projects_Ratings.xlsx.")
+                        if written:
+                            note = f" Marked Delivered in {written}, from {carry['from_whom']}."
+                        else:
+                            problem = (f"\"{name}\" has no row in tools.xlsx or "
+                                       "Special_Projects_Ratings.xlsx.")
+                if problem:
+                    # Shown on the next run, above the toggle: the rerun below wipes this one.
+                    st.session_state[f"_reuse_warning_{wkey}"] = (
+                        f"Reuse & lineage saved, but couldn't copy over Delivered — {problem}")
                 st.session_state.pop(carry_key, None)
                 st.success(f"Saved to gains.xlsx.{note} Reloading...")
                 # Close the panel so a successful save is unambiguous -- same shape as

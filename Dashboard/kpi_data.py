@@ -912,8 +912,10 @@ def _normalize_task_keys(all_tasks):
     trailing space ("Dataset Browser ") used to be stored verbatim, so trimming the
     name later left its tasks stranded under a key nothing looked up any more -- the tasks
     appeared to vanish. Everything is keyed by the stripped name now; this folds any older
-    stranded entries back in (richer list first) and drops the empty placeholder rows a
-    merge would otherwise leave behind."""
+    stranded entries back in (merged in the file's own order) and drops the empty placeholder rows a
+    merge would otherwise leave behind. A project left with no tasks at all is dropped
+    entirely, so an empty checklist is never stored or mirrored to an empty sheet -- on
+    every load and save, including any already sitting in the file."""
     merged = {}
     for name, tasks in all_tasks.items():
         key = str(name).strip()
@@ -924,7 +926,7 @@ def _normalize_task_keys(all_tasks):
             merged[key] = combined
         else:
             merged[key] = list(tasks)
-    return merged
+    return {name: tasks for name, tasks in merged.items() if tasks}
 
 
 def load_project_tasks():
@@ -1064,6 +1066,23 @@ def task_schedule(all_tasks, today=None, within_days=None):
     return upcoming, overdue
 
 
+def open_project_tasks(all_tasks, goals_df):
+    """`all_tasks` cut down to the projects still being worked on: on the ratings sheet, and
+    not finished. Deleting a project keeps its checklist, and finishing one leaves any unticked
+    task behind, so neither says there is work due."""
+    open_names = {str(p).strip() for p, finished in zip(goals_df["Project"], goals_df["_finished"])
+                  if not finished}
+    return {name: tasks for name, tasks in all_tasks.items() if name in open_names}
+
+
+def subtree_end(tasks, idx):
+    """The index just past `tasks[idx]` and everything nested under it."""
+    end = idx + 1
+    while end < len(tasks) and tasks[end]["level"] > tasks[idx]["level"]:
+        end += 1
+    return end
+
+
 def predicted_end(tasks):
     """Predicted completion date for a project: the latest planned date among its not-done
     tasks (if none are dated, the latest planned date overall; None if no task has one)."""
@@ -1122,6 +1141,69 @@ def export_tasks_to_excel(all_tasks):
     wb.save(TASKS_XLSX_PATH)
 
 
+def _goal_date(value):
+    """One "Completed"/"Last Updated" cell -> a datetime.date, or None if blank/unreadable.
+    Always one cell at a time, through parse_stamp -- see there for how text is read."""
+    parsed = parse_stamp(value)
+    return None if pd.isna(parsed) else parsed.date()
+
+
+def unreadable_goal_date(value):
+    """The text of a "Completed"/"Last Updated" cell that isn't a date ("TBD", a typo), or ""
+    if the cell is blank or readable. Every save rewrites the whole sheet, so this is what
+    keeps such a cell from being erased by a save that was about something else."""
+    return _clean_text(value) if _goal_date(value) is None else ""
+
+
+def _goal_date_text(value):
+    """A date cell as stored: ISO when readable, otherwise its own text unchanged."""
+    parsed = _goal_date(value)
+    return parsed.isoformat() if parsed else unreadable_goal_date(value)
+
+
+def keep_unreadable_goal_dates(edited_df, goals_df, edited_rows):
+    """Put unreadable date text back into the ratings grid's output before it is saved. The
+    grid's DateColumns can only show such a cell as blank, so it comes back blank whether or
+    not anyone touched it; `edited_rows` (the grid's own state) says which cells were."""
+    out = edited_df.copy()
+    for col in ("Completed", "Last Updated"):
+        out[col] = out[col].astype(object)
+        for idx, value in goals_df[col].items():
+            text = unreadable_goal_date(value)
+            if text and idx in out.index and col not in edited_rows.get(idx, {}):
+                out.at[idx, col] = text
+    return out
+
+
+def name_taken(name, others):
+    """Whether `name` matches one of `others` the way checklists and gains.xlsx rows are found:
+    ignoring case and surrounding spaces. Same test grid_name_problem uses for the grids."""
+    return _norm_name(name) in {_norm_name(o) for o in others}
+
+
+def grid_name_problem(orig_names, edited_names, renames):
+    """Why a bulk grid's names can't be saved, as a message, or None if they can.
+
+    Task checklists and gains.xlsx rows follow a name, so two rows can't share one, and a row
+    can't take a name another row held before this save: applied one at a time, a swap or a
+    chain of `renames` [(old, new), ...] would merge the two rows' checklists."""
+    counts = {}
+    for name in map(_clean_text, edited_names):
+        if name:
+            counts.setdefault(_norm_name(name), []).append(name)
+    repeated = [names[0] for names in counts.values() if len(names) > 1]
+    if repeated:
+        return ("Not saved: more than one row is called " + ", ".join(f'"{n}"' for n in repeated)
+                + ". Give each row its own name, then save again.")
+    before = {_norm_name(n) for n in orig_names}
+    taken = [new for old, new in renames
+             if _norm_name(new) != _norm_name(old) and _norm_name(new) in before]
+    if taken:
+        return ("Not saved: " + ", ".join(f'"{n}"' for n in taken) + " was still another row's "
+                "name at the last save. Rename or delete that row and save, then reuse the name.")
+    return None
+
+
 def load_goals():
     goals_df = pd.read_excel(GOALS_PATH, sheet_name="Special Projects Ratings")
 
@@ -1133,7 +1215,7 @@ def load_goals():
     # stray trailing space in the sheet would file them under a name nothing looks up.
     goals_df["Project"] = goals_df["Project"].astype(str).str.strip()
     for col in ["Development", "Impact", "Maintenance", "Visibility"]:
-        goals_df[col] = pd.to_numeric(goals_df[col], errors="coerce").fillna(1).clip(lower=1)
+        goals_df[col] = pd.to_numeric(goals_df[col], errors="coerce").fillna(1).clip(lower=1, upper=5)
     goals_df = goals_df.reset_index(drop=True)
 
     # "Active" predates no sheet the way "Completed" once did, but gets the same one-time
@@ -1173,17 +1255,15 @@ def load_goals():
     goals_df["Delivered"] = goals_df["Delivered"].fillna(False).astype(bool)
 
     # Completion stamp: a project counts as finished once "Completed" holds a date.
-    completed = pd.to_datetime(goals_df["Completed"], errors="coerce")
-    goals_df["_completed"] = [d.date() if pd.notna(d) else None for d in completed]
+    goals_df["_completed"] = [_goal_date(v) for v in goals_df["Completed"]]
     goals_df["_finished"] = [d is not None for d in goals_df["_completed"]]
     # Keep the source column as plain text, so an editor writing "" back into it (to unmark
     # a project) isn't fighting a datetime64 column.
-    goals_df["Completed"] = [d.isoformat() if d else "" for d in goals_df["_completed"]]
+    goals_df["Completed"] = [_goal_date_text(v) for v in goals_df["Completed"]]
 
     # "Last Updated" is a plain date stamp, no derived state attached -- same text-column
     # shape as "Completed" above, just without a "_finished"-style flag riding on it.
-    last_updated = pd.to_datetime(goals_df["Last Updated"], errors="coerce")
-    goals_df["Last Updated"] = [d.date().isoformat() if pd.notna(d) else "" for d in last_updated]
+    goals_df["Last Updated"] = [_goal_date_text(v) for v in goals_df["Last Updated"]]
 
     # Colour/legend grouping (by Field, or by Type -- caller's choice) is computed inside
     # fig_goals_at_a_glance itself, not here: baking both sets of grouping columns into every
@@ -1220,7 +1300,7 @@ def save_goals(edited_df):
     """Overwrite the (only) sheet in Special_Projects_Ratings.xlsx with `edited_df`,
     restricted to the real source columns (drops any derived _x/_y/etc. columns
     a caller might still be carrying). Rows without a project name are dropped and blank
-    star ratings default to 1 so a freshly added row can't leave NaNs that break the
+    star ratings default to 1 (all clamped to 1-5) so a freshly added row can't leave NaNs that break the
     bubble chart on the next load."""
     cols = [c for c in GOALS_EDIT_COLS if c in edited_df.columns]
     out = edited_df[cols].copy()
@@ -1228,15 +1308,13 @@ def save_goals(edited_df):
     out = out[out["Project"].replace({"nan": "", "None": ""}) != ""]
     for col in GOALS_RATING_COLS:
         if col in out.columns:
-            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(1).clip(lower=1).astype(int)
+            out[col] = pd.to_numeric(out[col], errors="coerce").fillna(1).clip(lower=1, upper=5).astype(int)
     for date_col in ("Completed", "Last Updated"):
         if date_col in out.columns:
             # Always written back as a plain ISO date (or blank), whatever the caller passed --
-            # a Timestamp, a date, a typed-in string in the ratings grid.
-            out[date_col] = [
-                d.date().isoformat() if pd.notna(d) else ""
-                for d in pd.to_datetime(out[date_col], errors="coerce")
-            ]
+            # a Timestamp, a date, a typed-in string in the ratings grid. Text that isn't a
+            # date is written back as it was, not blanked.
+            out[date_col] = [_goal_date_text(v) for v in out[date_col]]
     out.to_excel(GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
 
 
@@ -1460,7 +1538,7 @@ GAIN_ADA_OUTPUT_LEVELS = frozenset({"Internal ADA", "Internal Worker"})
 # Projects/Tools cards) and render_audience_editor's batch grid (Gains & Outputs page) -- see
 # kpi_gains_editor.py. Also surfaced read-only on the Special Projects card, the "Goals at a
 # glance" bubble chart (opacity, a 3-tier gradient -- see fig_goals_at_a_glance), and the
-# "By type & field" breakdown section -- see collaboration_level_by_name below for the by-name
+# "By type, field & collaboration" breakdown section -- see collaboration_level_by_name below for the by-name
 # join all three read through.
 GAIN_COLLAB_COL = "Collaboration level"
 GAIN_COLLAB_LEVELS = ["", "Collaborative", "Minor contribution from me"]
@@ -4603,6 +4681,24 @@ def iso_stamp(ts):
     return pd.Timestamp(ts).strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def parse_stamp(value):
+    """One stored date or date-time -> a Timestamp, or NaT if blank/unreadable.
+
+    Year-first text (ISO, what the app writes) is read as year-month-day; anything else, a
+    hand edit or an Excel re-save, is day-first, as the pages display dates. The two need
+    separate calls because dayfirst=True reads "2026-03-01" as 3 January. Use this rather
+    than a bare pd.Timestamp() on stored text, which reads "03/04/2026" as 4 March."""
+    if pd.isna(value):
+        return pd.NaT
+    day_first = isinstance(value, str) and not re.match(r"\s*\d{4}\D", value)
+    parsed = pd.to_datetime(value, errors="coerce", dayfirst=day_first)
+    if not pd.isna(parsed) and parsed.tzinfo is not None:
+        # The store holds naive local time, and one aware value among naive ones leaves a
+        # column pandas can't do date arithmetic on.
+        parsed = pd.Timestamp(parsed.to_pydatetime().astimezone().replace(tzinfo=None))
+    return parsed
+
+
 def new_entry_id():
     return f"te_{uuid.uuid4().hex[:12]}"
 
@@ -4611,8 +4707,9 @@ def load_time_entries():
     """Read time_entries.csv -> a frame with TIME_ENTRY_COLS plus the derived `start_dt`,
     `end_dt`, `running`, `hours`, `date` and `week_start` (that day's Monday), sorted
     oldest-first. A missing file is an empty tracker, not an error -- the page has to work
-    on the day it is first opened -- and a row with no parseable start is dropped, since
-    there is nothing a timeline could do with it."""
+    on the day it is first opened -- and a row with no parseable start is left out, since
+    there is nothing a timeline could do with it. It stays in the file: see
+    unreadable_time_entries."""
     if TIME_ENTRIES_PATH.exists():
         raw = pd.read_csv(TIME_ENTRIES_PATH, sep=";", encoding="utf-8-sig", dtype=str)
     else:
@@ -4624,8 +4721,9 @@ def load_time_entries():
     for col in TIME_ENTRY_COLS:
         df[col] = df[col].fillna("").astype(str).str.strip()
 
-    df["start_dt"] = pd.to_datetime(df["start"], errors="coerce")
-    df["end_dt"] = pd.to_datetime(df["end"], errors="coerce")
+    # Not a column-wide pd.to_datetime, which can't read a row written unlike the first one.
+    df["start_dt"] = _parse_stamps(df, "start")
+    df["end_dt"] = _parse_stamps(df, "end")
     df = df[df["start_dt"].notna()].copy()
 
     # A blank end means "still running", which is a state, not a duration -- it contributes
@@ -4641,14 +4739,39 @@ def load_time_entries():
     return df.sort_values("start_dt", kind="stable").reset_index(drop=True)
 
 
+def unreadable_time_entries():
+    """The rows of time_entries.csv whose start can't be read, as the file holds them.
+
+    load_time_entries leaves these out, so no page can edit or delete them; save_time_entries
+    carries them over and the Time Tracker names them. Entirely blank lines don't count."""
+    if not TIME_ENTRIES_PATH.exists():
+        return pd.DataFrame(columns=TIME_ENTRY_COLS)
+    raw = pd.read_csv(TIME_ENTRIES_PATH, sep=";", encoding="utf-8-sig", dtype=str,
+                      keep_default_na=False)
+    raw = raw.reindex(columns=TIME_ENTRY_COLS, fill_value="").fillna("")
+    stripped = raw.apply(lambda col: col.str.strip())
+    blank = (stripped == "").all(axis=1)
+    return raw[_parse_stamps(stripped, "start").isna() & ~blank]
+
+
 def save_time_entries(df):
-    """Write the tracker store, dropping the derived columns load_time_entries adds. Raises
+    """Write the tracker store, dropping the derived columns load_time_entries adds, and
+    keeping the file's unreadable_time_entries, which `df` never saw. Raises
     PermissionError if the file is open elsewhere, same as every other save here."""
     out = df.copy()
     for col in TIME_ENTRY_COLS:
         if col not in out.columns:
             out[col] = ""
-    out[TIME_ENTRY_COLS].to_csv(TIME_ENTRIES_PATH, sep=";", index=False, encoding="utf-8-sig")
+    out = out[TIME_ENTRY_COLS]
+    held = unreadable_time_entries()
+    if len(held):
+        def keys(frame):
+            return [tuple(str(v).strip() for v in row)
+                    for row in frame.fillna("").itertuples(index=False)]
+        present = set(keys(out))
+        held = held[[key not in present for key in keys(held)]]
+        out = pd.concat([out, held], ignore_index=True)
+    out.to_csv(TIME_ENTRIES_PATH, sep=";", index=False, encoding="utf-8-sig")
 
 
 def _stored(entries):
@@ -4691,7 +4814,7 @@ def stop_entry(entries, now, entry_id=None):
     out = entries.copy()
     mask = _is_running(out) if entry_id is None else (out["id"] == entry_id)
     for idx in out.index[mask]:
-        start = pd.to_datetime(out.loc[idx, "start"], errors="coerce")
+        start = parse_stamp(out.loc[idx, "start"])
         end = pd.Timestamp(now)
         if pd.notna(start) and end < start:
             end = start
@@ -4776,25 +4899,29 @@ def week_start_of(day):
 
 
 def _parse_stamps(entries, col):
-    """`entries[col]` as datetimes, parsed for the whole column at once.
+    """`entries[col]` as datetimes: the ISO rows in one vectorised pass, the rest one by one.
 
-    Vectorised parsing is what makes entry_segments cheap enough to call three times a rerun,
-    but pandas infers ONE format for the column and coerces everything that doesn't match it
-    to NaT -- so a single row written in another shape (a hand-edit of time_entries.csv saved
-    by Excel, say) would silently vanish from the calendar with no error, where the per-row
-    scalar parse this replaced read it fine. Any row the fast path drops is therefore retried
-    on its own, which is both correct and still fast: on a log written entirely by iso_stamp
-    the retry set is empty.
+    Vectorised parsing is what makes entry_segments cheap enough to call three times a rerun.
+    It is pinned to ISO8601 so pandas never infers the column's format from its first value
+    (which would turn rows written another way into NaT, or swap their day and month). Any row
+    the fast path leaves is read on its own by parse_stamp: on a log written entirely by
+    iso_stamp that set is empty.
 
     A frame with no such column at all yields an all-NaT series, matching the `e.get(col)`
     the loop in entry_segments used to do."""
     if col not in entries.columns or not len(entries):
         return pd.Series(pd.NaT, index=entries.index, dtype="datetime64[ns]")
     raw = entries[col]
-    parsed = pd.to_datetime(raw, errors="coerce")
+    try:
+        parsed = pd.to_datetime(raw, format="ISO8601", errors="coerce")
+    except ValueError:
+        parsed = None
+    if parsed is None or not pd.api.types.is_datetime64_dtype(parsed):
+        # A timezone suffix somewhere in the column: read every row on its own instead.
+        parsed = pd.Series(pd.NaT, index=entries.index, dtype="datetime64[ns]")
     retry = parsed.isna() & raw.notna() & (raw.astype(str).str.strip() != "")
     for pos in [i for i, bad in enumerate(retry) if bad]:
-        one = pd.to_datetime(raw.iloc[pos], errors="coerce")
+        one = parse_stamp(raw.iloc[pos])
         if not pd.isna(one):
             parsed.iloc[pos] = one
     return parsed
@@ -5297,7 +5424,8 @@ def load_planner_blocks():
         df[col] = df[col].fillna("").astype(str).str.strip()
     df["all_day"] = df["all_day"].str.lower() == "true"
 
-    known_ids = set(load_time_entries()["id"])
+    # An entry whose start can't be read is still in the file, so its block stays done.
+    known_ids = set(load_time_entries()["id"]) | set(unreadable_time_entries()["id"].str.strip())
     df["done"] = (df["done_entry_id"] != "") & df["done_entry_id"].isin(known_ids)
     return df
 

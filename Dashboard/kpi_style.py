@@ -108,6 +108,32 @@ def anchor(id_):
     st.markdown(f'<div id="{id_}"></div>', unsafe_allow_html=True)
 
 
+def confirm_delete(clicked, slot, ident, question, yes="Yes, delete"):
+    """The "are you sure?" step behind a delete button. Pass the button's own return value as
+    `clicked`; returns True only on the run where the answer is yes.
+
+    Asked inline, not in an st.dialog: the Time Tracker's clock reruns the whole page every
+    minute while a timer runs, which would close a dialog mid-question. Call it on a row of
+    its own below the button, so a double-click on Delete can't land on the answer.
+
+    `slot` is the session_state key that remembers which `ident` is being asked about: one
+    question at a time per slot, never carried over to a different item. A page whose panel
+    can close and reopen on the same item has to pop the slot when it closes."""
+    if clicked:
+        st.session_state[slot] = ident
+    if slot not in st.session_state or st.session_state[slot] != ident:
+        return False
+    st.warning(f"{question} This can't be undone.", icon="⚠️")
+    with st.container(horizontal=True):
+        keep = st.button("Keep it", key=f"{slot}_keep")
+        confirmed = st.button(yes, key=f"{slot}_yes", type="primary")
+    if keep or confirmed:
+        st.session_state.pop(slot, None)
+    if keep:
+        st.rerun()
+    return confirmed
+
+
 def page_nav(links):
     """links: list of (label, anchor_id). A row of pill-style in-page jump links."""
     chips = "".join(f'<a href="#{aid}">{label}</a>' for label, aid in links)

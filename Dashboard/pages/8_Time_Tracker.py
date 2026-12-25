@@ -268,7 +268,7 @@ def running_clock(started_iso, idle_minutes=None):
     once you're back and only if a stretch was long enough to flag -- which from where
     you're sitting looks identical to "the detector isn't running". Watching this number
     climb while you're away is the proof it is."""
-    started = pd.Timestamp(started_iso)
+    started = kd.parse_stamp(started_iso)
     seconds = (pd.Timestamp.now() - started).total_seconds()
     st.html('<div class="tt-live">running</div>'
             f'<div class="tt-clock">{_hms(seconds)}</div>')
@@ -666,7 +666,13 @@ def render_block_editor(selected):
                                project=sel_project, category=sel_category, major_task=sel_task,
                                tool=sel_tool, special_project=sel_special),
                 "Timer started from that block.")
-        if b3.button("🗑 Delete", key=f"tt_sel_delete_{ident}"):
+        span = (f"started {start:%H:%M}, still running" if running_now
+                else f"{start:%H:%M}–{end:%H:%M}")
+        # The slot's tt_sel_ prefix is what makes _clear_selection drop the question when the
+        # panel closes or moves to another block.
+        if ks.confirm_delete(b3.button("🗑 Delete", key=f"tt_sel_delete_{ident}"),
+                             "tt_sel_ask", ident,
+                             f"Delete this entry ({start:%A %d %B}, {span})?"):
             _clear_selection()
             save_entries(kd.delete_entries(entries, [ident]), "Block deleted.", remember=False)
 
@@ -674,6 +680,20 @@ def render_block_editor(selected):
 flash = st.session_state.pop("tt_flash", None)
 if flash:
     st.success(flash)
+
+unreadable = kd.unreadable_time_entries()
+if len(unreadable):
+    st.warning(
+        "These rows are not shown or counted anywhere. They stay in the file as they are: "
+        "correct their start in Data/time_entries.csv, for example 2026-03-01T09:00:00.",
+        title=f"Start time can't be read in {len(unreadable)} "
+              f"row{'s' if len(unreadable) > 1 else ''} of the time log",
+        icon=":material/warning:",
+    )
+    st.dataframe(
+        unreadable[["start", "end", "description", "project", "id"]], hide_index=True,
+        width="stretch", alt="The time log rows whose start time can't be read.",
+    )
 
 
 # --- "were you actually here?" ----------------------------------------------------------
@@ -692,13 +712,13 @@ watcher = activity_watcher()
 activity_snapshot = watcher.snapshot()
 away = []
 if running is not None and activity_snapshot is not None:
-    away = ka.away_periods(pd.Timestamp(running["start"]).to_pydatetime(), NOW.to_pydatetime(),
+    away = ka.away_periods(kd.parse_stamp(running["start"]).to_pydatetime(), NOW.to_pydatetime(),
                            state=activity_snapshot, watcher_started=watcher.started_at)
 idle_minutes = (activity_snapshot.get("idle_minutes", ka.DEFAULT_IDLE_MINUTES)
                 if activity_snapshot else ka.DEFAULT_IDLE_MINUTES)
 
 if away:
-    run_start = pd.Timestamp(running["start"]).to_pydatetime()
+    run_start = kd.parse_stamp(running["start"]).to_pydatetime()
     with st.container(border=True):
         st.markdown("#### ⏸ You were away while this timer ran")
         st.caption("Tick what shouldn't count as work. Cutting a stretch out of the middle "
@@ -782,7 +802,7 @@ if running is not None:
         c_desc, c_clock, c_stop = st.columns([3.2, 1.3, 1.5], vertical_alignment="center")
         filed = " · ".join(v for v in (running["project"], running["category"],
                                        running["major_task"]) if str(v).strip())
-        started = pd.Timestamp(running["start"])
+        started = kd.parse_stamp(running["start"])
         c_desc.html(
             f"<strong>{html.escape(str(running['description']).strip() or '(no description)')}</strong><br>"
             f'<span class="tt-filed">{html.escape(filed or "not filed yet")} · '
@@ -809,10 +829,13 @@ if running is not None:
                 stopped = kd.stop_entry(entries, stopped_at)
                 elapsed = max((stopped_at - started).total_seconds(), 0) / 3600
                 save_entries(stopped, f"Stopped — {kd.format_hm(elapsed)} logged.")
-            if st.button("🗑 Discard", key="tt_discard",
-                         help="Delete this running entry without recording it.", width="stretch"):
-                save_entries(kd.delete_entries(entries, [running["id"]]),
-                             "Running entry discarded.", remember=False)
+            discard = st.button("🗑 Discard", key="tt_discard", width="stretch",
+                                help="Delete this running entry without recording it.")
+        if ks.confirm_delete(discard, "tt_ask_discard", running["id"],
+                             f"Discard the running entry (started {started:%H:%M})? None of its "
+                             "time will be recorded.", yes="Yes, discard"):
+            save_entries(kd.delete_entries(entries, [running["id"]]),
+                         "Running entry discarded.", remember=False)
 else:
     paused = st.session_state.get("tt_paused")
     if paused:

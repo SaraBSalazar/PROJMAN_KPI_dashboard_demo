@@ -2,7 +2,9 @@
 kpi_charts.py (also Streamlit-free -- it only takes already-filtered data and builds Plotly
 figures, so its own non-rendering logic, like fig_cv_skill_matrix's eras union, is just as
 testable here), plus the handful of helpers in kpi_gains_editor.py that decide WHAT an editor
-writes before any widget is involved (_parent_carryover, _save_delivered).
+writes before any widget is involved (_parent_carryover, _save_delivered). Four exceptions
+run a page on made-up data in a sandbox: test_special_projects_page, test_tools_page,
+test_time_tracker_delete and test_planner_delete.
 
 Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
 and checks every page still runs, but says nothing about whether any particular number or
@@ -18,10 +20,17 @@ Plain script, no pytest/unittest -- same shape as test_dashboard.py: a check() h
 prints OK/FAIL, a main() that calls it, sys.exit(main()) at the bottom.
 """
 
+import importlib
+import json
+import os
+import shutil
+import stat
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
+import openpyxl
 import pandas as pd
 from datetime import date, datetime, timedelta
 
@@ -3379,65 +3388,15 @@ def test_ics_parser():
     return results
 
 
-
-
-def test_task_add_subtask_insertion():
-    """Verify that add-subtask inserts AFTER all children of the parent, not immediately after."""
-    results = []
-
-    # Case 1: Parent with 0 children → new subtask lands immediately after (unchanged from old behavior)
-    tasks_case1 = [
-        kd.new_task(level=0, text="Parent"),
-        kd.new_task(level=0, text="Sibling"),
-    ]
-    parent_idx_1 = 0
-    parent_level_1 = tasks_case1[parent_idx_1]["level"]
-    end_1 = parent_idx_1 + 1
-    while end_1 < len(tasks_case1) and tasks_case1[end_1]["level"] > parent_level_1:
-        end_1 += 1
-    # Insert position should be 1 (immediately after parent, since no children)
-    results.append(check(
-        "task_add_subtask: parent with 0 children inserts at idx+1 (immediately after)",
-        end_1, 1))
-
-    # Case 2: Parent with 2+ existing children → new subtask lands AFTER the last child
-    tasks_case2 = [
-        kd.new_task(level=0, text="Parent"),
-        kd.new_task(level=1, text="Child 1"),
-        kd.new_task(level=1, text="Child 2"),
-        kd.new_task(level=1, text="Child 3"),
-        kd.new_task(level=0, text="Sibling"),
-    ]
-    parent_idx_2 = 0
-    parent_level_2 = tasks_case2[parent_idx_2]["level"]
-    end_2 = parent_idx_2 + 1
-    while end_2 < len(tasks_case2) and tasks_case2[end_2]["level"] > parent_level_2:
-        end_2 += 1
-    # Insert position should be 4 (after child 3, before sibling)
-    results.append(check(
-        "task_add_subtask: parent with 2+ children inserts AFTER last child (not immediately after parent)",
-        end_2, 4))
-
-    # Case 3: Deeper (level-2) task with its own children
-    tasks_case3 = [
-        kd.new_task(level=0, text="Level 0"),
-        kd.new_task(level=1, text="Level 1 Parent"),
-        kd.new_task(level=2, text="Level 2 Child 1"),
-        kd.new_task(level=2, text="Level 2 Child 2"),
-        kd.new_task(level=1, text="Level 1 Sibling"),
-        kd.new_task(level=0, text="Level 0 Sibling"),
-    ]
-    parent_idx_3 = 1  # "Level 1 Parent"
-    parent_level_3 = tasks_case3[parent_idx_3]["level"]
-    end_3 = parent_idx_3 + 1
-    while end_3 < len(tasks_case3) and tasks_case3[end_3]["level"] > parent_level_3:
-        end_3 += 1
-    # Insert position should be 4 (after level 2 child 2, before "Level 1 Sibling")
-    results.append(check(
-        "task_add_subtask: level-2 parent with children inserts after last child at that level",
-        end_3, 4))
-
-    return results
+def test_subtree_end():
+    """Where the page's "add a sub-task" inserts, and how much its delete removes."""
+    tasks = [kd.new_task(level=lvl) for lvl in (0, 1, 2, 2, 1, 0)]
+    return [check(f"subtree_end: {label}", kd.subtree_end(tasks, idx), want)
+            for label, idx, want in (
+                ("a top-level task ends at the next top-level one", 0, 5),
+                ("a nested parent ends at its next sibling", 1, 4),
+                ("a task with no children ends right after itself", 2, 3),
+                ("the last task ends at the end of the list", 5, 6))]
 
 
 # --- kd's new PLANNER store: planner_blocks.csv ------------------------------------------
@@ -4208,10 +4167,8 @@ def test_timed_item_starts_here_agrees_with_the_grid():
     """The finding this fixes: a hand-edited non-ISO start used to be read by
     _timed_item_starts_here/render_scheduled_item via a bare pd.Timestamp() on the raw string
     pulled out of `blocks` -- which can silently DISAGREE with planner_month_cells' own
-    tolerant, column-aware parse (kd._parse_stamps) for a genuinely ambiguous date: pandas
-    infers ONE format across the whole "start" column (day-first, if another row's day value
-    forces it), while a lone scalar pd.Timestamp() defaults to month-first with no column to
-    infer anything from. Confirmed here: a column of ["21/12/2026 09:00", "03/04/2026 09:00"]
+    tolerant parse (kd._parse_stamps) for a genuinely ambiguous date: the grid reads non-ISO
+    text day-first, a bare scalar pd.Timestamp() month-first. Confirmed here: a column of ["21/12/2026 09:00", "03/04/2026 09:00"]
     parses the second row as 2026-04-03 in batch (what the grid draws) and 2026-03-04 as a bare
     scalar (what the pre-fix panel read) -- this pins that exact divergence and confirms the
     fixed, _parse_stamps-routed logic agrees with the grid instead."""
@@ -4221,8 +4178,7 @@ def test_timed_item_starts_here_agrees_with_the_grid():
         _planner_row("pb_amb", "03/04/2026 09:00", "03/04/2026 10:00", all_day=False),
     ], columns=kd.PLANNER_BLOCK_COLS)
 
-    # The data layer's own placement for the ambiguous block: April 3 (day-first, inferred
-    # from the column, since "21/12/2026" forces day-first), not March 4.
+    # The data layer's own placement for the ambiguous block: April 3 (day-first), not March 4.
     cells = kd.planner_month_cells(blocks, "2026-04-01")
     april_cell = next(c for c in cells if c["date"] == date(2026, 4, 3))
     results.append(check(
@@ -4242,13 +4198,993 @@ def test_timed_item_starts_here_agrees_with_the_grid():
     bare = pd.Timestamp(blocks.loc[blocks["id"] == "pb_amb", "start"].iloc[0])
     results.append(check(
         "the divergence this fix closes: a bare pd.Timestamp() on the identical raw string "
-        "reads a DIFFERENT day (month-first default) than the grid's own column-aware parse",
+        "reads a DIFFERENT day (month-first default) than the grid's own parse",
         bare.normalize().date(), date(2026, 3, 4)))
 
     results.append(check(
         "_timed_item_starts_here (fixed): an id not found in blocks reads as 'not here', not "
         "a crash",
         _timed_item_starts_here_replica(blocks, "pb_missing", date(2026, 4, 3)), False))
+    return results
+
+
+# --- Special Projects data layer: task store, ratings sheet, and their charts -------------
+# Everything that reads or writes a file runs inside a _Sandbox, so no path constant is patched
+# by hand. Entering one purges kpi_* from sys.modules, so these run LAST in main().
+
+class _Sandbox:
+    """A temporary copy of Dashboard/ next to an EMPTY Data/, deleted on exit.
+
+    A copy because kd.DATA_DIR is derived from kpi_data.py's own location. LOCALAPPDATA is
+    redirected before anything is imported, because kpi_activity and kpi_calendar fix their
+    paths at import time, and the calendar is stubbed, so a page can't reach a real one."""
+
+    def __enter__(self):
+        self.path = Path(tempfile.mkdtemp(prefix="kpi_sb_")).resolve()
+        self.dashboard = self.path / "Dashboard"
+        shutil.copytree(Path(__file__).resolve().parent, self.dashboard,
+                        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        (self.path / "Data").mkdir()
+        self._saved_env = os.environ.get("LOCALAPPDATA")
+        self._saved_syspath = list(sys.path)
+        os.environ["LOCALAPPDATA"] = str(self.path / "localappdata")
+        self._purge()
+        sys.path.insert(0, str(self.dashboard))
+        return self
+
+    @staticmethod
+    def _purge():
+        for name in [n for n in sys.modules if n.startswith("kpi_")]:
+            del sys.modules[name]
+
+    def imports(self, *names):
+        """Import app modules from the copy, failing if any came from anywhere else."""
+        importlib.import_module("kpi_calendar").load_calendar = lambda url=None: {
+            "ics": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n",
+            "fetched_at": datetime.now(), "stale": False, "error": None}
+        mods = [importlib.import_module(name) for name in names]
+        for mod in mods:
+            if self.path not in Path(mod.__file__).resolve().parents:
+                raise RuntimeError(f"{mod.__name__} loaded from {mod.__file__}, not the sandbox")
+        return mods[0] if len(mods) == 1 else tuple(mods)
+
+    def __exit__(self, *exc):
+        if self._saved_env is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = self._saved_env
+        sys.path[:] = self._saved_syspath
+        self._purge()
+        # A copy made from a synced folder can carry its read-only flag, which blocks deletion.
+        for folder, _, _ in os.walk(self.path):
+            os.chmod(folder, stat.S_IRWXU)
+        shutil.rmtree(self.path, ignore_errors=True)
+        return False
+
+
+@contextmanager
+def _sandboxed_kd():
+    with _Sandbox() as sb:
+        yield sb.imports("kpi_data")
+
+
+def _task(text="t", **fields):
+    return {**kd.new_task(text=text), **fields}
+
+
+def _rating_row(project, **fields):
+    row = {"Goal": "01 - goal", "Project": project, "Type": "", "Field": "", "Description": "",
+           "Advantages": "", "Limitations": "", "Future gain": "", "Development": 3,
+           "Impact": 3, "Maintenance": 1, "Visibility": 1, "Completed": "",
+           "Last Updated": "", "Status": "", "Delivered": False, "Delivered to": "",
+           "Why deprecated": "", "Active": True}
+    row.update(fields)
+    return row
+
+
+def test_normalize_task_keys():
+    results = []
+    out = kd._normalize_task_keys({"Alpha ": [_task("stranded")], "Alpha": [_task("current")],
+                                   "Beta": [], "  ": []})
+    results.append(check("_normalize_task_keys: whitespace variants fold into one stripped key",
+                          list(out), ["Alpha"]))
+    # Order within the merged list is deliberately not pinned.
+    results.append(check("_normalize_task_keys: the fold keeps both sides' tasks",
+                          sorted(t["text"] for t in out["Alpha"]), ["current", "stranded"]))
+    out = kd._normalize_task_keys({"A": [_task("")], "A ": [_task("real")]})
+    results.append(check("_normalize_task_keys: a merge drops the blank placeholder rows",
+                          [t["text"] for t in out["A"]], ["real"]))
+    out = kd._normalize_task_keys({"A": [_task("")]})
+    results.append(check("_normalize_task_keys: a lone blank row (no merge) is kept -- it's "
+                          "the row just added by 'Add task'", len(out["A"]), 1))
+    results.append(check("_normalize_task_keys: an empty checklist is dropped",
+                          kd._normalize_task_keys({"Empty": []}), {}))
+    return results
+
+
+def test_task_store_and_excel_mirror():
+    results = []
+    with _sandboxed_kd() as k:
+        results.append(check("load_project_tasks: no file yet -> {}", k.load_project_tasks(), {}))
+        results.append(check("sync_tasks_excel: no JSON yet -> nothing to mirror",
+                              (k.sync_tasks_excel(), k.TASKS_XLSX_PATH.exists()), (None, False)))
+
+        warning = k.save_project_tasks({"A ": [_task("first")], "Gone": []})
+        stored = json.loads(k.TASKS_PATH.read_text(encoding="utf-8"))
+        results.append(check("save_project_tasks: JSON is written with normalised keys and no "
+                              "empty lists", (warning, list(stored)), (None, ["A"])))
+        results.append(check("save_project_tasks: a missing mirror is created on the first save",
+                              k.TASKS_XLSX_PATH.exists(), True))
+
+        def mirror_tasks():
+            wb = openpyxl.load_workbook(k.TASKS_XLSX_PATH)
+            return [ws.cell(2, 1).value for ws in wb.worksheets]
+
+        def age_mirror(seconds):
+            t = k.TASKS_PATH.stat().st_mtime - seconds
+            os.utime(k.TASKS_XLSX_PATH, (t, t))
+
+        age_mirror(k.TASKS_MIRROR_MAX_LAG - 60)
+        k.TASKS_PATH.write_text(json.dumps({"A": [_task("second")]}), encoding="utf-8")
+        age_mirror(k.TASKS_MIRROR_MAX_LAG - 60)
+        k.sync_tasks_excel(max_lag=k.TASKS_MIRROR_MAX_LAG)
+        results.append(check("sync_tasks_excel: within max_lag the mirror is left stale",
+                              mirror_tasks(), ["first"]))
+        k.save_project_tasks({"A": [_task("third")]})
+        results.append(check("save_project_tasks: within TASKS_MIRROR_MAX_LAG the save is "
+                              "throttled, the mirror not rewritten", mirror_tasks(), ["first"]))
+        age_mirror(k.TASKS_MIRROR_MAX_LAG + 60)
+        k.sync_tasks_excel(max_lag=k.TASKS_MIRROR_MAX_LAG)
+        results.append(check("sync_tasks_excel: past max_lag the mirror catches up from the JSON",
+                              mirror_tasks(), ["third"]))
+
+        # A read-only workbook makes the real openpyxl save raise PermissionError, the same
+        # exception Excel/OneDrive holding the file open produces.
+        age_mirror(k.TASKS_MIRROR_MAX_LAG + 60)
+        os.chmod(k.TASKS_XLSX_PATH, stat.S_IREAD)
+        try:
+            warning = k.save_project_tasks({"A": [_task("fourth")]})
+        finally:
+            os.chmod(k.TASKS_XLSX_PATH, stat.S_IWRITE | stat.S_IREAD)
+        results.append(check("save_project_tasks: a locked mirror returns a warning naming the "
+                              "workbook", k.TASKS_XLSX_PATH.name in (warning or ""), True))
+        results.append(check("save_project_tasks: a locked mirror never loses the JSON edit",
+                              k.load_project_tasks()["A"][0]["text"], "fourth"))
+        k.sync_tasks_excel()
+        results.append(check("sync_tasks_excel: max_lag=0 catches up once the lock is gone",
+                              mirror_tasks(), ["fourth"]))
+    return results
+
+
+def test_rename_project_tasks():
+    results = []
+    with _sandboxed_kd() as k:
+        k.save_project_tasks({"Old": [_task("moved")], "Taken": [_task("already there")]})
+        k.rename_project_tasks(" Old ", "New ")
+        stored = k.load_project_tasks()
+        results.append(check("rename_project_tasks: tasks follow the stripped new name",
+                              (sorted(stored), stored["New"][0]["text"]),
+                              (["New", "Taken"], "moved")))
+        k.rename_project_tasks("New", "Taken")
+        results.append(check("rename_project_tasks: onto an existing checklist appends, never "
+                              "overwrites",
+                              [t["text"] for t in k.load_project_tasks()["Taken"]],
+                              ["already there", "moved"]))
+        before = k.TASKS_PATH.read_bytes()
+        noops = [k.rename_project_tasks("Taken", " Taken "), k.rename_project_tasks("Taken", "  "),
+                 k.rename_project_tasks("Nobody", "Somebody")]
+        results.append(check("rename_project_tasks: same name / blank name / unknown old name "
+                              "are all no-ops",
+                              (noops, k.TASKS_PATH.read_bytes() == before),
+                              ([None, None, None], True)))
+    return results
+
+
+def test_task_date_helpers():
+    results = []
+    both = _task(start="2026-01-02", due="2026-01-05", done_on="2026-01-06")
+    results.append(check("task_span: (start, finish) as dates", kd.task_span(both),
+                          (date(2026, 1, 2), date(2026, 1, 5))))
+    results.append(check("task_span: unset and unparseable both read as None",
+                          kd.task_span(_task(start="not a date")), (None, None)))
+    results.append(check("task_done_on_date: the stamped date", kd.task_done_on_date(both),
+                          date(2026, 1, 6)))
+    results.append(check("task_done_on_date: a task done before the field existed -> None",
+                          kd.task_done_on_date({"done": True}), None))
+    results.append(check(
+        "task_dates_inconsistent: only start after finish counts (not same day, not one-sided)",
+        [kd.task_dates_inconsistent(_task(start=s, due=d)) for s, d in (
+            ("2026-01-05", "2026-01-02"), ("2026-01-02", "2026-01-02"),
+            ("2026-01-05", None), (None, "2026-01-02"))],
+        [True, False, False, False]))
+    return results
+
+
+def test_task_schedule_cutoffs():
+    results = []
+    today = pd.Timestamp("2026-06-10")
+    tasks = {"P": [_task("today", due="2026-06-10"), _task("edge", due="2026-06-17"),
+                   _task("beyond", due="2026-06-18"), _task("long overdue", due="2025-01-01"),
+                   _task("done upcoming", due="2026-06-11", done=True),
+                   _task("done late", due="2026-06-01", done=True),
+                   _task("start only", start="2026-06-11"), _task("undated")]}
+    upcoming, overdue = kd.task_schedule(tasks, today=today, within_days=7)
+    results.append(check("task_schedule: within_days is inclusive; done, undated and "
+                          "start-only tasks are left out",
+                          [e["text"] for e in upcoming], ["today", "edge"]))
+    results.append(check("task_schedule: within_days never caps the overdue list",
+                          [e["text"] for e in overdue], ["long overdue"]))
+    return results
+
+
+def test_predicted_end_fallback_order():
+    results = []
+    done_late = _task(due="2026-12-01", done=True)
+    results.append(check(
+        "predicted_end: the latest NOT-DONE due date wins over a later done one",
+        kd.predicted_end([done_late, _task(due="2026-03-01"), _task(due="2026-05-01")]),
+        date(2026, 5, 1)))
+    results.append(check(
+        "predicted_end: no pending task is dated -> latest due overall",
+        kd.predicted_end([done_late, _task(due="2026-02-01", done=True), _task()]),
+        date(2026, 12, 1)))
+    results.append(check("predicted_end: no due date anywhere (start-only counts as none) -> None",
+                          kd.predicted_end([_task(start="2026-01-01"), _task()]), None))
+    results.append(check("predicted_end: no tasks -> None", kd.predicted_end([]), None))
+    return results
+
+
+def test_export_tasks_to_excel():
+    results = []
+    with _sandboxed_kd() as k:
+        long_name = "x" * 40
+        k.export_tasks_to_excel({
+            "A/B": [_task("parent", start="2026-01-01", due="2026-01-02",
+                          done=True, done_on="2026-01-03"), _task("child", level=1)],
+            "a-b": [_task()], long_name + "1": [_task()], long_name + "2": [_task()],
+            "[]:*?/\\": [_task()], "   ": [_task()],
+        })
+        wb = openpyxl.load_workbook(k.TASKS_XLSX_PATH)
+        results.append(check(
+            "export_tasks_to_excel: one sheet per project; invalid chars replaced, 31-char "
+            "cap, case-insensitive collisions suffixed, blank name -> 'Project'",
+            wb.sheetnames,
+            ["A-B", "a-b (2)", "x" * 31, "x" * 27 + " (2)", "-------", "Project"]))
+        rows = [list(r) for r in wb["A-B"].iter_rows(min_row=2, values_only=True)]
+        results.append(check(
+            "export_tasks_to_excel: nesting indent, level, done flag and all three dates",
+            [[v or "" if i > 2 else v for i, v in enumerate(r)] for r in rows],
+            [["parent", 0, "Yes", "2026-01-01", "2026-01-02", "2026-01-03"],
+             ["    child", 1, "No", "", "", ""]]))
+        k.export_tasks_to_excel({})
+        results.append(check("export_tasks_to_excel: nothing to export still writes a valid book",
+                              openpyxl.load_workbook(k.TASKS_XLSX_PATH).sheetnames,
+                              ["No projects yet"]))
+    return results
+
+
+def test_save_goals():
+    results = []
+    with _sandboxed_kd() as k:
+        frame = pd.DataFrame([
+            _rating_row(" A ", Development=None, Impact=0, Maintenance="x", Visibility="4",
+                        Completed=pd.Timestamp("2026-03-01 14:30"),
+                        **{"Last Updated": "15 April 2026"}),
+            _rating_row("B", Completed=date(2026, 4, 2)),
+            _rating_row("C", Completed="", **{"Last Updated": None}),
+            _rating_row("  "), _rating_row(None), _rating_row(float("nan")),
+        ])
+        frame["_x"] = 1.0
+        k.save_goals(frame)
+        out = pd.read_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings").fillna("")
+        results.append(check("save_goals: nameless rows dropped, names stripped",
+                              list(out["Project"]), ["A", "B", "C"]))
+        results.append(check("save_goals: blank / zero / non-numeric ratings clamp up to 1",
+                              [int(out.loc[0, c]) for c in k.GOALS_RATING_COLS], [1, 1, 1, 4]))
+        results.append(check("save_goals: Completed written as plain ISO text or blank",
+                              list(out["Completed"]), ["2026-03-01", "2026-04-02", ""]))
+        results.append(check("save_goals: Last Updated normalised the same way",
+                              list(out["Last Updated"]), ["2026-04-15", "", ""]))
+        results.append(check("save_goals: derived columns never reach the sheet",
+                              list(out.columns), k.GOALS_EDIT_COLS))
+
+        # Mixed formats in one column, in both orders: neither may decide how the other reads.
+        for label, typed, expected in (
+            ("ISO first", ["2026-03-01", "15/04/2026", "03/04/2026", "not a date"],
+             ["2026-03-01", "2026-04-15", "2026-04-03", "not a date"]),
+            ("day-first first", ["15/04/2026", "2026-03-01", " 2026-05-02", "1 June 2026"],
+             ["2026-04-15", "2026-03-01", "2026-05-02", "2026-06-01"]),
+        ):
+            frame = pd.DataFrame([
+                _rating_row(name, Completed=value, **{"Last Updated": value})
+                for name, value in zip("ABCD", typed)
+            ])
+            k.save_goals(frame)
+            out = pd.read_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings").fillna("")
+            results.append(check(f"save_goals: mixed date formats, {label}",
+                                  [list(out["Completed"]), list(out["Last Updated"])],
+                                  [expected, expected]))
+            # The same text typed into the sheet by hand, read back without a save in between.
+            frame.to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
+            goals = k.load_goals()
+            results.append(check(f"load_goals: mixed date formats, {label}",
+                                  [list(goals["Completed"]), list(goals["Last Updated"])],
+                                  [expected, expected]))
+
+        # Stars run 1-5: a 9 would put its bubble off the chart's axis. Both directions, on
+        # the way out and for a sheet already edited by hand.
+        typed = pd.DataFrame([_rating_row("A", Development=9, Impact=-3, Maintenance=5,
+                                          Visibility=1)])
+        k.save_goals(typed)
+        out = pd.read_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings")
+        results.append(check("save_goals: ratings clamp to 1-5 at both ends",
+                              [int(out.loc[0, c]) for c in k.GOALS_RATING_COLS], [5, 1, 5, 1]))
+        typed.to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
+        goals = k.load_goals()
+        results.append(check("load_goals: ratings clamp to 1-5 at both ends",
+                              [int(goals.loc[0, c]) for c in k.GOALS_RATING_COLS], [5, 1, 5, 1]))
+    return results
+
+
+def test_stored_stamps_not_in_iso():
+    """A hand-edited or Excel-rewritten row next to ISO ones: kept, and read day-first."""
+    results = []
+    with _sandboxed_kd() as k:
+        rows = [dict.fromkeys(k.TIME_ENTRY_COLS, "") for _ in range(3)]
+        rows[0].update(id="iso", start="2026-03-01T09:00:00", end="2026-03-01T10:00:00")
+        rows[1].update(id="ambiguous", start="03/04/2026 10:00", end="03/04/2026 11:30")
+        rows[2].update(id="running", start="15/04/2026 09:00")
+        k.save_time_entries(pd.DataFrame(rows))
+        loaded = k.load_time_entries()
+        results.append(check("load_time_entries: non-ISO rows are kept, not dropped",
+                              list(loaded["id"]), ["iso", "ambiguous", "running"]))
+        results.append(check("load_time_entries: and read day-first",
+                              list(loaded["start_dt"].dt.strftime("%Y-%m-%d %H:%M")),
+                              ["2026-03-01 09:00", "2026-04-03 10:00", "2026-04-15 09:00"]))
+        results.append(check("load_time_entries: hours of a non-ISO row",
+                              list(loaded["hours"]), [1.0, 1.5, 0.0]))
+        k.save_time_entries(loaded)
+        results.append(check("save_time_entries: every row survives a load/save round trip",
+                              list(k.load_time_entries()["id"]),
+                              ["iso", "ambiguous", "running"]))
+        stopped = k.stop_entry(loaded, pd.Timestamp("2026-04-15 12:00"))
+        results.append(check("stop_entry: a day-first start is not mistaken for a later one",
+                              stopped.loc[stopped["id"] == "running", "end"].iloc[0],
+                              "2026-04-15T12:00:00"))
+
+        # Starts nothing can read: left out of the frame, never out of the file.
+        rows = [dict.fromkeys(k.TIME_ENTRY_COLS, "") for _ in range(6)]
+        rows[0].update(id="good", start="2026-03-01T09:00:00", end="2026-03-01T10:00:00")
+        rows[1].update(id="no-such-day", start="31/02/2026 10:00", description="NA")
+        rows[2].update(id="words", start="soon", end="later")
+        rows[3].update(id="no-start", notes="typed by hand")
+        rows[4].update(id="utc", start="2026-03-02T09:00:00Z")
+        pd.DataFrame(rows).to_csv(k.TIME_ENTRIES_PATH, sep=";", index=False,
+                                  encoding="utf-8-sig")  # rows[5] is an entirely blank line
+        loaded = k.load_time_entries()
+        results.append(check("load_time_entries: unreadable starts are left out, a timezone "
+                              "suffix is not one of them",
+                              list(loaded["id"]), ["good", "utc"]))
+        results.append(check("load_time_entries: and the frame still does date arithmetic",
+                              pd.api.types.is_datetime64_dtype(loaded["start_dt"]), True))
+        held = k.unreadable_time_entries()
+        results.append(check("unreadable_time_entries: names them, not the blank line",
+                              list(held["id"]), ["no-such-day", "words", "no-start"]))
+        k.save_time_entries(loaded)
+        k.save_time_entries(k.load_time_entries())
+        results.append(check("save_time_entries: unreadable rows kept verbatim, once each",
+                              k.unreadable_time_entries().to_dict("records"),
+                              held.to_dict("records")))
+        k.save_time_entries(k.delete_entries(k.load_time_entries(), ["good"]))
+        results.append(check("save_time_entries: deleting a readable entry still deletes it",
+                              list(k.load_time_entries()["id"]), ["utc"]))
+
+        block = dict.fromkeys(k.PLANNER_BLOCK_COLS, "")
+        block.update(id="pb", start="2026-03-03T09:00:00", done_entry_id="words",
+                     all_day=False)
+        k.save_planner_blocks(pd.DataFrame([block]))
+        results.append(check("load_planner_blocks: a block logged to an unreadable entry "
+                              "stays done", bool(k.load_planner_blocks()["done"].iloc[0]), True))
+    return results
+
+
+def test_unreadable_goal_dates_survive_a_save():
+    results = []
+    with _sandboxed_kd() as k:
+        k.save_goals(pd.DataFrame([
+            _rating_row("A", Completed="TBD", **{"Last Updated": "soon"}),
+            _rating_row("B", Completed="2026-03-01")]))
+        goals = k.load_goals()
+        results.append(check("load_goals: unreadable Completed keeps its text, not finished",
+                              (list(goals["Completed"]), list(goals["_finished"])),
+                              (["TBD", "2026-03-01"], [False, True])))
+        # What the grid hands back: DateColumns, so the unreadable cells arrive as NaT.
+        grid = goals[k.GOALS_EDIT_COLS].copy()
+        for col in ("Completed", "Last Updated"):
+            grid[col] = pd.to_datetime(grid[col], errors="coerce")
+        k.save_goals(k.keep_unreadable_goal_dates(grid, goals, {1: {"Goal": "x"}}))
+        saved = k.load_goals()
+        results.append(check("keep_unreadable_goal_dates: untouched text survives a grid save",
+                              (list(saved["Completed"]), saved.loc[0, "Last Updated"]),
+                              (["TBD", "2026-03-01"], "soon")))
+        grid.loc[0, "Completed"] = pd.Timestamp("2026-05-06")
+        k.save_goals(k.keep_unreadable_goal_dates(grid, goals, {0: {"Completed": "2026-05-06"}}))
+        results.append(check("keep_unreadable_goal_dates: a date picked over it wins",
+                              k.load_goals().loc[0, "Completed"], "2026-05-06"))
+    return results
+
+
+def test_grid_name_problem():
+    orig = ["A", "B", "C"]
+    cases = [
+        ("plain rename", ["X", "B", "C"], [("A", "X")], True),
+        ("case-only rename", ["a", "B", "C"], [("A", "a")], True),
+        ("blank rows ignored", ["A", "B", "C", None, float("nan"), " "], [], True),
+        ("repeated name", ["A", "B", "C", "b "], [], False),
+        ("swap", ["B", "A", "C"], [("A", "B"), ("B", "A")], False),
+        ("chain", ["B", "D", "C"], [("A", "B"), ("B", "D")], False),
+    ]
+    return [check(f"grid_name_problem: {label}",
+                  kd.grid_name_problem(orig, names, renames) is None, ok)
+            for label, names, renames, ok in cases]
+
+
+def test_name_taken_and_open_project_tasks():
+    results = [check("name_taken: ignores case and surrounding spaces",
+                     [kd.name_taken(n, ["Alpha", "Beta "]) for n in ("ALPHA", " beta", "Gamma")],
+                     [True, True, False])]
+    goals = pd.DataFrame({"Project": ["Open ", "Done"], "_finished": [False, True]})
+    results.append(check("open_project_tasks: finished and no-longer-listed projects are out",
+                          list(kd.open_project_tasks({"Open": [], "Done": [], "Gone": []}, goals)),
+                          ["Open"]))
+    return results
+
+
+def test_rename_development():
+    results = []
+    with _Sandbox() as sb:
+        k, g = sb.imports("kpi_data", "kpi_gains_editor")
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "SP01", "Project": "Old"}, {"ID": "SP02", "Project": "Other"}], {})
+        done = g.rename_development("old ", " New")
+        sheets = k.load_gains_sheets()
+        results.append(check("rename_development: same id, new name on every sheet, others alone",
+                              (done, list(sheets["Overview"]["Project"]),
+                               list(sheets["Gains"]["Project"]),
+                               list(sheets["Reuse"]["Development / tool"]),
+                               list(sheets["Overview"]["ID"])),
+                              (True, ["New", "Other"], ["New", "Other"], ["New", "Other"],
+                               ["SP01", "SP02"])))
+        before = k.GAINS_PATH.read_bytes()
+        results.append(check("rename_development: no row, blank or unchanged name -> no write",
+                              ([g.rename_development(*names) for names in (
+                                  ("Nobody", "X"), ("New", " "), ("New", "New "))],
+                               k.GAINS_PATH.read_bytes() == before), ([False] * 3, True)))
+    return results
+
+
+def _write_empty_timelog(k):
+    k.TIMELOG_PATH.write_text(
+        'Entry;Timesheet updated;Category;Hours (exact);Major task name (chart);Hrs;Min;Month;Month and year (chart);Notes;Tool/AI name;Special project name;Week;Weekly entry name (chart);Year;Unnamed: 13'
+        "\n", encoding="utf-8-sig")
+
+
+def test_tools_page():
+    """The Tools card form's own wiring, same setup as test_special_projects_page."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        tools = pd.DataFrame([{**dict.fromkeys(k.TOOLS_COLS, ""), "Name": name,
+                               "Delivered": False, "Active": True} for name in ("Alpha", "Beta")])
+        k.save_tools(tools)
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "T01", "Project": "Alpha"}, {"ID": "T02", "Project": "Beta"}], {})
+        _write_empty_timelog(k)
+
+        def rename_alpha(new):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "3_Tools.py"),
+                                   default_timeout=60).run()
+            at.text_input(key="tname_Alpha_0").set_value(new)
+            return next(b for b in at.button if b.label == "💾 Save tool").click().run()
+
+        def stored():
+            return (list(k.load_tools()["Name"]), list(k.load_gains_sheets()["Overview"]["Project"]))
+
+        at = rename_alpha("BETA")
+        results.append(check("Tools page: a name differing only in case is refused",
+                              (len(at.exception), len(at.error), stored()),
+                              (0, 1, (["Alpha", "Beta"], ["Alpha", "Beta"]))))
+        real = g.rename_development
+
+        def locked(*_):
+            raise PermissionError("open in Excel")
+
+        g.rename_development = locked
+        at = rename_alpha("Alpha 2")
+        advice = " ".join(w.value for w in at.warning)
+        results.append(check("Tools page: a rename gains.xlsx missed says how to fix it",
+                              (stored(), "by hand in the Project column of its Overview sheet" in advice),
+                              ((["Alpha 2", "Beta"], ["Alpha", "Beta"]), True)))
+        g.rename_development = real
+        k.save_tools(tools)
+        rename_alpha("ALPHA")
+        results.append(check("Tools page: a tool can still change its own name's capitals, and "
+                              "gains.xlsx follows", stored(), (["ALPHA", "Beta"], ["ALPHA", "Beta"])))
+    return results
+
+
+def _tracker_and_planner_sandbox(sb):
+    """kpi_data from `sb`, with the few files the Time Tracker and the Planner need to load."""
+    k, _ = sb.imports("kpi_data", "kpi_cache")
+    _write_empty_timelog(k)
+    k.save_tools(pd.DataFrame([{**dict.fromkeys(k.TOOLS_COLS, ""), "Name": "Alpha",
+                                "Delivered": False, "Active": True}]))
+    k.save_goals(pd.DataFrame([{"Project": "P", **dict.fromkeys(k.GOALS_RATING_COLS, 3)}]))
+    return k
+
+
+def _asking(at):
+    return sum("This can't be undone" in w.value for w in at.warning)
+
+
+def test_time_tracker_delete():
+    """Delete and Discard ask first, same setup as test_special_projects_page."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+        entries = k.load_time_entries()
+        for ident, hour in (("te_a", 9), ("te_b", 11)):
+            entries = k.add_entry(entries, today + pd.Timedelta(hour, "h"),
+                                  today + pd.Timedelta(hour + 1, "h"), id=ident, description=ident)
+        k.save_time_entries(entries)
+
+        def stored():
+            return sorted(k.load_time_entries()["description"])
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+        at.session_state["tt_selected"] = ("tracked", "te_a")
+        at.run().button(key="tt_sel_delete_te_a").click().run()
+        results.append(check("Time Tracker: Delete asks first and removes nothing",
+                              (len(at.exception), _asking(at), stored()), (0, 1, ["te_a", "te_b"])))
+        at.run()
+        results.append(check("Time Tracker: the delete question survives a rerun (the clock "
+                              "causes one a minute)", _asking(at), 1))
+        at.button(key="tt_sel_ask_keep").click().run()
+        results.append(check("Time Tracker: 'Keep it' withdraws the question and keeps the entry",
+                              (_asking(at), stored()), (0, ["te_a", "te_b"])))
+        at.button(key="tt_sel_delete_te_a").click().run()
+        at.button(key="tt_sel_close_te_a").click().run()
+        at.session_state["tt_selected"] = ("tracked", "te_a")
+        at.run()
+        results.append(check("Time Tracker: a reopened block isn't still asking to be deleted",
+                              _asking(at), 0))
+        at.button(key="tt_sel_delete_te_a").click().run()
+        at.button(key="tt_sel_ask_yes").click().run()
+        results.append(check("Time Tracker: 'Yes, delete' removes that entry only",
+                              (len(at.exception), _asking(at), stored()), (0, 0, ["te_b"])))
+
+        k.save_time_entries(k.start_entry(k.load_time_entries(), pd.Timestamp.now(),
+                                          description="first"))
+        at.run().button(key="tt_discard").click().run()
+        results.append(check("Time Tracker: Discard asks first and removes nothing",
+                              (len(at.exception), _asking(at), stored()), (0, 1, ["first", "te_b"])))
+        k.save_time_entries(k.start_entry(k.load_time_entries(), pd.Timestamp.now(),
+                                          description="second"))
+        at.run()
+        results.append(check("Time Tracker: a Discard question doesn't carry over to a newer timer",
+                              _asking(at), 0))
+        at.button(key="tt_discard").click().run()
+        at.button(key="tt_ask_discard_yes").click().run()
+        results.append(check("Time Tracker: 'Yes, discard' removes the running entry only",
+                              (len(at.exception), _asking(at), stored()), (0, 0, ["first", "te_b"])))
+    return results
+
+
+def test_planner_delete():
+    """Both Planner deletes ask first, same setup as test_special_projects_page."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+        blocks = k.load_planner_blocks()
+        for ident, start, end in (("pb_a", 9, 10), ("pb_b", 11, 12), ("pb_c", 0, None)):
+            blocks = k.add_planner_block(
+                blocks, today + pd.Timedelta(start, "h"),
+                None if end is None else today + pd.Timedelta(end, "h"), id=ident, description=ident)
+        k.save_planner_blocks(blocks)
+
+        def stored():
+            return sorted(k.load_planner_blocks()["id"])
+
+        page = str(sb.dashboard / "pages" / "10_Planner.py")
+        at = AppTest.from_file(page, default_timeout=60)
+        at.session_state["pl_view"] = "Week"
+        at.session_state["pl_block_selected"] = ("planner", "pb_a")
+        at.run().button(key="pl_blk_delete_pb_a").click().run()
+        results.append(check("Planner week: Delete asks first and removes nothing",
+                              (len(at.exception), _asking(at), stored()),
+                              (0, 1, ["pb_a", "pb_b", "pb_c"])))
+        at.button(key="pl_blk_close_pb_a").click().run()
+        at.session_state["pl_block_selected"] = ("planner", "pb_a")
+        at.run()
+        results.append(check("Planner week: a reopened block isn't still asking to be deleted",
+                              _asking(at), 0))
+        at.button(key="pl_blk_delete_pb_a").click().run()
+        at.button(key="pl_ask_block_yes").click().run()
+        results.append(check("Planner week: 'Yes, delete' removes that block only",
+                              (len(at.exception), _asking(at), stored()), (0, 0, ["pb_b", "pb_c"])))
+
+        at = AppTest.from_file(page, default_timeout=60)
+        at.session_state["pl_month_selected"] = today.date()
+        at.run().button(key="pl_item_delete_pb_b").click().run()
+        results.append(check("Planner month: Delete asks once, not on every item, and removes "
+                              "nothing", (len(at.exception), _asking(at), stored()),
+                              (0, 1, ["pb_b", "pb_c"])))
+        at.button(key="pl_day_close").click().run()
+        at.session_state["pl_month_selected"] = today.date()
+        at.run()
+        results.append(check("Planner month: a reopened day isn't still asking to delete",
+                              _asking(at), 0))
+        at.button(key="pl_item_delete_pb_c").click().run()
+        at.button(key="pl_ask_item_keep").click().run()
+        results.append(check("Planner month: 'Keep it' withdraws the question and keeps the item",
+                              (_asking(at), stored()), (0, ["pb_b", "pb_c"])))
+        at.button(key="pl_item_delete_pb_b").click().run()
+        at.button(key="pl_ask_item_yes").click().run()
+        results.append(check("Planner month: 'Yes, delete' removes that item only",
+                              (len(at.exception), _asking(at), stored()), (0, 0, ["pb_c"])))
+    return results
+
+
+def test_special_projects_page():
+    """The page's own wiring, run through AppTest on made-up projects in a sandbox. AppTest
+    always runs the whole page, so this can show WHICH rerun an edit asks for, not that the
+    browser redrew the right parts."""
+    results = []
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    real_rerun, scopes = st.rerun, []
+
+    def rerun(*args, **kwargs):
+        scopes.append(kwargs.get("scope", "app"))
+        return real_rerun(*args, **kwargs)
+
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        k.save_goals(pd.DataFrame([
+            _rating_row("Alpha"), _rating_row("Beta"),
+            _rating_row("Closed", Completed="2026-01-01")]))
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Beta"}], {})
+        _write_empty_timelog(k)
+        parent = _task("parent", due="2020-01-01")
+        k.save_project_tasks({
+            "Alpha": [parent, _task("child", level=1), _task("sibling")],
+            "Beta": [_task("undated")], "Closed": [_task("closed task", due="2020-01-01")],
+            "Deleted": [_task("deleted task", due="2020-01-01")]})
+
+        def page(project="Alpha", **state):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "2_Special_Projects.py"),
+                                   default_timeout=60)
+            at.session_state["selected_project_name"] = project
+            for key, value in state.items():
+                at.session_state[key] = value
+            return at
+
+        def rename(at, new):
+            at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+            at.text_input(key="gname_Alpha").set_value(new)
+            return next(b for b in at.button if b.label == "💾 Save project").click().run()
+
+        at = page().run()
+        text = " ".join(m.value for m in at.markdown)
+        results.append(check("Special Projects page: runs, and Behind lists only open projects "
+                              "still on the sheet",
+                              (len(at.exception), "#### ⚠️ Behind (1)" in text,
+                               "closed task" in text, "deleted task" in text),
+                              (0, True, False, False)))
+
+        at = rename(page().run(), "BETA")
+        results.append(check("Special Projects page: a name differing only in case is refused",
+                              (len(at.error), sorted(k.load_goals()["Project"])),
+                              (1, ["Alpha", "Beta", "Closed"])))
+
+        st.rerun = rerun
+        try:
+            first = {}
+            for project in ("Alpha", "Beta"):
+                at = page(project).run()
+                scopes.clear()
+                at.button(key=f"add_top_{project}").click().run()
+                first[project] = scopes[0]
+            results.append(check("Special Projects page: Add task redraws the whole page only "
+                                  "when the project is on the timeline", first,
+                                  {"Alpha": "app", "Beta": "fragment"}))
+            sibling = k.load_project_tasks()["Alpha"][2]["id"]
+            at = page(structure_Alpha=True).run()
+            moves = []
+            for button in ("in", "out"):
+                scopes.clear()
+                at.button(key=f"{button}_{sibling}").click().run()
+                moves.append(scopes[0])
+            results.append(check("Special Projects page: moving a task out of or into the top "
+                                  "level redraws the whole page", moves, ["app", "app"]))
+        finally:
+            st.rerun = real_rerun
+        at.button(key=f"add_{parent['id']}").click().run()
+        results.append(check("Special Projects page: a new sub-task lands after the existing ones",
+                              [(t["text"], t["level"]) for t in k.load_project_tasks()["Alpha"]][:4],
+                              [("parent", 0), ("child", 1), ("", 1), ("sibling", 0)]))
+
+        at = page(show_ratings_table=True)
+        at.query_params["readonly"] = "1"
+        at.run()
+        table = next(d.value for d in at.dataframe if "Completed" in d.value.columns)
+        results.append(check("Special Projects page: the read-only table keeps both dates as text",
+                              [pd.api.types.is_datetime64_any_dtype(table[c])
+                               for c in ("Completed", "Last Updated")], [False, False]))
+
+        def locked(*_):
+            raise PermissionError("open in Excel")
+
+        g.rename_development = locked
+        at = rename(page().run(), "Alpha 2")
+        advice = " ".join(w.value for w in at.warning)
+        results.append(check("Special Projects page: a rename gains.xlsx missed says how to fix it",
+                              ("Alpha 2" in list(k.load_goals()["Project"]),
+                               "by hand in the Project column of its Overview sheet" in advice),
+                              (True, True)))
+    return results
+
+
+def test_reuse_count_and_repeat_development():
+    results = []
+    with _Sandbox() as sb:
+        k, g = sb.imports("kpi_data", "kpi_gains_editor")
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "SP01", "Project": "Listed"}, {"ID": "SP02", "Project": "Typed"}],
+            came_from_by_id={"SP01": "GEN_001, IMG_002"})
+        sheets = k.load_gains_sheets()
+        sheets["Reuse"]["Came from (n)"] = [2, 1]
+        k.save_gains_sheets(sheets)
+        for dev in ("SP01", "SP02"):
+            g._save_reuse(dev, [], [], [], False)
+        reuse = k.load_gains_sheets()["Reuse"].set_index("ID")["Came from (n)"]
+        results.append(check("_save_reuse: clearing the ids clears their count, a typed-only "
+                              "count stays", (bool(pd.isna(reuse["SP01"])), reuse["SP02"]),
+                              (True, 1)))
+        again = g.add_development("listed", "Special Project", "", "", "")
+        results.append(check("add_development: a name already on file keeps its one row",
+                              (again, len(k.load_gains_sheets()["Overview"])), ("SP01", 2)))
+        opts = g._with_unresolved(["GEN_001", "gone"], {"GEN_001 title": "GEN_001"})
+        results.append(check("_with_unresolved: every default is a real option",
+                              (g._labels_for(["GEN_001", "gone"], opts), opts["gone"]),
+                              (["GEN_001 title", "gone"], "gone")))
+    return results
+
+
+def test_load_goals_migrations():
+    results = []
+    with _sandboxed_kd() as k:
+        def load(rows):
+            pd.DataFrame(rows).to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings",
+                                        index=False)
+            return k.load_goals()
+
+        # A sheet from before "Active" / "Delivered" / "Completed" were columns.
+        old = [{"Goal": "g", "Project": name, "Status": status, "Development": 2, "Impact": 2,
+                "Maintenance": 1, "Visibility": 1}
+               for name, status in (("Shipped", "Delivered"), ("Retired", "Deprecated"),
+                                    ("Plain", None))]
+        g = load(old)
+        results.append(check("load_goals migration: Status 'Delivered' moves to its own flag",
+                              (list(g["Delivered"]), list(g["Status"])),
+                              ([True, False, False], ["", "Deprecated", ""])))
+        results.append(check("load_goals migration: Active defaults to not-Deprecated",
+                              list(g["Active"]), [True, False, True]))
+
+        g = load([_rating_row("Done", Completed="2026-03-01", Status="Delivered"),
+                  _rating_row("Open", Active=False), _rating_row("Junk", Completed="soon")])
+        results.append(check("load_goals: an already-migrated sheet is not migrated again",
+                              (list(g["Delivered"]), g.loc[0, "Status"], list(g["Active"])),
+                              ([False, False, False], "Delivered", [True, False, True])))
+        results.append(check("load_goals: _completed is a date or None, _finished follows it",
+                              (list(g["_completed"]), list(g["_finished"])),
+                              ([date(2026, 3, 1), None, None], [True, False, False])))
+        results.append(check("load_goals: Completed stays plain text, unparseable kept as typed",
+                              list(g["Completed"]), ["2026-03-01", "", "soon"]))
+    return results
+
+
+def test_collaboration_level_by_name():
+    results = []
+    overview = pd.DataFrame({
+        "Project": ["  My Project ", "Open Toolkit", "Solo"],
+        kd.GAIN_COLLAB_COL: ["Collaborative", "Minor contribution from me", float("nan")],
+    })
+    lookup = kd.collaboration_level_by_name(overview)
+    results.append(check("collaboration_level_by_name: joined on the normalised name",
+                          kd.collaboration_level_for("my project", lookup), "Collaborative"))
+    kd.NAME_ALIASES["toolkit"] = "open toolkit"  # the app ships with no aliases of its own
+    try:
+        by_alias = kd.collaboration_level_for("Toolkit", lookup)
+    finally:
+        del kd.NAME_ALIASES["toolkit"]
+    results.append(check("collaboration_level_by_name: a known alias finds the same row",
+                          by_alias, "Minor contribution from me"))
+    results.append(check("collaboration_level_by_name: blank cell and unknown name both -> ''",
+                          [kd.collaboration_level_for(n, lookup) for n in ("Solo", "Nobody")],
+                          ["", ""]))
+    return results
+
+
+def _goals_frame(*rows):
+    g = pd.DataFrame(list(rows))
+    g["_finished"] = [bool(c) for c in g["Completed"]]
+    g["_completed"] = [date.fromisoformat(c) if c else None for c in g["Completed"]]
+    g["_x"], g["_y"] = g["Development"], g["Impact"]
+    return g
+
+
+def test_fig_goals_at_a_glance():
+    results = []
+    empty = _goals_frame(_rating_row("x")).iloc[0:0]
+    results.append(check("fig_goals_at_a_glance: no projects -> no traces, no crash",
+                          len(kc.fig_goals_at_a_glance(empty).data), 0))
+
+    def bubbles_checks_key(goals):
+        fig = kc.fig_goals_at_a_glance(goals)
+        bubbles = [t for t in fig.data if t.mode == "markers+text"]
+        checks = [t for t in fig.data if t.mode == "text"]
+        key = [t.name for t in fig.data if t.legend == "legend2"]
+        return (sum(len(t.x) for t in bubbles), sum(len(t.x) for t in checks), len(key))
+
+    results.append(check(
+        "fig_goals_at_a_glance: one bubble per project, one check per finished one, and a "
+        "Finished key",
+        bubbles_checks_key(_goals_frame(_rating_row("a", Completed="2026-01-01"),
+                                        _rating_row("b", Type="T"), _rating_row("c"))),
+        (3, 1, 1)))
+    results.append(check(
+        "fig_goals_at_a_glance: nothing finished or faded -> no checks, no key",
+        bubbles_checks_key(_goals_frame(_rating_row("a"))), (1, 0, 0)))
+
+    goals = _goals_frame(
+        _rating_row("a", Type="T1", Field="Imaging", Completed="2026-01-01"),
+        _rating_row("b", Type="T1", Field="Proteomics"),
+        _rating_row("c", Type="T2", Field="Imaging"))
+    goals["_collab_level"] = ["", "Collaborative", "Minor contribution from me"]
+
+    def parts(color_by):
+        data = kc.fig_goals_at_a_glance(goals, color_by=color_by).data
+        return ([t for t in data if t.mode == "markers" and t.legend != "legend2"],
+                [t for t in data if t.mode == "markers+text"],
+                [t for t in data if t.mode == "text"])
+
+    swatches, bubbles, checks = parts("Type")
+    opacity = {c[0]: o for t in bubbles for c, o in zip(t.customdata, t.marker.opacity)}
+    results.append(check("fig_goals_at_a_glance: opacity steps down with each collaboration level",
+                          opacity["a"] > opacity["b"] > opacity["c"], True))
+    results.append(check("fig_goals_at_a_glance: a group's swatch, bubbles and checks share one "
+                          "legendgroup, so they hide together",
+                          ([t.legendgroup for t in swatches], [t.legendgroup for t in bubbles],
+                           [t.legendgroup for t in checks]), (["T1", "T2"], ["T1", "T2"], ["T1"])))
+    # The app ships with nothing pinned, so this pins two made-up groups for the one call.
+    saved = kc.GOAL_PINNED_COLOR_SLOTS, kc.GOAL_LEGEND_ABOVE
+    kc.GOAL_PINNED_COLOR_SLOTS = {"Proteomics": 5}
+    kc.GOAL_LEGEND_ABOVE = {"Proteomics": "Imaging"}
+    try:
+        swatches, bubbles, _ = parts("Field")
+    finally:
+        kc.GOAL_PINNED_COLOR_SLOTS, kc.GOAL_LEGEND_ABOVE = saved
+    results.append(check("fig_goals_at_a_glance: color_by='Field' regroups the bubbles, and "
+                          "a pinned group is listed above its partner",
+                          ([t.legendgroup for t in swatches], sorted(len(t.x) for t in bubbles)),
+                          (["Proteomics", "Imaging"], [1, 2])))
+    pinned = {t.legendgroup: t.marker.color for t in swatches}
+    slot = kd.TL_PALETTE[5]
+    results.append(check("fig_goals_at_a_glance: a pinned group keeps its own colour, nobody else's",
+                          (pinned["Proteomics"], pinned["Imaging"] == slot),
+                          (slot, False)))
+    return results
+
+
+def test_fig_task_timeline():
+    results = []
+    for label, tasks in (("no tasks", []), ("only undated tasks", [_task()])):
+        results.append(check(f"fig_task_timeline: {label} -> no traces",
+                              len(kc.fig_task_timeline(tasks, "p").data), 0))
+    fig = kc.fig_task_timeline([_task("span", start="2099-01-01", due="2099-01-03"),
+                                _task("dot", due="2099-02-01"), _task("undated")], "p")
+    results.append(check("fig_task_timeline: a span is a bar, a single date a dot, undated "
+                          "skipped", [(t.type, len(t.y)) for t in fig.data],
+                          [("bar", 1), ("scatter", 1)]))
+    bar = kc.fig_task_timeline([_task(start="2099-01-10", due="2099-01-01")], "p").data[0]
+    results.append(check("fig_task_timeline: backwards dates are swapped, width stays positive",
+                          (pd.Timestamp(bar.base[0]), bar.x[0] > 0),
+                          (pd.Timestamp("2099-01-01"), True)))
+    return results
+
+
+def test_fig_all_projects_timeline():
+    results = []
+    for label, tasks in (("no projects", {}), ("only undated tasks", {"P": [_task()]})):
+        results.append(check(f"fig_all_projects_timeline: {label} -> no traces",
+                              len(kc.fig_all_projects_timeline(tasks).data), 0))
+    fig = kc.fig_all_projects_timeline({
+        "P": [_task(due="2099-01-05", done=True), _task(due="2099-03-05"),
+              _task(level=1, due="2099-02-01", done=True),
+              _task(level=1, due="2099-02-02", done=True)],
+        "Undated": [_task()],
+    })
+    results.append(check("fig_all_projects_timeline: a track and a fill per status, undated "
+                          "project skipped",
+                          (len(fig.data), [list(t.customdata[0]) for t in fig.data]),
+                          (2, [["P"], ["P"]])))
+    results.append(check("fig_all_projects_timeline: done/total counts top-level tasks only",
+                          list(fig.data[0].text), ["1/2"]))
+    track, fill = fig.data
+    results.append(check("fig_all_projects_timeline: and the tooltip says so",
+                          "1/2 top-level tasks done" in track.hovertext[0], True))
+    results.append(check("fig_all_projects_timeline: the fill is the done share of the track",
+                          fill.x[0] / track.x[0], 0.5))
+    results.append(check("fig_all_projects_timeline: track and fill share a legendgroup, so a "
+                          "legend click hides both",
+                          (track.legendgroup, fill.legendgroup), ("On track", "On track")))
+    results.append(check("fig_all_projects_timeline: the labelled trace sets selected.textfont "
+                          "(Plotly.js throws on a click without it)",
+                          track.selected.textfont.color is not None, True))
+    # Start planned after the only due date: without the swap the bar would run backwards.
+    bar = kc.fig_all_projects_timeline(
+        {"P": [_task(start="2099-05-10"), _task(due="2099-01-10")]}).data[0]
+    results.append(check("fig_all_projects_timeline: backwards dates are swapped, width stays "
+                          "positive", (pd.Timestamp(bar.base[0]), bar.x[0] > 0),
+                          (pd.Timestamp("2099-01-01"), True)))
+    return results
+
+
+def test_fig_tools_counts_and_special_project_hours():
+    results = []
+    fig = kc.fig_tools_counts(pd.Series([], dtype=object), "t", "#000000")
+    results.append(check("fig_tools_counts: empty input -> no traces", len(fig.data), 0))
+    fig = kc.fig_tools_counts(pd.Series(["a", "a ", "", None]), "t", "#000000")
+    results.append(check("fig_tools_counts: trimmed values count together, blanks share one bar",
+                          (len(fig.data), sorted(int(v) for v in fig.data[0].x)), (1, [2, 2])))
+    hover = [kc.fig_tools_counts(pd.Series(["a", "a"]), "t", "#000000", **kw).data[0].hovertext[0]
+             for kw in ({}, {"noun": "project"})]
+    results.append(check("fig_tools_counts: the tooltip counts tools unless told otherwise", hover,
+                          ["<b>a</b><br>2 tools", "<b>a</b><br>2 projects"]))
+
+    cols = ["Special project name", "Hours (exact)", "Project", "Category"]
+    fig = kc.fig_hours_by_special_project(pd.DataFrame(columns=cols))
+    results.append(check("fig_hours_by_special_project: empty log -> no traces",
+                          len(fig.data), 0))
+    fig = kc.fig_hours_by_special_project(pd.DataFrame(
+        [["A", 1.0, "P1", "Maintenance"], ["A", 2.0, "P1", "Projects"],
+         ["B", 5.0, "P2", "Projects"], ["", 9.0, "P3", "Projects"]], columns=cols))
+    results.append(check(
+        "fig_hours_by_special_project: two stacked traces, untagged rows excluded, ordered "
+        "by total",
+        [(t.name, list(t.x), list(t.y)) for t in fig.data],
+        [("Non-Maintenance", ["B", "A"], [5.0, 2.0]), ("Maintenance", ["B", "A"], [0.0, 1.0])]))
+    return results
+
+
+def test_place_bubble_labels_returns_one_candidate_per_point():
+    # What the solver RETURNS only. Where a label ends up drawn is not something this (or the
+    # figure object) can show -- that needs the rendered chart.
+    results = []
+    results.append(check("_place_bubble_labels: no points -> []",
+                          kc._place_bubble_labels([], [], 0, 6), []))
+    point = dict(x=3, y=3, rx=0.2, ry=0.2, w=1.0, h=0.3)
+    positions = kc._place_bubble_labels([point, dict(point), dict(point, x=5)], [], 0, 6)
+    results.append(check(
+        "_place_bubble_labels: one known position per point, coincident points included",
+        (len(positions), set(positions) <= set(kc._GOAL_LABEL_CANDIDATES)), (3, True)))
     return results
 
 
@@ -4291,7 +5227,7 @@ def main():
     all_results += test_tracker_breakdown()
     all_results += test_entry_mutators()
     all_results += test_ics_parser()
-    all_results += test_task_add_subtask_insertion()
+    all_results += test_subtree_end()
     all_results += test_planner_store_round_trip()
     all_results += test_planner_done_derivation()
     all_results += test_planner_segments()
@@ -4311,6 +5247,31 @@ def main():
     all_results += test_resolve_from_event_key()
     all_results += test_week_add_from_event_key_survives_a_failed_save()
     all_results += test_timed_item_starts_here_agrees_with_the_grid()
+    all_results += test_normalize_task_keys()
+    all_results += test_task_store_and_excel_mirror()
+    all_results += test_rename_project_tasks()
+    all_results += test_task_date_helpers()
+    all_results += test_task_schedule_cutoffs()
+    all_results += test_predicted_end_fallback_order()
+    all_results += test_export_tasks_to_excel()
+    all_results += test_save_goals()
+    all_results += test_unreadable_goal_dates_survive_a_save()
+    all_results += test_grid_name_problem()
+    all_results += test_name_taken_and_open_project_tasks()
+    all_results += test_rename_development()
+    all_results += test_special_projects_page()
+    all_results += test_tools_page()
+    all_results += test_time_tracker_delete()
+    all_results += test_planner_delete()
+    all_results += test_reuse_count_and_repeat_development()
+    all_results += test_load_goals_migrations()
+    all_results += test_stored_stamps_not_in_iso()
+    all_results += test_collaboration_level_by_name()
+    all_results += test_fig_goals_at_a_glance()
+    all_results += test_fig_task_timeline()
+    all_results += test_fig_all_projects_timeline()
+    all_results += test_fig_tools_counts_and_special_project_hours()
+    all_results += test_place_bubble_labels_returns_one_candidate_per_point()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

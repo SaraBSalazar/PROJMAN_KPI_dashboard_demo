@@ -1191,6 +1191,15 @@ GOAL_LABEL_GAP_PX = 3.0
 GOAL_MIN_CHART_PX = 820
 GOAL_CHART_HEIGHT_PX = 650
 GOAL_MARGIN_L, GOAL_MARGIN_R, GOAL_MARGIN_T, GOAL_MARGIN_B = 70, 150, 100, 60
+# Colours go by project count, biggest group first. To pin one group to a fixed colour that no
+# other group can be given, map its name to a TL_PALETTE slot, e.g. {"Proteomics": 5}.
+GOAL_PINNED_COLOR_SLOTS = {}
+# Legend order is the sheet's order of first appearance. To place one group directly above
+# another, map the upper name to the lower, e.g. {"Proteomics": "Imaging"}.
+GOAL_LEGEND_ABOVE = {}
+GOAL_LEGEND_WRAP = 18  # characters per line in the colour legend
+# Tighter for the key, whose phrases are long, so it stays about as narrow as the list above it.
+GOAL_KEY_WRAP = 13
 
 # Only the four positions that keep the label squared up with its bubble. The diagonal
 # sectors ("top right" and friends) are deliberately NOT offered: Plotly anchors a diagonal
@@ -1338,7 +1347,10 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
     blank = raw_groups == ""
     counts = raw_groups[~blank].value_counts()
     group_order = sorted(counts.index, key=lambda v: -counts[v])
-    colors = {v: palette[i % len(palette)] for i, v in enumerate(group_order)}
+    free_slots = [i for i in range(len(palette)) if i not in GOAL_PINNED_COLOR_SLOTS.values()]
+    unpinned = [v for v in group_order if v not in GOAL_PINNED_COLOR_SLOTS]
+    colors = {v: palette[free_slots[i % len(free_slots)]] for i, v in enumerate(unpinned)}
+    colors.update({v: palette[slot] for v, slot in GOAL_PINNED_COLOR_SLOTS.items()})
     no_value_label = f"(no {color_by.lower()} set)"
     group_labels = pd.Series(
         [no_value_label if b else v for b, v in zip(blank, raw_groups)], index=goals_df.index,
@@ -1369,7 +1381,7 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
     fig = go.Figure()
 
     # Quadrant washes: very low alpha so they read as a background, never competing with
-    # the goal-colored bubbles. Labels wear muted ink rather than the tint hue, which would
+    # the coloured bubbles. Labels wear muted ink rather than the tint hue, which would
     # be unreadable against one of the two surfaces.
     axis_lo, axis_hi = 0, 6
     # Data units <-> pixels, for the label solver below. Derived from the PLOT area (the
@@ -1435,6 +1447,23 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
         index=goals_df.index,
     )
 
+    # The colour legend is drawn by these empty traces, not by the bubbles: Plotly copies a
+    # legend swatch from its trace's first point, so a finished or faded first bubble gave the
+    # whole group a green ring or a washed-out colour.
+    legend_order = list(group_labels.unique())
+    for upper, lower in GOAL_LEGEND_ABOVE.items():
+        if upper in legend_order and lower in legend_order:
+            legend_order.remove(upper)
+            legend_order.insert(legend_order.index(lower), upper)
+    for label in legend_order:
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", legendgroup=label,
+            name=_wrap_label(label, width=GOAL_LEGEND_WRAP),
+            marker=dict(size=13, color=group_colors[group_labels == label].iloc[0],
+                        opacity=FULL_OPACITY),
+            hoverinfo="skip",
+        ))
+
     for label in group_labels.unique():
         sub = goals_df[group_labels == label]
         sub_finished = finished.loc[sub.index]
@@ -1449,13 +1478,18 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
             text=wrapped.loc[sub.index], textposition=textpos.loc[sub.index],
             textfont=dict(size=9, color=INK),
             hovertext=hover_text.loc[sub.index], hoverinfo="text",
-            customdata=[[p] for p in sub["Project"]], name=label,
+            customdata=[[p] for p in sub["Project"]], name=label, legendgroup=label,
+            showlegend=False,
         ))
 
     # The check rides in its own text trace on top of the bubbles (a marker can't carry a
     # glyph), sized off each bubble's own diameter so it still fits a 1-star-visibility dot.
-    done = goals_df[finished]
-    if len(done):
+    # One trace per colour group, in that group's legendgroup, so hiding a group takes its
+    # checks with it. A second loop, so every check still draws above every bubble.
+    for label in group_labels.unique():
+        done = goals_df[(group_labels == label) & finished]
+        if not len(done):
+            continue
         # Plotly's own area sizing: with sizeref = 2*max/(55**2) a bubble's drawn diameter
         # is 55*sqrt(v / (2*max)) px, floored at sizemin=8.
         glyph_sizes = [
@@ -1467,30 +1501,36 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
             textposition="middle center",
             textfont=dict(size=glyph_sizes, color="white", family=FONT_FAMILY),
             hovertext=hover_text.loc[done.index], hoverinfo="text",
-            customdata=[[p] for p in done["Project"]], showlegend=False,
+            customdata=[[p] for p in done["Project"]], legendgroup=label, showlegend=False,
         ))
-        # Legend-only entry: an empty bubble wearing the same green ring, so the chart
-        # explains its own mark instead of needing a caption to.
+    # The key: what the ring and the fading mean. These are empty traces that explain an
+    # encoding and filter nothing, so they live in a second, boxed legend (legend2) that
+    # ignores clicks, apart from the colour legend, whose entries do filter.
+    if finished.any():
+        # An empty bubble wearing the same green ring, so the chart explains its own mark
+        # instead of needing a caption to.
         fig.add_trace(go.Scatter(
-            x=[None], y=[None], mode="markers", name="✓ Finished",
+            x=[None], y=[None], mode="markers", name="✓ Finished", legend="legend2",
             marker=dict(size=13, color="rgba(0,0,0,0)", line=dict(color=TL_GOOD, width=2.5)),
             hoverinfo="skip",
         ))
-    # Opacity-encoding legend entries -- one per grade that actually draws faded, each only
+    # Opacity-encoding key entries -- one per grade that actually draws faded, each only
     # when at least one bubble carries it, same "never advertise an encoding that isn't on
     # screen" rule the lineage tree's own legend groups follow. Both entries (not just the
-    # lightest) exist because this is now a 3-tier gradient, not an on/off flag -- without the
-    # middle entry, a "Collaborative" bubble's half-light opacity would have nothing on the
-    # legend explaining why it looks different from a full-opacity one.
+    # lightest) exist because this is a 3-tier gradient, not an on/off flag -- without the
+    # middle entry, a "Collaborative" bubble's half-light opacity would have nothing
+    # explaining why it looks different from a full-opacity one.
     if (collab_level == "Collaborative").any():
         fig.add_trace(go.Scatter(
-            x=[None], y=[None], mode="markers", name="Collaborative (half-light)",
+            x=[None], y=[None], mode="markers", name=_wrap_label("Collaborative (half-light)", width=GOAL_KEY_WRAP),
+            legend="legend2",
             marker=dict(size=13, color=MUTED, opacity=COLLABORATIVE_OPACITY),
             hoverinfo="skip",
         ))
     if (collab_level == "Minor contribution from me").any():
         fig.add_trace(go.Scatter(
-            x=[None], y=[None], mode="markers", name="Minor contribution from me (lightest)",
+            x=[None], y=[None], mode="markers", name=_wrap_label("Minor contribution from me (lightest)", width=GOAL_KEY_WRAP),
+            legend="legend2",
             marker=dict(size=13, color=MUTED, opacity=MINOR_CONTRIBUTION_OPACITY),
             hoverinfo="skip",
         ))
@@ -1498,7 +1538,7 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
                       showgrid=True, gridcolor=GRID)
     fig.update_yaxes(title_text="Impact (stars)", range=[axis_lo, axis_hi], dtick=1,
                       showgrid=True, gridcolor=GRID)
-    layout = base_layout("Goals at a glance", width=950, height=650)
+    layout = base_layout("Goals at a glance", width=950, height=GOAL_CHART_HEIGHT_PX)
     layout["title"]["text"] = (
         "Goals at a glance<br>"
         f"<span style='font-size:11px;color:{MUTED}'>Quadrants split low (1-2★) from high "
@@ -1508,14 +1548,24 @@ def fig_goals_at_a_glance(goals_df, color_by="Type"):
     # Vertical, beside the plot area -- not a horizontal legend at paper y>1, which plants it
     # in the header row right next to the two-line title/subtitle above. Same fix already
     # applied to fig_reuse_both_directions/fig_audience_outputs (2026-12-07/08):
-    # that header-row spot visibly collides with the subtitle. itemsizing="constant" forces a
-    # uniform, larger legend swatch -- without it the data-driven marker size (sizemode="area")
-    # leaves the swatches small and unrelated to the real bubbles on screen.
+    # that header-row spot visibly collides with the subtitle. itemsizing="constant" draws every
+    # swatch at Plotly's one fixed size, whatever marker size its (empty) legend trace carries.
+    # Both legends spell their fonts out: Streamlit's theme styles `legend` but not `legend2`,
+    # which otherwise draws the key larger than the list above it.
+    key_font = dict(size=12)
+    key_title_font = dict(size=12, color=MUTED)
     fig.update_layout(
         **layout,
-        legend=dict(title=dict(text=color_by), itemsizing="constant",
+        # tracegroupgap=0: legendgroup (for the checks) would otherwise space the entries out.
+        legend=dict(title=dict(text=color_by, font=key_title_font), font=key_font,
+                    itemsizing="constant", tracegroupgap=0,
                     x=1.02, y=1, xanchor="left", yanchor="top"),
-        margin=dict(l=70, r=150, t=100, b=60),
+        # Bottom of the same margin, so it can't be read as more of the list above.
+        legend2=dict(title=dict(text="Key", font=key_title_font), font=key_font, itemsizing="constant",
+                     itemclick=False, itemdoubleclick=False,
+                     bordercolor=TL_BASELINE, borderwidth=1,
+                     x=1.02, y=0, xanchor="left", yanchor="bottom"),
+        margin=dict(l=GOAL_MARGIN_L, r=GOAL_MARGIN_R, t=GOAL_MARGIN_T, b=GOAL_MARGIN_B),
     )
     return fig
 
@@ -1920,11 +1970,13 @@ HOVER_NAME_LIMIT = 12  # keep a tooltip readable when a category holds many tool
 HOVER_TASK_LIMIT = 10  # ditto for a project's task list in the timeline tooltip
 
 
-def fig_tools_counts(series, title, color, names=None, empty_text="No tools yet"):
+def fig_tools_counts(series, title, color, names=None, empty_text="No tools yet",
+                     noun="tool"):
     """Horizontal count-per-value bars for one dimension of the tools inventory (Type of
-    tool / Use / Project Origin). Single series, one hue -- the title names it, counts are
+    tool / Use / Project Origin), or of anything else -- `noun` is what the tooltip says is
+    being counted. Single series, one hue -- the title names it, counts are
     direct-labeled at the bar ends. Pass `names` (the parallel Name column) to list which
-    tools make up each bar in its tooltip."""
+    items make up each bar in its tooltip."""
     cleaned = series.astype(str).str.strip().replace({"": "—", "nan": "—", "None": "—"})
     counts = cleaned.value_counts().sort_values(ascending=True)
 
@@ -1934,7 +1986,7 @@ def fig_tools_counts(series, title, color, names=None, empty_text="No tools yet"
             members.setdefault(category, []).append(name.strip())
 
     def hover_for(category, count):
-        head = f"<b>{category}</b><br>{count} tool{'s' if count != 1 else ''}"
+        head = f"<b>{category}</b><br>{count} {noun}{'s' if count != 1 else ''}"
         listed = members.get(category, [])
         if not listed:
             return head
@@ -1971,7 +2023,7 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
                                axis_range=None):
     """Overview companion to fig_task_timeline: one bar per special project, spanning its
     first planned task date to its predicted completion (`kd.predicted_end` -- the same
-    figure the project card itself shows), labelled with done/total tasks. Status (complete /
+    figure the project card itself shows), labelled with done/total TOP-LEVEL tasks. Status (complete /
     on track / overdue) is encoded as the bar's hue, colour plus the label, never colour
     alone; progress within that status is encoded separately as a solid fill over a paler
     full-width track, so two "On track" projects at 0% and 50% done no longer look identical.
@@ -2049,7 +2101,7 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     colors = {"Complete": TL_GOOD, "On track": RECEIVED_COLOR, "Overdue": TL_CRITICAL}
 
     def hover_for(r):
-        head = (f"<b>{r['name']}</b><br>{r['done']}/{r['total']} tasks done · {r['status']}"
+        head = (f"<b>{r['name']}</b><br>{r['done']}/{r['total']} top-level tasks done · {r['status']}"
                 f"<br>{r['start'].strftime('%b %Y')} → {r['predicted'].strftime('%b %Y')}<br>")
         lines = []
         for task, start, due in r["tasks"][:HOVER_TASK_LIMIT]:
@@ -2074,19 +2126,32 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
         fig.add_trace(go.Bar(
             y=[_wrap_label(r["name"], 26) for r in sub], base=[r["start"] for r in sub],
             x=[(r["end"] - r["start"]).days * ms for r in sub], orientation="h", name=status,
+            # The legend toggles by legendgroup, not by name: without this on both traces a click
+            # hides the track and leaves the solid fill on screen.
+            legendgroup=status,
             marker=dict(color=_rgba(color, 0.28), cornerradius=4,
                         line=dict(color=TL_SURFACE, width=2)),
             text=[f"{r['done']}/{r['total']}" for r in sub], textposition="outside",
             textfont=dict(size=11, color=TL_INK_SECONDARY), cliponaxis=False,
             hovertext=[hover_for(r) for r in sub], hoverinfo="text",
+            # The page's click-to-select reads the project's real name from here (y is wrapped
+            # for display). On BOTH traces: a click can land on either.
+            customdata=[[r["name"]] for r in sub],
+            # Plotly dims whatever isn't selected -- including this bar's own other half, which
+            # would distort the progress fill. The card below is what shows the selection.
+            # `selected.textfont` is not optional: without it Plotly.js throws on the selected
+            # bar's label ("reading 'textfont'") and the click never reaches Streamlit.
+            selected=dict(textfont=dict(color=TL_INK_SECONDARY)),
+            unselected=dict(marker=dict(opacity=1), textfont=dict(color=TL_INK_SECONDARY)),
         ))
         fig.add_trace(go.Bar(
             y=[_wrap_label(r["name"], 26) for r in sub], base=[r["start"] for r in sub],
             x=[(r["end"] - r["start"]).days * ms * (r["done"] / r["total"] if r["total"] else 0)
                for r in sub],
-            orientation="h", name=status, showlegend=False,
+            orientation="h", name=status, legendgroup=status, showlegend=False,
             marker=dict(color=color, cornerradius=4, line=dict(color=TL_SURFACE, width=2)),
-            hoverinfo="skip",
+            hoverinfo="skip", customdata=[[r["name"]] for r in sub],
+            unselected=dict(marker=dict(opacity=1)),
         ))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
@@ -2122,7 +2187,8 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
         **base_layout(title, width=950, height=max(300, 150 + 36 * len(rows))),
         # "overlay", never "stack": stacking makes Plotly lay bars end-to-end from the axis
         # origin and ignore each bar's `base`, so every project started at the same x
-        # instead of in its own month. Each project appears in exactly one trace anyway.
+        # instead of in its own month. It is also what lets each project's solid progress fill
+        # draw on top of its own pale track.
         barmode="overlay", bargap=0.35,
         margin=dict(l=10, r=60, t=80, b=70),  # room for the angled month labels
         legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
