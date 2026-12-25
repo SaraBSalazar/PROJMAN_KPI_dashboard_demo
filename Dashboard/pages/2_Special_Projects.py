@@ -968,6 +968,7 @@ else:
     st.caption(
         "Each project from the month its first planned task falls in to the month it should "
         "finish, labelled with top-level tasks done (the checklist below counts sub-tasks too); "
+        "a red box marks the dates of a late top-level task; "
         "hover a bar for its top-level tasks, click it to open its card. "
         + (f"The axis covers the full {periods[0]['label']} reporting year, extended to the "
            "last planned month when a project runs past it. " if periods else "")
@@ -980,8 +981,9 @@ else:
         selection_mode="points",
         alt="Clickable horizontal timeline bar for every special project, spanning its first "
             "planned task to its predicted finish, with a progress fill for the share of "
-            "top-level tasks done and a colour for whether it's complete, on track, or overdue. Click a bar to "
-            "select that project below.",
+            "top-level tasks done and a colour for whether it's complete, on track, or overdue, and a "
+            "red box over the dates of each late top-level task. Click a bar to select that "
+            "project below.",
     )
     # Read before the selectbox below exists, same as the bubble chart's click above.
     _sync_chart_click(timeline_event, project_names, "_last_raw_timeline_click")

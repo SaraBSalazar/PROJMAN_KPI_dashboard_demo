@@ -2027,6 +2027,9 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     on track / overdue) is encoded as the bar's hue, colour plus the label, never colour
     alone; progress within that status is encoded separately as a solid fill over a paler
     full-width track, so two "On track" projects at 0% and 50% done no longer look identical.
+    "Overdue" means past the PREDICTED END, so a project can be on track with a task that has
+    slipped: each late top-level task also gets a red box on the bar over its own dates, and
+    heads the hover's task list.
     Projects with no dated tasks are skipped, since there is nothing to place on a date axis."""
     today = pd.Timestamp.now().normalize()
     names = list(project_names) if project_names is not None else list(all_tasks)
@@ -2040,6 +2043,32 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     def ts(value):
         parsed = pd.to_datetime(value, errors="coerce")
         return None if pd.isna(parsed) else parsed
+
+    def deadline(start, due):
+        # fig_task_timeline's rule, so both charts call the same tasks late: the finish date,
+        # else the start, and the later of the two when they were entered backwards.
+        return max(d for d in (start, due) if d is not None)
+
+    def late_box(start, due, bar_start, bar_end, first):
+        # The task's own dates -- except the project's first task, which starts where its bar
+        # does (the 1st of the month), or the rounding would leave a gap ahead of it. A single date, or a span too short to see at this scale, is
+        # drawn a week wide, and kept between the bar's ends so it never covers the label.
+        week = pd.Timedelta(days=7)
+        if start is None:
+            lo, hi = due - week, due
+        elif due is None:
+            lo, hi = start, start + week
+        else:
+            lo, hi = sorted((start, due))
+            lo = min(lo, hi - week)
+        if (start if start is not None else due) == first:
+            lo, hi = bar_start, max(hi, bar_start + week)
+        width = hi - lo
+        if lo < bar_start:
+            lo, hi = bar_start, bar_start + width
+        elif lo < bar_end < hi:
+            lo, hi = bar_end - width, bar_end
+        return lo, hi
 
     rows = []
     for name in names:
@@ -2073,6 +2102,12 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             start, predicted = predicted, start
         status = ("Complete" if done == total else
                   "Overdue" if predicted < today else "On track")
+        # (task, start, due, late), top-level only like the done/total count, late ones first
+        # so the hover's HOVER_TASK_LIMIT cut can't hide them behind tasks that are fine.
+        listed = sorted(
+            [(t, a, b, not t.get("done") and deadline(a, b) < today)
+             for t, a, b in dated if t.get("level", 0) == 0],
+            key=lambda r: (not r[3], r[1] if r[1] is not None else r[2]))
         rows.append({
             "name": name,
             # Snap to whole months: a bar begins at the start of the month its first task
@@ -2084,8 +2119,9 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             # Hover listing matches the header's top-level-only scope -- a dated subtask
             # (e.g. FT Motif Search's own) no longer appears here even though it still
             # contributes to the bar's date span via `anchors` above.
-            "tasks": sorted([(t, a, b) for t, a, b in dated if t.get("level", 0) == 0],
-                            key=lambda r: r[1] if r[1] is not None else r[2]),
+            "tasks": listed,
+            "late": [late_box(a, b, month_start(start), month_end(predicted), min(anchors))
+                     for _, a, b, late in listed if late],
         })
 
     fig = go.Figure()
@@ -2104,13 +2140,13 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
         head = (f"<b>{r['name']}</b><br>{r['done']}/{r['total']} top-level tasks done · {r['status']}"
                 f"<br>{r['start'].strftime('%b %Y')} → {r['predicted'].strftime('%b %Y')}<br>")
         lines = []
-        for task, start, due in r["tasks"][:HOVER_TASK_LIMIT]:
-            mark = "✓" if task.get("done") else "•"
+        for task, start, due, late in r["tasks"][:HOVER_TASK_LIMIT]:
+            mark = "✓" if task.get("done") else "!" if late else "•"
             text = (task.get("text") or "").strip() or "(untitled task)"
             when = (f"{start.strftime('%d %b')}–{due.strftime('%d %b')}"
                     if start is not None and due is not None
                     else (start if start is not None else due).strftime("%d %b"))
-            lines.append(f"{mark} {when} — {text}")
+            lines.append(f"{mark} {when} — {text}{' (late)' if late else ''}")
         if len(r["tasks"]) > HOVER_TASK_LIMIT:
             lines.append(f"• …and {len(r['tasks']) - HOVER_TASK_LIMIT} more")
         return head + "<br>".join(lines)
@@ -2153,6 +2189,37 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             hoverinfo="skip", customdata=[[r["name"]] for r in sub],
             unselected=dict(marker=dict(opacity=1)),
         ))
+
+    # Late-task boxes: one trace per status, in that status's legendgroup, so hiding the
+    # status takes them with its bars. hoverinfo="skip" leaves hover and click to the bar
+    # underneath, whose tooltip names the late tasks.
+    for status in colors:
+        boxes = [(r["name"], lo, hi) for r in rows if r["status"] == status for lo, hi in r["late"]]
+        if not boxes:
+            continue
+        fig.add_trace(go.Bar(
+            y=[_wrap_label(name, 26) for name, _, _ in boxes], base=[lo for _, lo, _ in boxes],
+            x=[(hi - lo).days * ms for _, lo, hi in boxes], orientation="h",
+            name="Late task", legendgroup=status, showlegend=False,
+            # The white edge is what sets it apart on an Overdue bar, which is red too.
+            marker=dict(color=TL_CRITICAL, cornerradius=4, line=dict(color=TL_SURFACE, width=2)),
+            hoverinfo="skip", unselected=dict(marker=dict(opacity=1)),
+        ))
+
+    # The key for the red box: an empty trace in its own legend that ignores clicks, as on
+    # fig_goals_at_a_glance. In the status legend, clicking it would grey it out and hide nothing.
+    if any(r["late"] for r in rows):
+        fig.add_trace(go.Scatter(
+            x=[None], y=[None], mode="markers", name="Late task", legend="legend2",
+            marker=dict(symbol="square", size=12, color=TL_CRITICAL), hoverinfo="skip",
+        ))
+        # xref="container" puts it over the project names, clear of the "today" label, and
+        # y=1.0 keeps it under the title (at the status legend's 1.04 it covered it). The font
+        # is spelled out because Streamlit's theme does not style legend2.
+        fig.update_layout(legend2=dict(
+            orientation="h", xref="container", x=0.01, xanchor="left", y=1.0, yanchor="bottom",
+            font=dict(size=12), itemclick=False, itemdoubleclick=False,
+            bordercolor=TL_BASELINE, borderwidth=1))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
     fig.add_annotation(x=today, y=1.02, yref="paper", text="today", showarrow=False,

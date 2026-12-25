@@ -5144,6 +5144,62 @@ def test_fig_all_projects_timeline():
     results.append(check("fig_all_projects_timeline: backwards dates are swapped, width stays "
                           "positive", (pd.Timestamp(bar.base[0]), bar.x[0] > 0),
                           (pd.Timestamp("2099-01-01"), True)))
+
+    # Late-task boxes. "On track" (predicted end 2099) with slipped tasks inside it.
+    ahead = [_task(f"ahead {i}", start="2000-01-01", due="2099-01-01") for i in range(12)]
+    fig = kc.fig_all_projects_timeline({
+        "Slipped": ahead + [_task("late span", start="2001-02-10", due="2001-03-04"),
+                            _task("late due only", due="2001-04-20"),
+                            _task("late start only", start="2001-05-06"),
+                            _task("done", due="2001-02-02", done=True),
+                            _task("late subtask", level=1, due="2001-02-03")],
+        "Fine": [_task(due="2099-01-01"), _task(due="2001-01-01", done=True)],
+        "Past": [_task(due="2001-07-02")],
+    })
+    boxes = {t.legendgroup: t for t in fig.data if t.name == "Late task" and t.type == "bar"}
+
+    def spans(trace):
+        day = 86_400_000
+        return [(y, str(pd.Timestamp(lo).date()),
+                 str((pd.Timestamp(lo) + pd.Timedelta(days=width / day)).date()))
+                for y, lo, width in zip(trace.y, trace.base, trace.x)]
+
+    results.append(check(
+        "fig_all_projects_timeline: a box over each late not-done top-level task's dates (a "
+        "week for a single date, never before the bar starts), none for done, future or "
+        "sub-tasks, or a project with nothing late",
+        {g: sorted(spans(t)) for g, t in boxes.items()},
+        {"On track": [("Slipped", "2001-02-10", "2001-03-04"),
+                      ("Slipped", "2001-04-13", "2001-04-20"),
+                      ("Slipped", "2001-05-06", "2001-05-13")],
+         "Overdue": [("Past", "2001-07-01", "2001-07-08")]}))
+    results.append(check(
+        "fig_all_projects_timeline: a late box stays off the legend and leaves hover and click "
+        "to the bar",
+        [(t.showlegend, t.hoverinfo) for t in boxes.values()], [(False, "skip")] * 2))
+    hover = next(t for t in fig.data if t.type == "bar" and t.name == "On track"
+                 and t.hovertext is not None)
+    listed = hover.hovertext[[c[0] for c in hover.customdata].index("Slipped")].split("<br>")[3:]
+    results.append(check(
+        "fig_all_projects_timeline: late tasks head the tooltip's list, ahead of earlier-"
+        "starting ones that would push them past HOVER_TASK_LIMIT",
+        [(line[0], "(late)" in line) for line in listed[:4]],
+        [("!", True), ("!", True), ("!", True), ("•", False)]))
+    key = [t for t in fig.data if t.legend == "legend2"]
+    results.append(check(
+        "fig_all_projects_timeline: one 'Late task' key, in a legend that ignores clicks",
+        ([(t.name, t.marker.color) for t in key], fig.layout.legend2.itemclick,
+         fig.layout.legend2.itemdoubleclick), ([("Late task", kd.TL_CRITICAL)], False, False)))
+    results.append(check(
+        "fig_all_projects_timeline: no late task -> no key",
+        [t for t in kc.fig_all_projects_timeline({"P": [_task(due="2099-01-01")]}).data
+         if t.legend == "legend2"], []))
+    first = kc.fig_all_projects_timeline(
+        {"P": [_task(start="2001-03-20", due="2001-04-10"), _task(due="2099-01-01")]})
+    box = next(t for t in first.data if t.name == "Late task" and t.type == "bar")
+    results.append(check(
+        "fig_all_projects_timeline: a late FIRST task starts where the bar does, not mid-month",
+        (str(pd.Timestamp(box.base[0]).date()), box.x[0] / 86_400_000), ("2001-03-01", 40)))
     return results
 
 
