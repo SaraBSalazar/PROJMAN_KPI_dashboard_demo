@@ -245,7 +245,7 @@ def build_time_log(projects):
         # two Decembers happen to have the same number of Mondays, a week_bounds() crash on
         # "5th <Month>" the one year they don't.
         rows.append({
-            "Entry": f"DEMO_{entry_id:03d}", "Timesheet updated": random.choice(["Yes", "Yes", "Yes", "No"]),
+            "Entry": f"DEMO_{entry_id:03d}",
             "Category": category, "Hours (exact)": hrs + mins / 60, "Major task name (chart)": major_task,
             "Hrs": hrs, "Min": mins, "Month": month_name,
             "Month and year (chart)": f"{month_name} {monday.year}",
@@ -1185,7 +1185,7 @@ PROJECT_COLS = [
 ]
 MEETING_COLS = ["Project tag", "User Type", "Date", "User Location", "Grupo", "User",
                 "Meeting Outputs", "Time"]
-TIMELOG_COLS = ["Entry", "Timesheet updated", "Category", "Hours (exact)", "Major task name (chart)",
+TIMELOG_COLS = ["Entry", "Category", "Hours (exact)", "Major task name (chart)",
                  "Hrs", "Min", "Month", "Month and year (chart)", "Notes", "Week",
                  "Weekly entry name (chart)", "Year", "Unnamed: 13"]
 GOALS_COLS = ["Goal", "Project", "Description", "Advantages", "Limitations", "Future gain",

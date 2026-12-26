@@ -2022,8 +2022,8 @@ with tab_break:
         st.caption(
             "The week's stretches folded into the shape track_time.csv already has: one row "
             "per project / category / major task / tool / special project. Everything here is "
-            "a proposal — only ticked rows are written, and you can change the hours, the "
-            "Timesheet flag or the note first. Hrs and Min are what gets written: the time log's "
+            "a proposal — only ticked rows are written, and you can change the hours or the "
+            "note first. Hrs and Min are what gets written: the time log's "
             "figure plus or minus whatever tracked time changed since you last sent that row, "
             "so a figure you corrected stays corrected. New rows and rows with such a change "
             "start ticked. A row that differs from the log with no earlier send on record "
@@ -2056,7 +2056,6 @@ with tab_break:
                                          for d, h in enumerate(p["days"]) if h) or "—",
                 "In the log now": "—" if p["current_hours"] is None else kd.format_hm(p["current_hours"]),
                 "Hrs": p["hrs"], "Min": p["min"],
-                "Timesheet": p["current_timesheet"],
                 "Notes": (p["current_notes"] if p["row_index"] is not None
                           else "; ".join(p["descriptions"])),
             } for p in proposals])
@@ -2100,8 +2099,6 @@ with tab_break:
                         help="Where these hours came off — the same split the Breakdown tab "
                              "shows. The time log stores one number for the week, so this is "
                              "the only place the days behind it are visible."),
-                    "Timesheet": st.column_config.SelectboxColumn("Timesheet", options=["Yes", "No", "N/A"],
-                                                                 required=False, width="small"),
                 },
             )
 

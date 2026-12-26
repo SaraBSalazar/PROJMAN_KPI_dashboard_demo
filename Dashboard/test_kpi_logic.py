@@ -393,14 +393,13 @@ def test_apply_week_edits():
     results = []
 
     raw_cols = ["Weekly entry name (chart)", "Category", "Major task name (chart)",
-                "Hrs", "Min", "Timesheet updated", "Tool/AI name", "Special project name",
+                "Hrs", "Min", "Tool/AI name", "Special project name",
                 "Notes", "Hours (exact)"]
     raw_df = pd.DataFrame({
         "Weekly entry name (chart)": ["ProjA", "ProjB", "ProjC"],
         "Category": ["Cat1", "Cat1", "Cat1"],
         "Major task name (chart)": ["TaskA", "TaskB", "TaskC"],
         "Hrs": [1, 2, 0], "Min": [0, 0, 30],
-        "Timesheet updated": ["No", "No", "No"],
         "Tool/AI name": ["", "", ""], "Special project name": ["", "", ""],
         "Notes": ["orig A", "orig B", "orig C"],
         "Hours (exact)": [1.0, 2.0, 0.5],
@@ -412,7 +411,6 @@ def test_apply_week_edits():
         "Category": ["Cat1", "Cat1", "Cat2", ""],
         "Major task name (chart)": ["TaskA", "TaskC", "TaskD", "TaskE"],
         "Hrs": [3, 0, 1, 0], "Min": [15, 30, 0, 0],
-        "Timesheet updated": ["No", "No", "No", "No"],
         "Tool/AI name": ["", "", "", ""], "Special project name": ["", "", "", ""],
         "Notes": ["orig A edited", "orig C", "new D", "new E"],
     }, index=[0, 2, 3, 4])
@@ -463,7 +461,6 @@ def test_accepted_push_rows():
         "Send": pd.Series([True, True, nan, False], dtype=object),
         "Hrs": [nan, 2.0, 1.0, 1.0],
         "Min": [30.0, nan, 0.0, 0.0],
-        "Timesheet": [None, "Yes", "No", "No"],
         "Notes": ["n", None, "", ""],
     })
     try:
@@ -478,8 +475,8 @@ def test_accepted_push_rows():
               (by_project["B"]["hrs"], by_project["B"]["min"]) == (2, 0), True),
         check("push_grid: a cleared or unticked Send is not written",
               sorted(by_project), ["A", "B"]),
-        check("push_grid: cleared Timesheet/Notes stay blank, not 'nan'/'None'",
-              (by_project["A"]["timesheet"], by_project["B"]["notes"]) == ("", ""), True),
+        check("push_grid: a cleared Notes stays blank, not 'None'",
+              by_project["B"]["notes"] == "", True),
     ]
 
 
@@ -514,7 +511,6 @@ def test_timelog_push_preview():
         "Hours (exact)": [2.0, 1.0, 1.5, 1.5],  # ProjD logged twice -> ambiguous to update
     }, index=[0, 1, 2, 3])
     timelog_raw = pd.DataFrame({
-        "Timesheet updated": ["No", "Yes", "No", "No"],
         "Notes": ["existing note A", "note B", "dup1", "dup2"],
     }, index=[0, 1, 2, 3])
 
@@ -604,8 +600,7 @@ def test_push_send_default():
             "Tool/AI name": [""] * len(rows), "Special project name": [""] * len(rows),
             "Hours (exact)": rows,
         })
-        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * len(rows),
-                                    "Notes": [""] * len(rows)})
+        timelog_raw = pd.DataFrame({"Notes": [""] * len(rows)})
         p, = kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
         return p["status"], p["send"]
 
@@ -658,7 +653,7 @@ def test_push_record():
             "Tool/AI name": [""] * n, "Special project name": [""] * n,
             "Hours (exact)": rows,
         })
-        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * n, "Notes": [""] * n})
+        timelog_raw = pd.DataFrame({"Notes": [""] * n})
         segments = pd.DataFrame(
             [dict(project="ProjA", category=category, major_task=task, tool="",
                   special_project="", description="", running=False, day=0,
@@ -736,7 +731,7 @@ def test_push_record():
 
             # What is recorded is the tracked time, not a figure typed into the send table.
             offered = preview(None, 85, {})
-            typed = pd.DataFrame([{"Send": True, "Hrs": 1, "Min": 0, "Timesheet": "", "Notes": ""}])
+            typed = pd.DataFrame([{"Send": True, "Hrs": 1, "Min": 0, "Notes": ""}])
             kd.save_push_record(week_start, kd.accepted_push_rows(offered, typed))
             results.append(check(
                 "push_record: a figure typed in the send table counts as a correction",
@@ -844,7 +839,7 @@ def test_unsent_weeks():
             "_week_sort": [monday] * n, "Project": ["ProjA"] * n, "Category": ["Cat1"] * n,
             "Major task name (chart)": ["Task1"] * n, "Tool/AI name": [""] * n,
             "Special project name": [""] * n, "Hours (exact)": [m / 60 for m in logged]})
-        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * n, "Notes": [""] * n})
+        timelog_raw = pd.DataFrame({"Notes": [""] * n})
         kd.PUSH_RECORD_PATH.unlink(missing_ok=True)
         if sent is not None:
             tags = dict(project="ProjA", category="Cat1", major_task="Task1", tool="",
@@ -5182,7 +5177,7 @@ def test_rename_development():
 
 def _write_empty_timelog(k):
     k.TIMELOG_PATH.write_text(
-        'Entry;Timesheet updated;Category;Hours (exact);Major task name (chart);Hrs;Min;Month;Month and year (chart);Notes;Tool/AI name;Special project name;Week;Weekly entry name (chart);Year;Unnamed: 13'
+        'Entry;Category;Hours (exact);Major task name (chart);Hrs;Min;Month;Month and year (chart);Notes;Tool/AI name;Special project name;Week;Weekly entry name (chart);Year;Unnamed: 13'
         "\n", encoding="utf-8-sig")
 
 

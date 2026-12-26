@@ -45,24 +45,18 @@ CSS = """
   --surface: #fcfcfb; --card: #eef1f4; --ink: #0b0b0b; --ink-2: #52514e;
   --ink-3: #898781; --line: #b9c2cb; --accent: #1f5c99; --accent-soft: #eef3f8;
   --good: #0ca30c; --critical: #d03b3b;
-  --pill-yes-bg: #e7f6e7; --pill-yes-ink: #07650a;
-  --pill-no-bg: #fbeaea; --pill-no-ink: #9c2424;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --surface: #1a1a19; --card: #232321; --ink: #f2f1ee; --ink-2: #d0cec7;
     --ink-3: #938f87; --line: #3c3b38; --accent: #4a84c9; --accent-soft: #223042;
     --good: #4db34d; --critical: #e06c6c;
-    --pill-yes-bg: #1e3a1e; --pill-yes-ink: #8fd48f;
-    --pill-no-bg: #452222; --pill-no-ink: #e8a0a0;
   }
 }
 :root[data-theme="dark"] {
   --surface: #1a1a19; --card: #232321; --ink: #f2f1ee; --ink-2: #d0cec7;
   --ink-3: #938f87; --line: #3c3b38; --accent: #4a84c9; --accent-soft: #223042;
   --good: #4db34d; --critical: #e06c6c;
-  --pill-yes-bg: #1e3a1e; --pill-yes-ink: #8fd48f;
-  --pill-no-bg: #452222; --pill-no-ink: #e8a0a0;
 }
 * { box-sizing: border-box; }
 body {
@@ -128,9 +122,6 @@ th { text-align: left; font-size: 11.5px; letter-spacing: 0.08em; text-transform
 td { padding: 8px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
 tr:last-child td { border-bottom: none; }
 td.num { font-family: "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; text-align: right; }
-.pill { display: inline-block; font-size: 11.5px; font-weight: 600; padding: 1px 9px; border-radius: 99px; }
-.pill.yes { background: var(--pill-yes-bg); color: var(--pill-yes-ink); }
-.pill.no { background: var(--pill-no-bg); color: var(--pill-no-ink); }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin: 14px 0 26px; }
 .cards.single { grid-template-columns: minmax(320px, 620px); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 18px 20px; }
@@ -496,28 +487,18 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
             label = _labels[start]
             week_df = df[df["_week_sort"] == start]
             worked = kd.worked_rows(week_df)
-            timesheet_col = raw_df.loc[df.index[df["_week_sort"] == start],
-                                    "Timesheet updated"].astype(str).str.strip()
-            n_tracked = int(((timesheet_col == "Yes")
-                             | ((timesheet_col == "No") & (week_df["Hours (exact)"] > 0))).sum())
-            n_updated = int((timesheet_col == "Yes").sum())
             rows = []
             for _, r in week_df.sort_values("Hours (exact)", ascending=False).iterrows():
                 raw_r = raw_df.loc[r.name]
-                timesheet = str(raw_r.get("Timesheet updated", "") or "").strip()
-                timesheet_html = (f'<span class="pill {"yes" if timesheet == "Yes" else "no"}">{esc(timesheet)}</span>'
-                               if timesheet in ("Yes", "No") else "")
                 rows.append(f"<tr><td>{esc(r['Project'])}</td><td>{esc(r['Category'])}</td>"
                             f"<td>{esc(r['Major task name (chart)'])}</td>"
                             f"<td class=\"num\">{esc(kd.format_hm(r['Hours (exact)']))}</td>"
-                            f"<td>{timesheet_html}</td><td>{esc(raw_r.get('Notes', ''))}</td></tr>")
+                            f"<td>{esc(raw_r.get('Notes', ''))}</td></tr>")
             return (
                 tiles(
                     tile("Hours logged", kd.format_hm(week_df["Hours (exact)"].sum())),
                     tile("Projects touched", int(worked.loc[worked["Project"].isin(real_project_tags), "Project"].nunique())),
                     tile("Entries", int(len(worked))),
-                    tile("Timesheet updated", f"{n_updated}/{n_tracked}" if n_tracked else "-",
-                         "entries marked Yes in the time log"),
                 )
                 + '<div class="grid-2">'
                 + fig(lambda d, _w=week_df, _l=label: kc.fig_week_hours_by_project(_w, _l, project_desc))
@@ -529,7 +510,7 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
                     _w, _l, task_category, category_order, cat_colors(d)))
                 + f'<h3>Time log — week of {esc(label)}</h3>'
                 '<div class="tablewrap"><table><thead><tr><th>Project</th><th>Category</th>'
-                '<th>Major task</th><th>Time</th><th>Timesheet</th><th>Notes</th></tr></thead>'
+                '<th>Major task</th><th>Time</th><th>Notes</th></tr></thead>'
                 f'<tbody>{"".join(rows)}</tbody></table></div>'
             )
 

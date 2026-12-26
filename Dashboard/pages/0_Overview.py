@@ -119,19 +119,11 @@ with tab_week:
         # Headline numbers for the selected week. No week-on-week delta on the hours tile --
         # the "Change from last week" charts below already cover that comparison.
         total_week_hours = week_df["Hours (exact)"].sum()
-        timesheet_week = raw_df.loc[df.index[df["_week_sort"] == selected_start], "Timesheet updated"].astype(str).str.strip()
-        n_tracked = int(((timesheet_week == "Yes")
-                         | ((timesheet_week == "No") & (week_df["Hours (exact)"] > 0))).sum())
-        n_updated = int((timesheet_week == "Yes").sum())
         week_worked = kd.worked_rows(week_df)
-        m1, m2, m3, m4 = st.columns(4)
+        m1, m2, m3 = st.columns(3)
         m1.metric("Hours logged", kd.format_hm(total_week_hours))
         m2.metric("Projects touched", int(week_worked.loc[week_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()))
         m3.metric("Entries", int(len(week_worked)))
-        m4.metric("Timesheet updated", f"{n_updated}/{n_tracked}" if n_tracked else "—",
-                  help="Week entries marked 'Yes' out of those marked 'Yes'/'No' in the Timesheet "
-                       "column below -- entries marked 'N/A' (not supposed to be logged in the "
-                       "timesheet) and 'No' entries with no hours don't count toward either side.")
 
         anchor("week-hours")
         c1, c2 = st.columns([1.3, 1])
@@ -189,7 +181,7 @@ with tab_week:
         # order, so saving maps each editor row back to the right file row regardless.
         SORT_COLS = {
             "Project": "Weekly entry name (chart)", "Category": "Category",
-            "Major task": "Major task name (chart)", "Hrs": "Hrs", "Timesheet": "Timesheet updated",
+            "Major task": "Major task name (chart)", "Hrs": "Hrs",
             "Tool/AI name": "Tool/AI name", "Special project": "Special project name",
         }
         if not READONLY:
@@ -359,7 +351,7 @@ with tab_week:
             editor_df = pd.concat([editor_df, pd.DataFrame({
                 col: pd.Series(
                     [[] for _ in range(N_BLANK_ROWS)] if col in TAG_COLS
-                    else (["No"] * N_BLANK_ROWS if col == "Timesheet updated" else [float("nan")] * N_BLANK_ROWS),
+                    else [float("nan")] * N_BLANK_ROWS,
                     index=blank_idx,
                     dtype=(object if col in TAG_COLS
                            else "float64" if pd.api.types.is_integer_dtype(editor_df[col])
@@ -376,11 +368,6 @@ with tab_week:
                        for col, (label, _kind, opts) in TAG_COLS.items()},
                     "Hrs": st.column_config.NumberColumn("Hrs", min_value=0, step=1),
                     "Min": st.column_config.NumberColumn("Min", min_value=0, max_value=59, step=1),
-                    "Timesheet updated": st.column_config.SelectboxColumn(
-                        "Timesheet", options=["Yes", "No", "N/A"],
-                        help="Has this time been entered in the timesheet? Pick 'N/A' if it isn't "
-                             "supposed to be logged there at all -- it won't count toward the "
-                             "Timesheet updated tile above."),
                 },
             )
             edited = edited.copy()

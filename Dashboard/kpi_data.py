@@ -659,7 +659,7 @@ def ordinal_week_label(week_start):
 
 EDIT_COLS = [
     "Weekly entry name (chart)", "Category", "Major task name (chart)",
-    "Hrs", "Min", "Timesheet updated", "Tool/AI name", "Special project name", "Notes",
+    "Hrs", "Min", "Tool/AI name", "Special project name", "Notes",
 ]
 
 
@@ -672,7 +672,7 @@ def _row_hours(row):
 
 
 def new_timelog_row(week_start, project, category, major_task, hrs, mins,
-                    timesheet="No", notes="", tool="", special_project=""):
+                    notes="", tool="", special_project=""):
     """One track_time.csv row, with the file's Month / Month-and-year / Week / Year columns
     derived from the week's Monday. Shared by the Week editor's new rows and the time
     tracker's push, so both write exactly the same shape.
@@ -684,7 +684,6 @@ def new_timelog_row(week_start, project, category, major_task, hrs, mins,
     hrs, mins = split_hm(float(hrs or 0) + float(mins or 0) / 60)
     return {
         "Entry": project,
-        "Timesheet updated": timesheet if timesheet in ("Yes", "No", "N/A") else "No",
         "Category": category,
         "Hours (exact)": hrs + mins / 60,
         "Major task name (chart)": major_task,
@@ -754,11 +753,10 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
             skipped_incomplete.append(project)
             continue
         hrs, mins = _row_hours(r)
-        timesheet = str(r.get("Timesheet updated", "") or "").strip()
         rows_to_add.append(new_timelog_row(
             week_start, project=r.get("Weekly entry name (chart)", ""),
             category=r.get("Category", ""), major_task=r.get("Major task name (chart)", ""),
-            hrs=hrs, mins=mins, timesheet=str(r.get("Timesheet updated", "") or "").strip(),
+            hrs=hrs, mins=mins,
             notes=r.get("Notes", ""), tool=r.get("Tool/AI name", ""),
             special_project=r.get("Special project name", ""),
         ))
@@ -5292,10 +5290,9 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=Non
     Each returned dict carries the five key fields, `hours` (tracked), `hrs` / `min` (what
     ticking the row would write), `tracked_min`, `sent_min` (None without a record), `days` (hours
     per weekday, from the same splitter the Breakdown tab uses), `descriptions`
-    (what was typed against those blocks), `current_hours` / `current_timesheet` /
-    `current_notes` (what the log holds now -- None/"" when nothing matches, so a push can
-    offer back the Timesheet flag and the note that are already there instead of resetting
-    them), `logged_hours` (every matching row summed, duplicates included), `row_index` (the
+    (what was typed against those blocks), `current_hours` / `current_notes` (what the log
+    holds now -- None/"" when nothing matches, so a push can offer back the note that is
+    already there instead of resetting it), `logged_hours` (every matching row summed, duplicates included), `row_index` (the
     raw_df label to overwrite, None for a new row), `send` (whether the row starts ticked)
     and `status`:
       "new"       -- nothing in the log for this combination yet
@@ -5347,7 +5344,7 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=Non
         tracked = value = hrs * 60 + mins
         last, last_logged = sent.get(key, (None, None))
         matches = existing.get(key, [])
-        timesheet, notes = "", ""
+        notes = ""
         row_index, current = None, None
         if len(matches) > 1:
             status = "duplicate"
@@ -5361,7 +5358,6 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=Non
             if last is not None and not typed_in:
                 value = max(0, logged + tracked - last)
             status = "same" if value == logged else "changed"
-            timesheet = _key_text(timelog_raw.loc[row_index, "Timesheet updated"])
             notes = _key_text(timelog_raw.loc[row_index, "Notes"])
         elif last is None:
             status = "new"
@@ -5383,7 +5379,7 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=Non
             # came from, and "where" for a weekly row means which days.
             "days": [0.0] * 7 if rows is None else day_row(rows),
             "descriptions": descriptions, "current_hours": current,
-            "current_timesheet": timesheet, "current_notes": notes,
+            "current_notes": notes,
             "logged_hours": float(pd.to_numeric(timelog_df.loc[matches, "Hours (exact)"],
                                                 errors="coerce").sum()) if matches else 0.0,
             "row_index": row_index, "status": status,
@@ -5506,19 +5502,14 @@ def accepted_push_rows(proposals, edited):
     for p, (_, row) in zip(proposals, edited.iterrows()):
         if not bool(cell(row["Send"], False)):
             continue
-        # A blank Timesheet stays blank here -- apply_timelog_push only overwrites it when
-        # this is truthy, so an empty string leaves an already-blank cell untouched rather
-        # than stamping "No" onto it (a genuinely new row still defaults to "No" via
-        # new_timelog_row).
         accepted.append({**p, "hrs": int(cell(row["Hrs"], 0)), "min": int(cell(row["Min"], 0)),
-                         "timesheet": str(cell(row["Timesheet"], "")),
                          "notes": str(cell(row["Notes"], ""))})
     return accepted
 
 
 def apply_timelog_push(timelog_raw, proposals, week_start):
     """Write the accepted proposals into the raw time-log frame: a matched row has its
-    Hrs / Min / Hours (exact) (and Timesheet / Notes, when given) overwritten in place; an
+    Hrs / Min / Hours (exact) (and Notes, when given) overwritten in place; an
     unmatched one is appended as a new row for that week. Every other row in the file --
     including the week's rows the tracker knows nothing about -- is left exactly as it was.
     A "duplicate" proposal has no single row to write to and is skipped here too, so
@@ -5537,8 +5528,6 @@ def apply_timelog_push(timelog_raw, proposals, week_start):
             out.loc[idx, "Hrs"] = hrs
             out.loc[idx, "Min"] = mins
             out.loc[idx, "Hours (exact)"] = hrs + mins / 60
-            if p.get("timesheet"):
-                out.loc[idx, "Timesheet updated"] = p["timesheet"]
             if p.get("notes") is not None:
                 out.loc[idx, "Notes"] = p["notes"]
             n_updated += 1
@@ -5546,7 +5535,7 @@ def apply_timelog_push(timelog_raw, proposals, week_start):
             to_add.append(new_timelog_row(
                 week_start, project=p.get("project", ""), category=p.get("category", ""),
                 major_task=p.get("major_task", ""), hrs=hrs, mins=mins,
-                timesheet=p.get("timesheet", "No"), notes=p.get("notes", "") or "",
+                notes=p.get("notes", "") or "",
                 tool=p.get("tool", ""), special_project=p.get("special_project", ""),
             ))
 
