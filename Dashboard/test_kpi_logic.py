@@ -370,13 +370,6 @@ def test_lead_time_coverage():
 
 
 # --- apply_week_edits: merging a week editor's result back into the raw frame ------------
-#
-# This demo's time log rolls up on three keys (project, category, major task) rather than
-# the private tree's five -- there is no Tool/AI name or Special project name column here --
-# and this version of apply_week_edits returns just the updated frame, not a
-# (frame, skipped_incomplete) pair: there is no "held back for a blank Category" rule to
-# verify, since the only requirement this function checks before writing a new row is that
-# the Project cell itself isn't blank.
 
 def test_zero_hour_rows_are_not_activity():
     mondays = [pd.Timestamp("2026-01-05") + pd.Timedelta(7 * i, "D") for i in range(3)]
@@ -415,18 +408,18 @@ def test_apply_week_edits():
     orig_index = [10, 20, 30]  # editor position i came from raw_df label orig_index[i]
 
     edited = pd.DataFrame({
-        "Weekly entry name (chart)": ["ProjA", "ProjC", "ProjD"],
-        "Category": ["Cat1", "Cat1", "Cat2"],
-        "Major task name (chart)": ["TaskA", "TaskC", "TaskD"],
-        "Hrs": [3, 0, 1], "Min": [15, 30, 0],
-        "Timesheet updated": ["No", "No", "No"],
-        "Tool/AI name": ["", "", ""], "Special project name": ["", "", ""],
-        "Notes": ["orig A edited", "orig C", "new D"],
-    }, index=[0, 2, 3])
-    # position 1 (ProjB, label 20) is missing -> deleted; position 3 (>= n_orig=3) is new
+        "Weekly entry name (chart)": ["ProjA", "ProjC", "ProjD", "ProjE"],
+        "Category": ["Cat1", "Cat1", "Cat2", ""],
+        "Major task name (chart)": ["TaskA", "TaskC", "TaskD", "TaskE"],
+        "Hrs": [3, 0, 1, 0], "Min": [15, 30, 0, 0],
+        "Timesheet updated": ["No", "No", "No", "No"],
+        "Tool/AI name": ["", "", "", ""], "Special project name": ["", "", "", ""],
+        "Notes": ["orig A edited", "orig C", "new D", "new E"],
+    }, index=[0, 2, 3, 4])
+    # position 1 (ProjB, label 20) is missing -> deleted; positions 3/4 (>= n_orig=3) are new
 
     week_start = pd.Timestamp("2026-01-05")
-    updated = kd.apply_week_edits(raw_df, orig_index, edited, week_start)
+    updated, skipped = kd.apply_week_edits(raw_df, orig_index, edited, week_start)
     # A new row got appended, and apply_week_edits concats with ignore_index=True, so the
     # whole frame's index is fresh afterwards -- look rows up by content, not by old label.
     by_name = {n: r for n, r in updated.set_index("Weekly entry name (chart)").iterrows()}
@@ -447,6 +440,12 @@ def test_apply_week_edits():
             (row["Category"], row["Hrs"], row["Min"], row["Hours (exact)"], row["Month"]),
             ("Cat2", 1, 0, 1.0, "January")))
 
+    # ProjE has a Project but a blank Category -- every chart that colors by category
+    # assumes it's never blank, so this row must be held back, not written half-filled.
+    results.append(check("apply_week_edits: incomplete new row not written",
+                          "ProjE" in set(updated["Weekly entry name (chart)"]), False))
+    results.append(check("apply_week_edits: incomplete new row reported back",
+                          skipped, ["ProjE"]))
     results.append(check("apply_week_edits: final row count (2 survivors + 1 new)",
                           len(updated), 3))
 
@@ -6585,6 +6584,25 @@ def test_saved_grids_do_not_reapply_edits():
                               (len(at.exception), k.load_tracker_prefs()),
                               (0, {"pinned_projects": ["STAT_001", "ONLY_CUSTOM"],
                                    "hide_finished": False})))
+        def add_half_filled(at):
+            """Type only a Project into the first blank row of the week editor and save."""
+            old = next(e for e in at.dataframe if "editor_" in e.proto.id).proto.id
+            next(b for b in at.button if b.label == "💾 Save changes to track_time.csv").click()
+            states = at._tree.get_widget_states()
+            for state in [s for s in states.widgets if s.id == old]:
+                states.widgets.remove(state)
+            states.widgets.append(WidgetState(id=old, string_value=json.dumps(
+                {"edited_rows": {"3": {"Weekly entry name (chart)": ["HALF_001"]}},
+                 "added_rows": [], "deleted_rows": []})))
+            at._run(states)
+
+        at = page("0_Overview.py").run()
+        rows = len(k.load_timelog()[0])
+        add_half_filled(at)
+        results.append(check("Overview: a half-filled new row is held back and named",
+                              (len(at.exception), len(k.load_timelog()[0]),
+                               sum("'HALF_001'" in w.value for w in at.warning)),
+                              (0, rows, 1)))
     return results
 
 

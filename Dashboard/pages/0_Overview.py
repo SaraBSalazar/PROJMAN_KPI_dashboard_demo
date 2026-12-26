@@ -228,6 +228,17 @@ with tab_week:
         if READONLY:
             st.dataframe(week_raw, width="stretch", hide_index=True)
         else:
+            # Set just before the save button's st.rerun() below, since st.rerun() cuts the
+            # script off before a warning shown in that same pass would ever be seen.
+            skip_warn_key = f"skipped_incomplete_{period_label}_{selected_label}"
+            skipped_incomplete_prev = st.session_state.pop(skip_warn_key, None)
+            if skipped_incomplete_prev:
+                st.warning(
+                    "Saved everything else, but didn't add "
+                    + ", ".join(f"'{p}'" for p in skipped_incomplete_prev)
+                    + " — Category and Major task need a value too before a new row is "
+                      "saved. Fill those in and save again.", icon="⚠️")
+
             st.caption("Edit hours directly, or fill in one of the blank rows at the bottom for a new entry "
                        "(save and reopen the tab for more blank rows once you run out) — nothing is written "
                        "until you save. In the Project / Category / Major task / Tool-AI / Special project "
@@ -408,7 +419,7 @@ with tab_week:
                            "only the first one is saved.", icon="⚠️")
 
             if st.button("💾 Save changes to track_time.csv", key=f"save_{period_label}_{selected_label}"):
-                updated_raw = kd.apply_week_edits(raw_df, orig_index, edited, selected_start)
+                updated_raw, skipped_incomplete = kd.apply_week_edits(raw_df, orig_index, edited, selected_start)
                 try:
                     kd.save_timelog(updated_raw)
                 except PermissionError:
@@ -428,6 +439,8 @@ with tab_week:
                         f"editor_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}", None)
                     st.session_state.pop(
                         f"delrows_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}", None)
+                    if skipped_incomplete:
+                        st.session_state[skip_warn_key] = skipped_incomplete
                     st.success("Saved." + (f" New tags kept: {', '.join(new_tags)}." if new_tags else "")
                                + " Reloading...")
                     st.rerun()

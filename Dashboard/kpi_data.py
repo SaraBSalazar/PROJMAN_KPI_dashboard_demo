@@ -716,8 +716,12 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
     on surviving rows, drops the labels of deleted rows, and gives added rows labels >= n.
     So: surviving labels < n overwrite their raw row (Hours (exact) recomputed), labels
     missing from `edited` delete their raw row, and labels >= n append brand-new entries
-    with Month/Year/Week filled in from `week_start`. Returns the updated raw frame --
-    caller is responsible for writing it to disk."""
+    with Month/Year/Week filled in from `week_start` -- except a new row with Project
+    filled in but Category or Major task still blank, which is held back rather than
+    written half-filled (every chart that colors by category assumes neither is ever
+    blank). Returns (updated raw frame, project names held back for that reason) --
+    caller is responsible for writing the frame to disk and telling the user about any
+    held-back rows."""
     n_orig = len(orig_index)
     updated_raw = raw_df.copy()
 
@@ -737,8 +741,17 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
 
     new_rows = edited.loc[[i for i in edited.index if i >= n_orig]]
     rows_to_add = []
+    skipped_incomplete = []
     for _, r in new_rows.iterrows():
-        if not str(r.get("Weekly entry name (chart)", "") or "").strip():
+        project = str(r.get("Weekly entry name (chart)", "") or "").strip()
+        if not project:
+            continue
+        # Category and Major task are otherwise never blank in this file -- every chart that
+        # colors by category assumes each row has one. A row with just the Project cell typed
+        # in (the rest left at the blank row's defaults) isn't a usable entry yet, so it's held
+        # back rather than silently written half-filled; the caller can tell the user why.
+        if not str(r.get("Category", "") or "").strip() or not str(r.get("Major task name (chart)", "") or "").strip():
+            skipped_incomplete.append(project)
             continue
         hrs, mins = _row_hours(r)
         timesheet = str(r.get("Timesheet updated", "") or "").strip()
@@ -751,7 +764,7 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
         ))
     if rows_to_add:
         updated_raw = pd.concat([updated_raw, pd.DataFrame(rows_to_add)], ignore_index=True)
-    return updated_raw
+    return updated_raw, skipped_incomplete
 
 
 # --- Tag cells in the week editor ---------------------------------------------------------
