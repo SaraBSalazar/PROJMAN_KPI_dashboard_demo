@@ -452,9 +452,9 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     # Real, tracker-registered projects -- for "Projects touched" tiles (see the same set
     # in KPI_Report.py). A positive match against the tracker, not a blocklist of known
     # non-project buckets, so a mistagged/orphan tag doesn't get counted either.
-    real_project_tags = set(projects["Project tag"].astype(str).str.strip())
+    real_project_tags = set(projects["Project tag"].astype(str).str.strip()) - {""}
     meetings = kd.load_meetings(period["file"], period["meetings_sheet"])
-    project_desc = (projects.set_index("Project tag")["Short Description"]
+    project_desc = (projects[projects["Project tag"] != ""].set_index("Project tag")["Short Description"]
                     if "Short Description" in projects.columns else None)
     glance = kd.year_at_a_glance(projects, meetings, df_period)
     df_period_labeled, months_present = kd.label_period_months(df_period)
@@ -495,9 +495,11 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
             start = pd.Timestamp(value)
             label = _labels[start]
             week_df = df[df["_week_sort"] == start]
+            worked = kd.worked_rows(week_df)
             timesheet_col = raw_df.loc[df.index[df["_week_sort"] == start],
                                     "Timesheet updated"].astype(str).str.strip()
-            n_tracked = int(timesheet_col.isin(["Yes", "No"]).sum())
+            n_tracked = int(((timesheet_col == "Yes")
+                             | ((timesheet_col == "No") & (week_df["Hours (exact)"] > 0))).sum())
             n_updated = int((timesheet_col == "Yes").sum())
             rows = []
             for _, r in week_df.sort_values("Hours (exact)", ascending=False).iterrows():
@@ -512,8 +514,8 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
             return (
                 tiles(
                     tile("Hours logged", kd.format_hm(week_df["Hours (exact)"].sum())),
-                    tile("Projects touched", int(week_df.loc[week_df["Project"].isin(real_project_tags), "Project"].nunique())),
-                    tile("Entries", int(len(week_df))),
+                    tile("Projects touched", int(worked.loc[worked["Project"].isin(real_project_tags), "Project"].nunique())),
+                    tile("Entries", int(len(worked))),
                     tile("Timesheet updated", f"{n_updated}/{n_tracked}" if n_tracked else "-",
                          "entries marked Yes in the time log"),
                 )
@@ -544,12 +546,13 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
 
         def month_body(month):
             month_df = df_period_labeled[df_period_labeled["Month"] == month]
+            worked = kd.worked_rows(month_df)
             return (
                 tiles(
                     tile("Hours logged", kd.format_hm(month_df["Hours (exact)"].sum())),
-                    tile("Projects touched", int(month_df.loc[month_df["Project"].isin(real_project_tags), "Project"].nunique())),
-                    tile("Entries", int(len(month_df))),
-                    tile("Weeks with entries", int(month_df["_week_sort"].nunique())),
+                    tile("Projects touched", int(worked.loc[worked["Project"].isin(real_project_tags), "Project"].nunique())),
+                    tile("Entries", int(len(worked))),
+                    tile("Weeks with entries", int(worked["_week_sort"].nunique())),
                 )
                 + fig(lambda d, _m=month_df, _l=month: kc.fig_major_task_share_by_category(
                     _m, _l, category_order, cat_colors(d)))
@@ -1081,3 +1084,8 @@ if __name__ == "__main__":
         print(f"SKIPPED: a data file is locked ({exc.filename or exc}). "
               "Close it in Excel and run again.", file=sys.stderr)
         sys.exit(2)
+    except OSError as exc:
+        # E.g. a JSON store that isn't valid JSON (kd.read_json_store). The snapshot is only
+        # written at the end, so nothing half-empty is left to publish.
+        print(f"FAILED: {exc}. Nothing exported.", file=sys.stderr)
+        sys.exit(1)

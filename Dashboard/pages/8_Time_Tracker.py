@@ -11,8 +11,9 @@ the time log", which folds the week's stretches into exactly the weekly rows the
 already has, shows you every row it would write first, and leaves the Week editor on the
 Overview page as the last word. Nothing here writes track_time.csv on its own.
 
-The project / category / major task / tool / special-project dropdowns are the same
-vocabulary the Week editor offers (kd.tag_options), and a tag typed here is saved to
+The project / category / major task / tool / special-project dropdowns are built by
+kd.tag_options. The Week editor builds its own five lists by hand (0_Overview.py), so the
+two can drift apart. A tag typed here is saved to
 custom_tags.json like one typed there — so time tracked on this page arrives in the time
 log already filed the way every chart in the dashboard expects."""
 
@@ -118,7 +119,9 @@ entries = kcache.load_time_entries()
 # something..." grid's Project/Category/Major task cells with a value the column knows about.
 planner_store = kcache.load_planner_blocks()
 timelog_df, CATEGORY_ORDER, CATEGORY_COLORS, _task_category, timelog_raw = kcache.load_timelog(dark=DARK)
-custom_tags = kd.load_custom_tags()
+custom_tags = ks.load_store(
+    kcache.load_custom_tags, kd.CUSTOM_TAGS_PATH,
+    "The timer still works; a new tag stays on its entry but isn't added to the tag list.") or {}
 options = kd.tag_options(timelog_df, custom_tags, kcache.load_tools(), kcache.load_goals(),
                          CATEGORY_ORDER)
 
@@ -169,9 +172,14 @@ def _planner_week_items(blocks, week_start):
 # unordered list is twenty wrong answers above the three right ones. Hidden is not gone --
 # every one of these dropdowns accepts a typed option, so a closed project is still reachable
 # by name, and `keep` guarantees the tag a row already holds never vanishes from its own box.
-PREFS = kd.load_tracker_prefs()
+stored_prefs = ks.load_store(
+    kcache.load_tracker_prefs, kd.TRACKER_PREFS_PATH,
+    "Pinned projects aren't listed first, and pins can't be changed until it can be read.")
+PREFS = stored_prefs or {"pinned_projects": [], "hide_finished": True}
 FINISHED_PROJECTS = kd.finished_projects(kcache.build_project_lookup())
-PINNED = [p for p in PREFS["pinned_projects"] if p in set(options["projects"])]
+# Every stored pin, even one no list offers right now (custom_tags.json unreadable, say): the pin
+# control saves what it shows, so a pin left out of it would be dropped from the file.
+PINNED = list(dict.fromkeys(PREFS["pinned_projects"]))
 
 
 def project_options(keep=()):
@@ -249,6 +257,18 @@ def remember_tags(frame, cols=TAG_FIELDS):
 running = kd.running_entry(entries)
 
 
+def _clear_finished_timers(running_start):
+    """Forget running_clock's per-timer keys for every timer but the one still running.
+    Swept here rather than at each button, so a timer finished any way at all is covered."""
+    keep = {f"tt_away_latch_{running_start}", f"tt_chart_minute_{running_start}"}
+    for key in [k for k in st.session_state
+                if k.startswith(("tt_away_latch_", "tt_chart_minute_")) and k not in keep]:
+        st.session_state.pop(key, None)
+
+
+_clear_finished_timers(running["start"] if running is not None else None)
+
+
 def _hms(seconds):
     """h:mm:ss. Shared by the live clock and the paused card, so a pause shows exactly the
     reading the clock had at the moment it stopped rather than a differently-formatted one."""
@@ -318,23 +338,41 @@ def running_clock(started_iso, idle_minutes=None):
         st.rerun(scope="app")
 
 
-def save_entries(frame, success, remember=True):
-    """Write the tracker store and rerun, or explain why it couldn't be written."""
+def save_entries(frame, success, remember=True, warnings=(), then=None):
+    """Write the tracker store and rerun, or explain why it couldn't be written. `warnings`
+    are shown after the rerun, next to `success`; drawn before it they would vanish.
+    `then` is called only once the write has landed: anything that forgets what was typed or
+    ticked goes there, so a locked file leaves it all in place to try again."""
     try:
         kd.save_time_entries(frame)
     except PermissionError:
         st.error("Couldn't save — time_entries.csv is open in Excel or another program. "
                  "Close it and try again.")
         return False
+    if then is not None:
+        then()
     if remember:
         remember_tags(frame)
     st.session_state["tt_flash"] = success
+    st.session_state["tt_flash_warnings"] = list(warnings)
     # A save is exactly the kind of action the calendar's frozen `now` snapshot (see the
     # chart-id comment above the calendar tab) should move for -- it's never the rerun a
     # chart click itself causes.
     st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
     st.rerun()
 
+
+def _grid_rev(grid):
+    """How many times `grid` has been saved, for the end of its st.data_editor key.
+
+    Popping the key does not reliably clear a saved grid: the browser can keep a tick or a
+    refused cell on screen while the key is the same, and send it back on the next click
+    (which added a meeting twice). A new key gives a fresh grid, so a save calls _renew_grid."""
+    return st.session_state.get(f"tt_rev_{grid}", 0)
+
+
+def _renew_grid(grid):
+    st.session_state[f"tt_rev_{grid}"] = _grid_rev(grid) + 1
 
 
 def _clear_paused():
@@ -384,8 +422,20 @@ def _seed_clearable(widget_key, value, choices):
         st.session_state[widget_key] = value
 
 
+def _refill_if_changed(widget_key, stored, shown):
+    """Refill a block-panel widget when the entry changed underneath it (Stop, Pause, an away
+    cut, a save in the week table). The widget keeps what it was first filled with, so Save
+    would write that old value back. Only fields that changed are refilled, so an edit being
+    typed in another box survives. Call it before the widget is built."""
+    seen_key = f"tt_sel_seen_{widget_key}"  # tt_sel_: dropped by _clear_selection
+    if st.session_state.get(seen_key, stored) != stored:
+        st.session_state[widget_key] = shown
+    st.session_state[seen_key] = stored
+
+
 def _follow_timer(started_at):
     """Point the calendar at the week -- and, in Day view, the day -- a timer just started in.
+    The block panel's "Add as new entry" uses it too, so a backdated entry comes into view.
 
     The WEEK always follows the timer, in both Week and Day view: a timer started while
     browsing an old week used to leave the calendar parked there, with the running timer
@@ -402,7 +452,7 @@ def _follow_timer(started_at):
     date widget that holds it can only be assigned before it is instantiated, and one of the
     three places a timer starts (the block panel's "Start a new timer like this") runs well
     after that point in the script. THE WEEK NAV applies it at the top of the next run --
-    which always comes, since every caller follows this with save_entries, and that reruns."""
+    which always comes, since every caller pairs this with save_entries, and that reruns."""
     started_at = pd.Timestamp(started_at)
     st.session_state["tt_jump_to"] = started_at.normalize().date()
     if st.session_state.get("tt_cal_view") == "Day":
@@ -445,6 +495,35 @@ def _scroll_to_block_editor(token):
     </script>
     """, unsafe_allow_javascript=True)
 
+
+# An End before the Start means "past midnight" only up to this length; longer than that it is
+# far likelier a typo. (Real entries top out under 3 hours.)
+MAX_OVERNIGHT_HOURS = 12
+
+
+def _entry_span(date, start_t, end_t, stored=None):
+    """(start, end, too_long) for one Date and two clock times. An End at or before the Start
+    is read as the next day; `too_long` says that made it longer than MAX_OVERNIGHT_HOURS.
+
+    `stored` is the (start, end) of the entry being edited. One Date can't say that an entry
+    ends days later, so while its End reads the same, the stored distance in days is kept if
+    the Start's time is unchanged too, or if the entry is longer than a day. Typing a new End
+    is how a timer left running gets corrected, so that is read from the Date like any other."""
+    start, end = pd.Timestamp.combine(date, start_t), pd.Timestamp.combine(date, end_t)
+    if stored is not None:
+        was_start, was_end = stored
+        if end_t == was_end.time() and (start_t == was_start.time()
+                                        or was_end - was_start > pd.Timedelta(1, "D")):
+            return start, end + (was_end.normalize() - was_start.normalize()), False
+    if end > start:
+        return start, end, False
+    end += pd.Timedelta(1, "D")
+    return start, end, end - start > pd.Timedelta(MAX_OVERNIGHT_HOURS, "h")
+
+
+# tt_selected when the panel is open with no block behind it. No calendar bar reports the kind
+# "new", so nothing on the chart is ringed, and any block clicked replaces it.
+NEW_BLOCK = ("new", "new")
 
 _CLOCK_WITH_SEP = re.compile(r"^(\d{1,2})[:.](\d{2})\s*([ap]m?)?$", re.IGNORECASE)
 _CLOCK_BARE = re.compile(r"^(\d{3,4})\s*([ap]m?)?$", re.IGNORECASE)
@@ -491,6 +570,12 @@ def _format_clock(value):
     return value.strftime("%H:%M")
 
 
+def _keep_seconds(typed, stored):
+    """`stored` (seconds and all) while a clock box still reads its hour and minute, else
+    `typed`. The box only shows HH:MM, so saving its text back would zero the seconds."""
+    return stored if (typed.hour, typed.minute) == (stored.hour, stored.minute) else typed
+
+
 def _nudge(time_key, date_key, minutes):
     """Move one end of the block by `minutes`, writing straight to the time box's own state.
 
@@ -517,8 +602,17 @@ def _nudge(time_key, date_key, minutes):
     st.session_state[time_key] = _format_clock(moved.time())
 
 
+def _open_new_block():
+    """Open the panel empty. An on_click callback, so the chart drawn on this run has already
+    dropped the ring round whichever block was open before."""
+    _clear_selection()
+    st.session_state["tt_selected"] = NEW_BLOCK
+    st.session_state["tt_scroll_pending"] = NEW_BLOCK
+
+
 def render_block_editor(selected):
-    """The panel under the calendar for whichever block was last clicked.
+    """The panel under the calendar for whichever block was last clicked, or NEW_BLOCK for one
+    typed from nothing (Add and start only: there is nothing yet to save over or delete).
 
     Only a tracked block can be clicked at all -- the grey calendar wash is drawn as layout
     shapes, which carry no click (see kpi_charts._add_planned_layer) -- so this only ever
@@ -538,22 +632,37 @@ def render_block_editor(selected):
         _clear_selection()
         return
 
-    # --- a tracked stretch --------------------------------------------------------------------
-    match = entries[entries["id"] == ident]
-    if match.empty:
-        _clear_selection()
-        return
-    row = match.iloc[0]
-    running_now = bool(row["running"])
+    blank = tuple(selected) == NEW_BLOCK
+    if blank:
+        row = dict.fromkeys(kd.TIME_ENTRY_COLS, "")
+        running_now, start, end = False, None, None
+        # A day the calendar is showing: the one in Day view, else today if it is in this week.
+        default_day = week_start + pd.Timedelta(
+            view_days[0] if len(view_days) == 1
+            else NOW.weekday() if week_start == kd.week_start_of(NOW) else 0, "D")
+    else:
+        # --- a tracked stretch ----------------------------------------------------------------
+        match = entries[entries["id"] == ident]
+        if match.empty:
+            _clear_selection()
+            return
+        row = match.iloc[0]
+        running_now = bool(row["running"])
 
-    start = pd.Timestamp(row["start_dt"])
-    end = pd.Timestamp(row["end_dt"] if pd.notna(row["end_dt"]) else NOW)
+        start = pd.Timestamp(row["start_dt"])
+        end = pd.Timestamp(row["end_dt"] if pd.notna(row["end_dt"]) else NOW)
+        default_day = start
 
     with st.container(border=True, key="tt_block_editor"):
         head, close = st.columns([6, 1])
-        head.markdown(f"#### ✏️ {html.escape(str(row['description']).strip() or '(no description)')}")
-        head.caption(f"{start:%A %d %B} · {kd.format_hm(max((end - start).total_seconds() / 3600, 0))}"
-                     + (" · still running" if running_now else ""))
+        if blank:
+            head.markdown("#### ➕ New entry")
+            head.caption("For time you didn't track. Clicking a block on the calendar replaces "
+                         "these boxes with that block's, and what you typed here is dropped.")
+        else:
+            head.markdown(f"#### ✏️ {html.escape(str(row['description']).strip() or '(no description)')}")
+            head.caption(f"{start:%A %d %B} · {kd.format_hm(max((end - start).total_seconds() / 3600, 0))}"
+                         + (" · still running" if running_now else ""))
         if close.button("", icon=":material/close:", key=f"tt_sel_close_{ident}", help="Close this panel"):
             _clear_selection()
             st.rerun()
@@ -566,12 +675,18 @@ def render_block_editor(selected):
         date_key = f"tt_sel_date_{ident}"
         start_key, end_key = f"tt_sel_start_{ident}", f"tt_sel_end_{ident}"
         clock_help = "Type a time — 14:37, 1437, 14.37, or 2:37 PM all work."
+        start_text = "" if blank else _format_clock(start.time())
+        end_text = "" if blank else _format_clock(end.time())
+        if not blank:
+            _refill_if_changed(date_key, start.date(), start.date())
+            _refill_if_changed(start_key, row["start"], start_text)
+            _refill_if_changed(end_key, row["end"], end_text)
         new_date = d1.date_input("Date", format="DD/MM/YYYY", key=date_key,
-                                 **_seed(date_key, value=start.date()))
+                                 **_seed(date_key, value=default_day.date()))
         new_start_text = d2.text_input("Start", key=start_key, help=clock_help,
-                                       **_seed(start_key, value=_format_clock(start.time())))
+                                       **_seed(start_key, value=start_text))
         new_end_text = d3.text_input("End", key=end_key, disabled=running_now, help=clock_help,
-                                     **_seed(end_key, value=_format_clock(end.time())))
+                                     **_seed(end_key, value=end_text))
 
         # Drawn after the inputs so a nudge (and Save) build on what is typed in them right
         # now. A box that can't be read as a time parses to None rather than a guess, so the
@@ -579,15 +694,18 @@ def render_block_editor(selected):
         # silently making something up.
         parsed_start = _parse_clock(new_start_text)
         parsed_end = end.time() if running_now else _parse_clock(new_end_text)
-        if parsed_start is None:
+        # A box nobody has typed in yet is not an error.
+        if parsed_start is None and (new_start_text or not blank):
             d2.caption("⚠️ Not a time — try 14:37, 1437, or 2:37 PM.")
-        if not running_now and parsed_end is None:
+        if not running_now and parsed_end is None and (new_end_text or not blank):
             d3.caption("⚠️ Not a time — try 14:37, 1437, or 2:37 PM.")
 
-        typed_start = None if parsed_start is None else pd.Timestamp.combine(new_date, parsed_start)
-        typed_end = None if parsed_end is None else pd.Timestamp.combine(new_date, parsed_end)
-        if typed_start is not None and typed_end is not None and typed_end <= typed_start:
-            typed_end += pd.Timedelta(1, "D")
+        typed_start, typed_end, too_long = None, None, False
+        if parsed_start is not None and parsed_end is not None:
+            typed_start, typed_end, too_long = (
+                _entry_span(new_date, parsed_start, parsed_end) if blank else
+                _entry_span(new_date, _keep_seconds(parsed_start, start.time()),
+                            _keep_seconds(parsed_end, end.time()), stored=(start, end)))
 
         n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1, 3])
         for col, label, which, delta, off in (
@@ -604,16 +722,19 @@ def render_block_editor(selected):
         g1, g2, g3 = st.columns(3)
         project_choices = project_options(keep=[row["project"]])
         project_key = f"tt_sel_e_project_{ident}"
+        _refill_if_changed(project_key, row["project"], row["project"] or None)
         _seed_clearable(project_key, row["project"], project_choices)
         sel_project = g1.selectbox(
             "Project", project_choices, key=project_key, accept_new_options=True,
             index=None, format_func=pin_label, placeholder="pick or type")
         category_key = f"tt_sel_e_category_{ident}"
+        _refill_if_changed(category_key, row["category"], row["category"] or None)
         _seed_clearable(category_key, row["category"], options["categories"])
         sel_category = g2.selectbox(
             "Category", options["categories"], key=category_key, accept_new_options=True,
             index=None, placeholder="pick or type")
         task_key = f"tt_sel_e_task_{ident}"
+        _refill_if_changed(task_key, row["major_task"], row["major_task"] or None)
         _seed_clearable(task_key, row["major_task"], options["major_tasks"])
         sel_task = g3.selectbox(
             "Major task", options["major_tasks"], key=task_key, accept_new_options=True,
@@ -621,26 +742,34 @@ def render_block_editor(selected):
 
         h1, h2 = st.columns(2)
         tool_key = f"tt_sel_e_tool_{ident}"
+        _refill_if_changed(tool_key, row["tool"], row["tool"] or None)
         _seed_clearable(tool_key, row["tool"], options["tools"])
         sel_tool = h1.selectbox(
             "Tool/AI name", options["tools"], key=tool_key, accept_new_options=True,
             index=None, placeholder="optional")
         special_key = f"tt_sel_e_special_{ident}"
+        _refill_if_changed(special_key, row["special_project"], row["special_project"] or None)
         _seed_clearable(special_key, row["special_project"], options["special_projects"])
         sel_special = h2.selectbox(
             "Special project", options["special_projects"], key=special_key,
             accept_new_options=True, index=None, placeholder="optional")
 
-        sel_desc = st.text_input("Description", value=str(row["description"]), key=f"tt_sel_e_desc_{ident}")
+        desc_key = f"tt_sel_e_desc_{ident}"
+        _refill_if_changed(desc_key, row["description"], str(row["description"]))
+        sel_desc = st.text_input("Description", key=desc_key,
+                                 **_seed(desc_key, value=str(row["description"])))
 
-        b1, b2, b3, _rest = st.columns([1.1, 1.5, 1, 2.5])
-        if b1.button("💾 Save", key=f"tt_sel_save_{ident}", type="primary"):
+        actions = st.container(horizontal=True)
+        if not blank and actions.button("💾 Save", key=f"tt_sel_save_{ident}", type="primary"):
             if typed_start is None or typed_end is None:
                 # Caught again here, not just above -- the caption only shows on this same
                 # run, so a stale click (e.g. a double-click queued before a rerun) can't
                 # slip an unreadable time through. Selection is left open and nothing is
                 # written, so the saved value on disk is untouched.
                 st.error("Fix the Start/End time above before saving — nothing was written.")
+            elif too_long and not running_now:
+                st.error(f"That End is before the Start, which would make an entry longer than "
+                         f"{MAX_OVERNIGHT_HOURS} hours — nothing was written.")
             else:
                 updated = kd.delete_entries(entries, [ident])
                 updated = kd.add_entry(
@@ -653,33 +782,74 @@ def render_block_editor(selected):
                     special_project=sel_special)
                 if running_now:
                     updated.loc[updated["id"] == ident, "end"] = ""  # reopened: still running
-                _clear_selection()
-                save_entries(updated, "Block updated.")
-        if b2.button("⏵ Start a new timer like this", key=f"tt_sel_again_{ident}",
-                     help="Same tags and description, starting now.", disabled=running_now):
-            _clear_selection()
-            _clear_paused()
+                save_entries(updated, "Block updated.", then=_clear_selection)
+        # For work that was never timed: the boxes above say when, this block says what. It
+        # only ever appends, so the clicked block keeps its own times and tags.
+        if actions.button("➕ Add entry" if blank else "➕ Add as new entry",
+                          key=f"tt_sel_add_{ident}", disabled=running_now,
+                          type="primary" if blank else "secondary",
+                          help=None if blank else
+                          "For time you forgot to track: change the date or times above, "
+                          "then add them as a second entry. This block stays as it is."):
+            if typed_start is None or typed_end is None:
+                st.error("Type a Start and an End time above before adding — nothing was written."
+                         if blank else
+                         "Fix the Start/End time above before adding — nothing was written.")
+            elif (typed_start, typed_end) == (start, end):
+                st.error("Change the date or the times first — as they are, this would only "
+                         "duplicate the block. Nothing was written.")
+            elif (typed_end.date() > new_date  # the End was read as next day
+                    and typed_end - typed_start > pd.Timedelta(MAX_OVERNIGHT_HOURS, "h")):
+                st.error(f"That End is before the Start, which would make an entry longer than "
+                         f"{MAX_OVERNIGHT_HOURS} hours — nothing was written.")
+            else:
+                updated = kd.add_entry(
+                    entries, typed_start, typed_end, description=sel_desc, project=sel_project,
+                    category=sel_category, major_task=sel_task, tool=sel_tool,
+                    special_project=sel_special)
+
+                def added():
+                    _clear_selection()
+                    _follow_timer(typed_start)
+
+                save_entries(updated, f"Added a new entry on {typed_start:%A %d %B}, "
+                                      f"{typed_start:%H:%M}–{typed_end:%H:%M}.", then=added)
+        if actions.button("⏵ Start a new timer like this", key=f"tt_sel_again_{ident}",
+                          help="These tags and description, starting now — the date and times "
+                               "above aren't used." if blank else
+                               "Same tags and description, starting now.",
+                          disabled=running_now):
             started_at = pd.Timestamp.now().floor("s")
-            _follow_timer(started_at)
+
+            def timer_started():
+                _clear_selection()
+                _clear_paused()
+                _follow_timer(started_at)
+
             save_entries(
                 kd.start_entry(entries, started_at, description=sel_desc,
                                project=sel_project, category=sel_category, major_task=sel_task,
                                tool=sel_tool, special_project=sel_special),
-                "Timer started from that block.")
+                "Timer started." if blank else "Timer started from that block.",
+                then=timer_started)
+        if blank:
+            return
         span = (f"started {start:%H:%M}, still running" if running_now
                 else f"{start:%H:%M}–{end:%H:%M}")
         # The slot's tt_sel_ prefix is what makes _clear_selection drop the question when the
         # panel closes or moves to another block.
-        if ks.confirm_delete(b3.button("🗑 Delete", key=f"tt_sel_delete_{ident}"),
+        if ks.confirm_delete(actions.button("🗑 Delete", key=f"tt_sel_delete_{ident}"),
                              "tt_sel_ask", ident,
                              f"Delete this entry ({start:%A %d %B}, {span})?"):
-            _clear_selection()
-            save_entries(kd.delete_entries(entries, [ident]), "Block deleted.", remember=False)
+            save_entries(kd.delete_entries(entries, [ident]), "Block deleted.", remember=False,
+                         then=_clear_selection)
 
 
 flash = st.session_state.pop("tt_flash", None)
 if flash:
     st.success(flash)
+for warning in st.session_state.pop("tt_flash_warnings", []):
+    st.warning(warning, icon="⚠️")
 
 unreadable = kd.unreadable_time_entries()
 if len(unreadable):
@@ -775,22 +945,23 @@ if away:
             st.caption(f"**{kd.format_hm(kept)}** of {kd.format_hm(total)} would be kept, as "
                        f"{len(stretches)} entr{'y' if len(stretches) == 1 else 'ies'}.")
 
+        def away_settled():
+            ka.acknowledge(NOW.to_pydatetime())
+            st.session_state.pop(away_key, None)
+
         a1, a2, a3, _ = st.columns([1.5, 1.3, 1.2, 2])
         if a1.button("✂ Cut it, keep tracking", key="tt_away_cut_go", type="primary",
                      disabled=not picked,
                      help="The timer carries on from the moment you came back."):
-            ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop(away_key, None)
             save_entries(kd.split_entry(entries, running["id"], stretches, keep_running=True),
-                         f"Away time cut — {kd.format_hm(kept)} kept, still tracking.")
+                         f"Away time cut — {kd.format_hm(kept)} kept, still tracking.",
+                         then=away_settled)
         if a2.button("✂ Cut it and stop", key="tt_away_cut_stop", disabled=not picked):
-            ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop(away_key, None)
             save_entries(kd.split_entry(entries, running["id"], stretches, keep_running=False),
-                         f"Away time cut — {kd.format_hm(kept)} kept, timer stopped.")
+                         f"Away time cut — {kd.format_hm(kept)} kept, timer stopped.",
+                         then=away_settled)
         if a3.button("✓ Keep it all", key="tt_away_keep"):
-            ka.acknowledge(NOW.to_pydatetime())
-            st.session_state.pop(away_key, None)
+            away_settled()
             st.session_state["tt_flash"] = "Kept as tracked."
             st.rerun()
 
@@ -821,9 +992,13 @@ if running is not None:
                 stopped_at = pd.Timestamp.now().floor("s")
                 stopped = kd.stop_entry(entries, stopped_at)
                 elapsed = max((stopped_at - started).total_seconds(), 0)
-                st.session_state["tt_paused"] = paused_fields
-                st.session_state["tt_paused_clock"] = {"seconds": elapsed, "at": stopped_at}
-                save_entries(stopped, f"Paused — {kd.format_hm(elapsed / 3600)} logged.")
+
+                def paused_now():
+                    st.session_state["tt_paused"] = paused_fields
+                    st.session_state["tt_paused_clock"] = {"seconds": elapsed, "at": stopped_at}
+
+                save_entries(stopped, f"Paused — {kd.format_hm(elapsed / 3600)} logged.",
+                             then=paused_now)
             if st.button("⏹ Stop", type="primary", key="tt_stop", width="stretch"):
                 stopped_at = pd.Timestamp.now().floor("s")
                 stopped = kd.stop_entry(entries, stopped_at)
@@ -866,11 +1041,14 @@ else:
                 if st.button("▶ Resume", key="tt_resume", type="primary", width="stretch",
                              help=f"Picks back up as: {filed}" if filed
                                   else "Picks back up — it isn't filed yet."):
-                    _clear_paused()
                     started_at = pd.Timestamp.now().floor("s")
-                    _follow_timer(started_at)
+
+                    def resumed():
+                        _clear_paused()
+                        _follow_timer(started_at)
+
                     save_entries(kd.start_entry(entries, started_at, **paused),
-                                 "Timer resumed.")
+                                 "Timer resumed.", then=resumed)
                 if st.button("✕ Dismiss", key="tt_resume_dismiss", width="stretch",
                              help="Drop this suggestion. The time already logged stays."):
                     _clear_paused()
@@ -906,15 +1084,18 @@ else:
                                         "Special Projects initiatives, so it reaches that page.")
 
         if start_clicked:
-            _clear_paused()
             started_at = pd.Timestamp.now().floor("s")
-            _follow_timer(started_at)
+
+            def started_new():
+                _clear_paused()
+                _follow_timer(started_at)
+
             save_entries(
                 kd.start_entry(entries, started_at, description=desc,
                                project=project, category=category, major_task=task,
                                tool=tool, special_project=special),
                 "Timer started." + (" The one that was running was stopped."
-                                    if running is not None else ""))
+                                    if running is not None else ""), then=started_new)
 
 st.caption("Starting a timer stops whatever was running — one at a time, like a stopwatch. "
            "You can leave the tags blank now and fill them in on the table below; only the "
@@ -922,26 +1103,31 @@ st.caption("Starting a timer stops whatever was running — one at a time, like 
 
 with st.expander("📌 Which projects the pickers offer"):
     st.caption(
-        f"The tracker knows **{len(options['projects'])}** project tags and the tracker "
-        f"says **{len(FINISHED_PROJECTS & {o.upper() for o in options['projects']})}** of "
+        f"The tracker knows **{len(options['projects'])}** project tags, and "
+        f"**{len(FINISHED_PROJECTS & {o.upper() for o in options['projects']})}** of "
         "them are closed. Pin the few you're on and they sit at the top of every project "
         "picker with a 📌; closed ones drop out of the list. Nothing is ever unreachable — "
         "every picker takes a typed tag, and a tag a row already holds always stays in "
         "that row's own box.")
-    pin_col, hide_col = st.columns([3, 1.4])
-    picked_pins = pin_col.multiselect(
-        "Pinned projects", options=sorted(set(options["projects"])), default=PINNED,
-        key="tt_pins", placeholder="the ones you're working on now")
-    hide_finished = hide_col.checkbox(
-        "Hide finished projects", value=PREFS["hide_finished"], key="tt_hide_finished",
-        help="A project the tracker has given a Closing Day. Pinned ones stay regardless.")
-    if (list(picked_pins) != PINNED) or (bool(hide_finished) != PREFS["hide_finished"]):
-        try:
-            kd.save_tracker_prefs(pinned_projects=picked_pins, hide_finished=hide_finished)
-        except OSError:
-            st.error("Couldn't save — Data/tracker_prefs.json isn't writable right now.")
-        else:
-            st.rerun()
+    # Not drawn without the stored prefs: the keyed controls would keep the defaults once the
+    # file is readable again, and the comparison below would then save those over the real pins.
+    if stored_prefs is None:
+        st.caption("The pins can't be read right now, so they can't be changed here.")
+    else:
+        pin_col, hide_col = st.columns([3, 1.4])
+        picked_pins = pin_col.multiselect(
+            "Pinned projects", options=sorted(set(options["projects"]) | set(PINNED)), default=PINNED,
+            key="tt_pins", placeholder="the ones you're working on now")
+        hide_finished = hide_col.checkbox(
+            "Hide finished projects", value=PREFS["hide_finished"], key="tt_hide_finished",
+            help="A project the tracker has given a Closing Day. Pinned ones stay regardless.")
+        if (list(picked_pins) != PINNED) or (bool(hide_finished) != PREFS["hide_finished"]):
+            try:
+                kd.save_tracker_prefs(pinned_projects=picked_pins, hide_finished=hide_finished)
+            except OSError:
+                st.error("Couldn't save — Data/tracker_prefs.json isn't writable right now.")
+            else:
+                st.rerun()
 
 with st.expander("⚙ Away detection — when should the tracker ask whether you were here?"):
     if not ka.available():
@@ -1028,40 +1214,41 @@ nav[4].markdown(f"**Week of {week_label}**"
 # time that hasn't stopped yet never reaches the time log — see kd.timelog_push_preview.
 segments = kcache.entry_segments(entries, week_start, now=NOW)
 week_entries = entries[(entries["start_dt"] >= week_start) & (entries["start_dt"] < week_end)]
+sent_record, sent_record_error = {}, None
+try:
+    sent_record = kcache.load_push_record(week_start)
+except OSError as exc:
+    # Rows behave as never sent, so none that differ is pre-ticked. The send panel says so.
+    sent_record_error = str(exc)
 proposals = kcache.timelog_push_preview(
     timelog_df, timelog_raw,
-    kcache.entry_segments(entries, week_start, now=None), week_start)
-n_to_push = sum(1 for p in proposals if p["status"] in ("new", "changed"))
+    kcache.entry_segments(entries, week_start, now=None), week_start, sent=sent_record)
+# Noted as soon as it is seen, not only on a send: a log updated by hand to the tracked total
+# would otherwise have the same time added again once more is tracked.
+if sent_record_error is None:
+    try:
+        kd.save_push_record(week_start, kd.agreeing_push_rows(proposals, sent_record))
+    except OSError:
+        pass  # tried again on the next rerun
+# One string for both places that report it -- the calendar's subtitle and the push
+# expander's label.
+push_status = kd.push_status(proposals)
 
 tracked_hours = float(segments["hours"].sum()) if len(segments) else 0.0
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Tracked this week", kd.format_hm(tracked_hours))
-m2.metric("Entries", int(segments["id"].nunique()) if len(segments) else 0)
-m3.metric("Days with time on them", int(segments["day"].nunique()) if len(segments) else 0)
-m4.metric("Rows the time log is missing", n_to_push,
-          help="Combinations of project / category / major task / tool / special project whose "
-               "tracked hours this week aren't in track_time.csv yet, or no longer match it. "
-               "Send them down in the panel on the Breakdown tab.")
-
 # --- the work calendar ----------------------------------------------------------------------
 # Read-only, over the calendar's own iCal address. This is the ONLY thing on the page that
 # needs a network: the timer, both views and the push to the time log are local files, and
 # a dropped connection never reaches them. kcal.load_calendar falls back to the last copy it
 # fetched, so an outage costs the planned layer its freshness, not its existence.
 #
-# The fetch itself (kcache.fetch_calendar) and its bust counter (session_state["cal_bust"])
-# are SHARED with the Planner, which is now where the connect/refresh UI lives -- both pages
-# calling the same cached wrapper under the same key means one download serves both, and a
-# refresh from either page is felt by both. This page still needs the calendar DATA for its
-# own wash, so it still loads settings and fetches here; it just no longer owns the UI for
-# connecting or refreshing it.
+# The fetch itself (kcache.fetch_calendar) is SHARED with the Planner, which is now where the
+# connect/refresh UI lives: one download serves both, and a refresh there is felt here. This
+# page still needs the calendar DATA for its own wash, so it still loads settings and fetches
+# here; it just no longer owns the UI for connecting or refreshing it.
 cal_settings = kcal.load_settings()
 cal_payload, cal_error = None, None
 if cal_settings["url"]:
-    try:
-        cal_payload = kcache.fetch_calendar(cal_settings["url"], st.session_state.get("cal_bust", 0))
-    except kcal.CalendarError as exc:
-        cal_error = str(exc)
+    cal_payload, cal_error = kcache.fetch_calendar(cal_settings["url"])
 
 planned_events, all_day_events = [], []
 if cal_payload:
@@ -1092,14 +1279,18 @@ planned_blocks = (
     (kcal.planned_blocks(planned_events, week_start) if planned_events else [])
     + kd.planner_wash_blocks(planner_store, week_start))
 
-tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"])
+# Keyed and bound to the URL, like the two expanders below. Unkeyed, the chosen tab lived only
+# in the browser, and anything appearing above the tabs (the save message, the away panel)
+# rebuilt them on the first one.
+tab_cal, tab_break = st.tabs(["📅 Calendar", "📊 Breakdown"],
+                             key="tt_tabs", bind="query-params")
 
 # --- View 1: the calendar -------------------------------------------------------------------
 with tab_cal:
     # Which view, and which day, are kept alive by `persist_state="session"` on each widget's
     # OWN key, rather than by a hand-maintained shadow copy. Everything in this tab is drawn
     # after the timer buttons, the away panel and every save -- all of which rerun mid-script,
-    # so the script never reaches this block on those runs; Streamlit 1.67 (unlike the 1.51
+    # so the script never reaches this block on those runs; Streamlit 1.67 onward (unlike the 1.51
     # this was written against) no longer drops a widget's state for THAT reason
     # (script_runner.py's SCRIPT_STOPPED_FOR_RERUN path already skips the stale-widget cull).
     # The cull that is still real is a PAGE SWITCH: navigating away and back used to drop
@@ -1242,7 +1433,10 @@ with tab_cal:
                              colors=colors_for(color_by), now=chart_now,
                              title=chart_title, days=view_days,
                              planned=planned_blocks if show_planned else None,
-                             selected=st.session_state.get("tt_selected")),
+                             selected=st.session_state.get("tt_selected"),
+                             # The count is the whole week's even in Day view, so it says so.
+                             subtitle_note=(f"time log{'' if week_view else ' (whole week)'}: "
+                                            f"{push_status}") if proposals else None),
         width="stretch", key="tt_calendar",
         on_select="rerun", selection_mode="points",
         alt=(f"{chart_title}: each block is a time entry, coloured by "
@@ -1268,6 +1462,10 @@ with tab_cal:
                + ("" if week_view else " Everything below the chart still covers the whole "
                                        "week — only the calendar is showing one day."))
 
+    st.button("➕ Add an entry", key="tt_add_open", on_click=_open_new_block,
+              disabled=st.session_state.get("tt_selected") == NEW_BLOCK,
+              help="For time you didn't track. Opens an empty panel below.")
+
     if st.session_state.get("tt_selected"):
         render_block_editor(st.session_state["tt_selected"])
         # One-shot: only fires on a NEW selection (see where tt_scroll_pending is set
@@ -1285,7 +1483,7 @@ with tab_cal:
         # not the live `segments` tracked_hours comes from -- otherwise this caption and the
         # chart above it can disagree on a still-running block's hours, since `segments` keeps
         # advancing with NOW every rerun while the chart's own now is snapshotted (see
-        # chart_now above). tracked_hours (used by the top metrics) is deliberately left
+        # chart_now above). tracked_hours (used by the Breakdown tab) is deliberately left
         # reading the live `segments` -- that number is meant to be current, not tied to what
         # happens to be drawn.
         chart_tracked_hours = float(chart_segments["hours"].sum()) if len(chart_segments) else 0.0
@@ -1385,7 +1583,7 @@ with tab_cal:
         track_rows_list = []
         for kind, item in track_items:
             if kind == "event":
-                ov = kcal.tracked_overlap(item, week_overlap_entries)
+                ov = kcal.tracked_overlap(item, week_overlap_entries, chart_now)
                 check = ("already tracked" if ov >= 0.9 * max(item["hours"], 1e-9)
                          else ("partly" if ov > 0.05 else ""))
                 project_cell, category_cell, major_cell = [], [], []
@@ -1421,7 +1619,8 @@ with tab_cal:
         events_sig = "-".join(str(e.get("key", "")) for e in planned_events)
         planner_sig = "-".join(f"{p['id']}:{p['done']}:{p['from'].isoformat()}:{p['to'].isoformat()}"
                                for p in planner_items)
-        track_key = f"tt_track_{week_start.date()}_{events_sig}|{planner_sig}"
+        track_key = (f"tt_track_{week_start.date()}_{events_sig}|{planner_sig}"
+                     f"_{_grid_rev('track')}")
         picked_rows = st.data_editor(
             track_rows, hide_index=True, width="stretch", num_rows="fixed", key=track_key,
             disabled=["Kind", "✓", "Item", "When", "Hours"],
@@ -1476,8 +1675,6 @@ with tab_cal:
                         tool=item["tool"], special_project=item["special_project"])
                     newly_done.append((item["id"], new_id))
                 added += 1
-            if overfilled:
-                st.warning("A tag cell holds more than one tag — only the first one is saved.", icon="⚠️")
             if not added:
                 st.info("Nothing ticked — nothing added.")
             else:
@@ -1496,17 +1693,16 @@ with tab_cal:
                     st.error("Couldn't save — time_entries.csv is open elsewhere (or locked by "
                              "OneDrive). Close it and try again. Nothing was written.")
                 else:
-                    # The entries are safely on disk the moment this line is reached -- pop the
-                    # grid's own key UNCONDITIONALLY from here on, regardless of what happens to
-                    # the planner write below. A past version of this code only popped it when
+                    # The entries are safely on disk the moment this line is reached -- renew the
+                    # grid UNCONDITIONALLY from here on, regardless of what happens to the
+                    # planner write below. A past version of this code only cleared it when
                     # the planner write ALSO succeeded, which left every just-added row still
                     # ticked under its OLD key whenever planner_blocks.csv happened to be locked
                     # -- the next click (after closing the lock) re-ran the whole loop above
                     # against a FRESH reload of entries that already contained them, silently
-                    # duplicating every one. Popping here, before the planner write is even
-                    # attempted, rules that out for good. Same reason away_key/editor_key are
-                    # hoisted rather than respelt elsewhere on this page.
-                    st.session_state.pop(track_key, None)
+                    # duplicating every one. Renewing here, before the planner write is even
+                    # attempted, rules that out for good.
+                    _renew_grid("track")
                     remember_tags(updated)
                     flash = (f"Added {added} entr{'y' if added == 1 else 'ies'}. Edit their "
                              "times in the table below if they ran over.")
@@ -1518,9 +1714,9 @@ with tab_cal:
                         try:
                             kd.save_planner_blocks(marked_blocks)
                         except PermissionError:
-                            # The entries above are safe and will never be re-added (see the pop
-                            # above) -- only the planner's own "done" link failed to save. Stash
-                            # it: the "🔁 Finish marking them done" banner near the top of this
+                            # The entries above are safe and will never be re-added (the grid
+                            # was renewed) -- only the planner's own "done" link failed to save.
+                            # Stash it: the "🔁 Finish marking them done" banner near the top of this
                             # grid retries ONLY this write, never touching time_entries.csv
                             # again, and the block is pulled out of planner_items entirely (see
                             # pending_marks above) so it can't be re-ticked and logged a second
@@ -1532,6 +1728,9 @@ with tab_cal:
                                       "done — planner_blocks.csv is locked elsewhere; see the "
                                       "notice above once this reloads.")
                     st.session_state["tt_flash"] = flash
+                    if overfilled:
+                        st.session_state["tt_flash_warnings"] = [
+                            "A tag cell holds more than one tag — only the first one is saved."]
                     st.session_state["tt_chart_now"] = pd.Timestamp.now().floor("s")
                     st.rerun()
 
@@ -1600,7 +1799,7 @@ with tab_cal:
 
         st.caption("Edit a stretch's times or tags, or fill a blank row at the bottom for one you "
                    "forgot to track — nothing is written until you save. An End earlier than the "
-                   "Start is read as crossing midnight. Tick 🗑 to remove a row on save. The timer "
+                   f"Start is read as crossing midnight, up to {MAX_OVERNIGHT_HOURS} hours. Tick 🗑 to remove a row on save. The timer "
                    "that's running now isn't listed: stop it first.")
         # st.data_editor tracks edits by row POSITION, not row identity. `editable`'s row
         # set is recomputed fresh from `entries` every rerun, so any OTHER control on this
@@ -1612,7 +1811,7 @@ with tab_cal:
         # moment the row set shifts, same fix as kpi_gains_editor.py's render_gain_toggles /
         # render_audience_editor.
         row_sig = "-".join(str(i) for i in orig_ids)
-        editor_key = f"tt_editor_{week_start.date()}_{row_sig}"
+        editor_key = f"tt_editor_{week_start.date()}_{row_sig}_{_grid_rev('editor')}"
         edited = st.data_editor(
             editor_df, num_rows="fixed", width="stretch", key=editor_key,
             column_config={
@@ -1652,24 +1851,30 @@ with tab_cal:
                     tags[field] = kd.tag_from_cell(row[label])
                 date, start_t, end_t = row["Date"], row["Start"], row["End"]
                 is_new = i >= len(orig_ids)
+                # pd.notna, not "is not None": a cleared cell can also be NaT, which combines
+                # into a date in year 1 without complaint.
+                given = [bool(pd.notna(v)) for v in (date, start_t, end_t)]
 
-                if date is None or start_t is None or end_t is None:
+                usable = all(given)
+                if usable:
+                    start_dt, end_dt, too_long = _entry_span(
+                        date, start_t, end_t,
+                        stored=None if is_new else (editable.iloc[i]["start_dt"],
+                                                    editable.iloc[i]["end_dt"]))
+                    usable = not too_long
+
+                if not usable:
                     if is_new:
                         # An untouched blank row is just an unused row; a half-filled one is a
                         # mistake worth saying out loud rather than writing a nonsense span.
-                        if any([date, start_t, end_t, tags["project"], str(row["Description"] or "").strip()]):
+                        if any([*given, tags["project"], str(row["Description"] or "").strip()]):
                             incomplete += 1
                         continue
-                    # An original row whose Date/Start/End got cleared keeps the times it already
-                    # had: blanking a cell should never silently relocate (or delete) a real entry.
+                    # An original row whose Date/Start/End got cleared or mistyped keeps the times
+                    # it already had: that should never silently relocate (or delete) a real entry.
                     original = editable.iloc[i]
                     start_dt, end_dt = original["start_dt"], original["end_dt"]
                     incomplete += 1
-                else:
-                    start_dt = pd.Timestamp.combine(date, start_t)
-                    end_dt = pd.Timestamp.combine(date, end_t)
-                    if end_dt <= start_dt:
-                        end_dt = end_dt + pd.Timedelta(1, "D")
 
                 # Notes has no input here any more (Description took over) -- an existing
                 # row's own stored note must survive an unrelated edit to the same row,
@@ -1690,15 +1895,18 @@ with tab_cal:
             kept = kd.delete_entries(entries, orig_ids)
             updated = pd.concat([kept, pd.DataFrame(rows, columns=kd.TIME_ENTRY_COLS)],
                                 ignore_index=True) if rows else kept
+            warnings = []
             if overfilled:
-                st.warning("A tag cell holds more than one tag — only the first one is saved.", icon="⚠️")
+                warnings.append("A tag cell holds more than one tag — only the first one is saved.")
             if incomplete:
-                st.warning(f"{incomplete} row(s) were missing a Date, Start or End. A new row like "
-                           "that was skipped; an existing one kept the times it already had.", icon="⚠️")
-            st.session_state.pop(editor_key, None)
+                warnings.append(
+                    f"{incomplete} row(s) were missing a Date, Start or End, or had an End before "
+                    f"the Start that would make them longer than {MAX_OVERNIGHT_HOURS} hours. A new "
+                    "row like that was skipped; an existing one kept the times it already had.")
             n_deleted = len(orig_ids) - sum(1 for r in rows if r["id"] in set(orig_ids))
             save_entries(updated, f"Saved {len(rows)} entr{'y' if len(rows) == 1 else 'ies'}"
-                                  + (f", removed {n_deleted}." if n_deleted else "."))
+                                  + (f", removed {n_deleted}." if n_deleted else "."),
+                         warnings=warnings, then=lambda: _renew_grid("editor"))
 
         st.caption("Tracked time lives in `Data/time_entries.csv`; the weekly time log every other "
                    "page reads stays `Data/track_time.csv`. The two only meet in the Breakdown tab's "
@@ -1806,24 +2014,36 @@ with tab_break:
     # edits here write straight into track_time.csv, so the panel needs to stay open and
     # visible while that happens) and the page-switch cull that a plain `key=` alone is
     # vulnerable to.
-    with st.expander(f"⬆ Send week of {week_label} to the time log"
-                     + (f"  —  {n_to_push} row(s) to write" if n_to_push else "  —  up to date"),
+    push_title = (f"✓ Week of {week_label} is up to date in the time log"
+                  if proposals and push_status == "up to date"
+                  else f"⬆ Send week of {week_label} to the time log  —  {push_status}")
+    with st.expander(push_title,
                      key="tt_push_exp", bind="query-params", expanded=False):
         st.caption(
             "The week's stretches folded into the shape track_time.csv already has: one row "
             "per project / category / major task / tool / special project. Everything here is "
-            "a proposal — untick a row to leave it alone, and change the hours, the Timesheet flag "
-            "or the note before writing. Rows the time log has and the tracker doesn't are "
-            "never touched, and a timer still running isn't counted. Afterwards the Overview "
-            "page's Week editor still has the last word on every row.")
+            "a proposal — only ticked rows are written, and you can change the hours, the "
+            "Timesheet flag or the note first. Hrs and Min are what gets written: the time log's "
+            "figure plus or minus whatever tracked time changed since you last sent that row, "
+            "so a figure you corrected stays corrected. New rows and rows with such a change "
+            "start ticked. A row that differs from the log with no earlier send on record "
+            "starts unticked. \"✓ sent, not in log\" is a row you sent that has since been "
+            "removed from the time log: it stays out unless you tick it. Time-log rows the "
+            "tracker never sent or matched are left alone, and a timer still running isn't "
+            "counted. Afterwards the Overview page's Week editor still has the last word on "
+            "every row.")
 
+        if sent_record_error:
+            st.warning(f"Couldn't read what was sent before: {sent_record_error}. Until that is "
+                       "fixed, a row you deleted from the time log shows as new and ticked, so "
+                       "check the ticks before sending.", icon="⚠️")
         if not proposals:
             st.info("Nothing finished to send for this week yet.")
         else:
             STATUS_LABEL = {"new": "➕ new", "changed": "✏️ changed", "same": "✓ already matches",
-                            "duplicate": "⚠️ duplicate rows"}
+                            "duplicate": "⚠️ duplicate rows", "removed": "✓ sent, not in log"}
             preview = pd.DataFrame([{
-                "Send": p["status"] in ("new", "changed") and not p["unfiled"],
+                "Send": p["send"],
                 "Status": "⚠️ not filed" if p["unfiled"] else STATUS_LABEL[p["status"]],
                 "Project": p["project"] or "—", "Category": p["category"] or "—",
                 "Major task": p["major_task"] or "—",
@@ -1854,14 +2074,17 @@ with tab_break:
             # Hrs/Min must not survive once the underlying tracked hours actually change
             # (e.g. the week's entries were edited elsewhere) -- a new widget forces the
             # freshly recomputed value to win instead of reapplying the stale one by
-            # position. Hours here are stable while a timer runs (the preview excludes a
-            # still-running segment), so this doesn't reset the grid once a second.
+            # position. current_hours is folded in too: a tick agrees to replace one particular
+            # figure, so it must not carry over once the log holds another. So is send, whose
+            # default can change while every figure stays put. Hours here are
+            # stable while a timer runs (the preview excludes a still-running segment), so
+            # this doesn't reset the grid once a second.
             push_sig = "-".join(
                 "|".join(str(p.get(f, "")) for f in
                          ("project", "category", "major_task", "tool", "special_project",
-                          "hrs", "min"))
+                          "hrs", "min", "current_hours", "send"))
                 for p in proposals)
-            push_key = f"tt_push_{week_start.date()}_{push_sig}"
+            push_key = f"tt_push_{week_start.date()}_{push_sig}_{_grid_rev('push')}"
             edited_preview = st.data_editor(
                 preview, num_rows="fixed", width="stretch", hide_index=True,
                 key=push_key,
@@ -1888,8 +2111,8 @@ with tab_break:
                     f"{len(unfiled)} row(s) are missing a project, category or major task, so "
                     "they start unticked — every chart that colours by category assumes a row "
                     "has all three, and the Week editor refuses a half-filled row for the same "
-                    "reason. Fill them in on the Entries table below (the push will pick the "
-                    "change up), or tick one anyway if a blank really is right.", icon="⚠️")
+                    "reason. Fill them in under \"✏️ Edit entries directly\" on the Calendar tab "
+                    "(the push will pick the change up), or tick one anyway if a blank really is right.", icon="⚠️")
 
             dupes = [p for p in proposals if p["status"] == "duplicate"]
             if dupes:
@@ -1900,29 +2123,61 @@ with tab_break:
                     + ". There's no single row to update, so these are skipped — merge them in "
                       "the Overview page's Week editor and come back.", icon="⚠️")
 
+            # Read before the button, so what a send would replace is on screen before it
+            # is pressed, and follows the ticks and any typed Hrs/Min.
+            accepted = kd.accepted_push_rows(proposals, edited_preview)
+            ticked = {p["row_index"]: p for p in accepted if p["row_index"] is not None}
+            differences, going_down = [], []
+            for p in proposals:
+                if p["row_index"] is None:
+                    continue
+                name = " / ".join(p[k] for k in kd.ROLLUP_KEYS if p[k]) or "—"
+                logged = kd.format_hm(p["current_hours"])
+                new = ticked.get(p["row_index"])
+                if new is None:
+                    if p["status"] == "changed":
+                        differences.append(
+                            f"- {name}: the log keeps **{logged}** (tracked "
+                            f"{kd.format_hm(p['hours'])}). Tick Send to write "
+                            f"{kd.format_hm(p['hrs'] + p['min'] / 60)}.")
+                    continue
+                written = kd.format_hm(new["hrs"] + new["min"] / 60)
+                change = (new["hrs"] * 60 + new["min"]
+                          - round(p["current_hours"] * 60))
+                if change < 0:
+                    last = ("no earlier send on record" if p["sent_min"] is None
+                            else f"last sent {kd.format_hm(p['sent_min'] / 60)}")
+                    going_down.append(
+                        f"- {name}: {last}, tracked now {kd.format_hm(p['hours'])}. Would "
+                        f"write **{written}** over {logged}.")
+                elif change > 0:
+                    differences.append(f"- {name}: **{logged} → {written}** will be written.")
+            if going_down:
+                st.warning("Time going down in the time log. Untick a row if the time was "
+                           "removed by mistake:\n\n" + "\n".join(going_down), icon="⚠️")
+            if differences:
+                st.info("Hours that differ from the time log:\n\n" + "\n".join(differences),
+                        icon="✏️")
+
             if st.button("⬆ Write the ticked rows to track_time.csv",
                          key=f"tt_push_go_{week_start.date()}", type="primary"):
-                accepted = [
-                    {**p, "hrs": int(row["Hrs"] or 0), "min": int(row["Min"] or 0),
-                     # A blank stays blank here -- kd.apply_timelog_push only overwrites
-                     # Timesheet when this is truthy, so an empty string correctly leaves an
-                     # already-blank cell untouched rather than stamping "No" onto it (a
-                     # genuinely new row still defaults to "No" via kd.new_timelog_row).
-                     "timesheet": str(row["Timesheet"] or ""), "notes": str(row["Notes"] or "")}
-                    for p, (_, row) in zip(proposals, edited_preview.iterrows())
-                    if bool(row["Send"])
-                ]
                 if not accepted:
                     st.info("Nothing ticked — nothing written.")
                 else:
                     updated_raw, n_up, n_new = kd.apply_timelog_push(timelog_raw, accepted, week_start)
                     try:
-                        updated_raw.to_csv(kd.TIMELOG_PATH, sep=";", index=False, encoding="utf-8-sig")
+                        kd.save_timelog(updated_raw)
                     except PermissionError:
                         st.error("Couldn't save — track_time.csv is open in Excel or another "
                                  "program. Close it and click the button again.")
                     else:
-                        st.session_state.pop(push_key, None)
+                        try:
+                            kd.save_push_record(week_start, accepted)
+                        except OSError:
+                            st.session_state["tt_flash_warnings"] = [
+                                "The time log was written, but what was sent couldn't be "
+                                "recorded. Check the ticked rows before the next send."]
+                        _renew_grid("push")
                         st.session_state["tt_flash"] = (
                             f"Time log updated — {n_new} row(s) added, {n_up} updated. "
                             "They're on the Overview page's Week tab now.")

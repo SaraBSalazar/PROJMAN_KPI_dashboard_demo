@@ -16,10 +16,14 @@ Note: parameters named with a leading underscore (like `_periods`) are deliberat
 EXCLUDED from the cache key by st.cache_data -- the mtime_key params must NOT start with
 an underscore or the cache would never invalidate.
 
+Every cache has a `max_entries`: a changed file or argument adds an entry and nothing else
+removes the old one, so an unbounded cache would grow for as long as the server runs.
+
 kpi_data itself deliberately stays streamlit-free (the snapshot exporter imports it
 headless); only this module and the pages know about st.cache_data.
 """
 
+from datetime import date
 from pathlib import Path
 
 import streamlit as st
@@ -39,7 +43,36 @@ def _period_files_key():
     return tuple(sorted((str(f), _mtime(f)) for f in kd.DATA_DIR.glob("KPI*.xlsx")))
 
 
-@st.cache_data(show_spinner=False)
+class _PartialRead(Exception):
+    """Carries a result built while a workbook was locked out of the cached function, since
+    st.cache_data stores returned values but not exceptions. A lock leaves the mtime alone, so
+    a cached partial result would outlive it."""
+
+    def __init__(self, result):
+        super().__init__("a workbook could not be read")
+        self.result = result
+
+
+def _allow_partial(cached, *key):
+    try:
+        return cached(*key)
+    except _PartialRead as exc:
+        return exc.result
+
+
+def _noting_locks(reader, locked):
+    """`reader`, adding to `locked` each OSError that kd is about to skip over. Only those: a
+    malformed sheet stays malformed until the file changes, so skipping it is safe to cache."""
+    def read(path, sheet):
+        try:
+            return reader(path, sheet)
+        except OSError:
+            locked.append(path)
+            raise
+    return read
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_timelog(dark, mtime_key):
     return kd.load_timelog(dark=dark)
 
@@ -48,7 +81,26 @@ def load_timelog(dark=False):
     return _load_timelog(dark, _mtime(kd.TIMELOG_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
+def _load_custom_tags(mtime_key):
+    return kd.load_custom_tags()
+
+
+def load_custom_tags():
+    return _load_custom_tags(_mtime(kd.CUSTOM_TAGS_PATH))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _load_tracker_prefs(mtime_key):
+    return kd.load_tracker_prefs()
+
+
+def load_tracker_prefs():
+    """Raises OSError while the file can't be read, like kd.load_tracker_prefs."""
+    return _load_tracker_prefs(_mtime(kd.TRACKER_PREFS_PATH))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_time_entries(mtime_key):
     return kd.load_time_entries()
 
@@ -62,11 +114,20 @@ def load_time_entries():
     return _load_time_entries(_mtime(kd.TIME_ENTRIES_PATH))
 
 
-# The two below are the exception to this module's name: they cache COMPUTATION, not a file
-# read, and so are keyed on their own arguments rather than on an mtime. st.cache_data hashes
-# a DataFrame argument by content, which is the right key here -- the tracker's frames are
-# small (~100 rows), so hashing them costs far less than recomputing, and a frame that has
-# changed (a save) misses the cache exactly as it should.
+@st.cache_data(show_spinner=False, max_entries=32)
+def _load_push_record(week_start, mtime_key):
+    return kd.load_push_record(week_start)
+
+
+def load_push_record(week_start):
+    return _load_push_record(week_start, _mtime(kd.PUSH_RECORD_PATH))
+
+
+# entry_segments, timelog_push_preview and planner_segments are the exception to this module's
+# name: they cache COMPUTATION, not a file read, and so are keyed on their own arguments rather
+# than on an mtime. st.cache_data hashes a DataFrame argument by content, which is the right key
+# here -- the tracker's frames are small (~100 rows), so hashing them costs far less than
+# recomputing, and a frame that has changed (a save) misses the cache exactly as it should.
 #
 # They are here rather than in kpi_data for the reason at the top of this file: kpi_data stays
 # streamlit-free so the snapshot exporter can import it headless.
@@ -81,25 +142,36 @@ def entry_segments(entries, week_start, now=None):
     current. The other two have stable keys and hit on every rerun that didn't change the
     data, which is what a click on a block, a week change or a view toggle is.
 
-    `max_entries` bounds it on purpose: unlike the mtime-keyed wrappers above, whose key space
-    is one entry per distinct file state, the live call's key moves every second for as long as
-    the server process runs, so an unbounded cache would grow for the server's whole lifetime.
-    64 is generous for what's actually live at once (a handful of weeks x a few `now` values
-    each) while capping the worst case; eviction just means the next call recomputes, which is
-    cheap -- this cache's whole value is on repeated calls with the SAME key within one rerun
-    cycle, not on holding every value that was ever computed."""
+    `max_entries` is higher here than on the mtime-keyed wrappers above, whose key space is one
+    entry per distinct file state: the live call's key moves every second. 64 is generous for what's
+    actually live at once (a handful of weeks x a few `now` values each) while capping the worst
+    case; eviction just means the next call recomputes, which is cheap -- this cache's whole
+    value is on repeated calls with the SAME key within one rerun cycle, not on holding every
+    value that was ever computed."""
     return kd.entry_segments(entries, week_start, now=now)
 
 
-@st.cache_data(show_spinner=False)
-def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
+@st.cache_data(show_spinner=False, max_entries=8)
+def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=None):
     """kd.timelog_push_preview, cached on the same reasoning: its inputs only move when the
-    time log or the tracked week does, but it is rebuilt on every rerun to fill one metric at
-    the top of the page."""
-    return kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
+    time log or the tracked week does, but it is needed on every rerun, for the calendar's
+    subtitle and the send panel."""
+    return kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=sent)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
+def _unsent_weeks(current_week, log_key, entries_key, record_key):
+    df, *_, raw_df = load_timelog()
+    return kd.unsent_weeks(df, raw_df, load_time_entries(), current_week)
+
+
+def unsent_weeks(today):
+    """kd.unsent_weeks, cached until the week turns or one of its three files changes."""
+    return _unsent_weeks(kd.week_start_of(today), _mtime(kd.TIMELOG_PATH),
+                         _mtime(kd.TIME_ENTRIES_PATH), _mtime(kd.PUSH_RECORD_PATH))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_planner_blocks(mtime_key):
     return kd.load_planner_blocks()
 
@@ -126,7 +198,7 @@ def planner_segments(blocks, week_start):
     return kd.planner_segments(blocks, week_start)
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _discover_periods(mtime_key):
     return kd.discover_periods()
 
@@ -135,7 +207,7 @@ def discover_periods():
     return _discover_periods(_period_files_key())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def _load_projects(xlsx_path, sheet_name, mtime_key):
     return kd.load_projects(xlsx_path, sheet_name)
 
@@ -144,7 +216,7 @@ def load_projects(xlsx_path, sheet_name):
     return _load_projects(str(xlsx_path), sheet_name, _mtime(xlsx_path))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def _load_meetings(xlsx_path, meetings_sheet, mtime_key):
     return kd.load_meetings(xlsx_path, meetings_sheet)
 
@@ -153,7 +225,7 @@ def load_meetings(xlsx_path, meetings_sheet):
     return _load_meetings(str(xlsx_path), meetings_sheet, _mtime(xlsx_path))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_goals(mtime_key):
     return kd.load_goals()
 
@@ -162,7 +234,7 @@ def load_goals():
     return _load_goals(_mtime(kd.GOALS_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_tools(mtime_key):
     return kd.load_tools()
 
@@ -171,33 +243,42 @@ def load_tools():
     return _load_tools(_mtime(kd.TOOLS_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _build_project_lookup(mtime_key):
     # discover_periods()/load_projects() are called directly (not through this module's own
     # cached wrappers) to avoid one cached function calling another under the hood -- this is
     # already cached at this level, keyed on every period file's own mtime below.
-    return kd.build_project_lookup(kd.discover_periods(), kd.load_projects)
+    locked = []
+    lookup = kd.build_project_lookup(kd.discover_periods(), _noting_locks(kd.load_projects, locked))
+    if locked:
+        raise _PartialRead(lookup)
+    return lookup
 
 
 def build_project_lookup():
-    return _build_project_lookup(_period_files_key())
+    return _allow_partial(_build_project_lookup, _period_files_key())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_expected_gains(mtime_key, period_key):
     # goals_df/tools_df/project_lookup are DataFrames/dicts -- not hashable, so they can't be
     # cache-key params. Loaded here instead; this function's own cache still only recomputes
     # when one of the source files (gains workbook, ratings sheet, tools inventory, or any
     # period workbook the Reuse-to-tracker join reads) actually changes.
-    return kd.load_expected_gains(kd.load_goals(), kd.load_tools(), _build_project_lookup(period_key))
+    goals_df, tools_df = kd.load_goals(), kd.load_tools()
+    try:
+        lookup = _build_project_lookup(period_key)
+    except _PartialRead as exc:
+        raise _PartialRead(kd.load_expected_gains(goals_df, tools_df, exc.result)) from exc
+    return kd.load_expected_gains(goals_df, tools_df, lookup)
 
 
 def load_expected_gains():
     period_key = _period_files_key()
     mtime_key = (_mtime(kd.EXPECTED_GAINS_PATH), _mtime(kd.GOALS_PATH), _mtime(kd.TOOLS_PATH))
-    return _load_expected_gains(mtime_key, period_key)
+    return _allow_partial(_load_expected_gains, mtime_key, period_key)
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_gains_sheets(mtime_key):
     return kd.load_gains_sheets()
 
@@ -214,7 +295,7 @@ def load_gains_sheets():
     return _load_gains_sheets(_mtime(kd.GAINS_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_project_tasks(mtime_key):
     return kd.load_project_tasks()
 
@@ -227,7 +308,7 @@ def load_project_tasks():
     return _load_project_tasks(_mtime(kd.TASKS_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def _field_options(col, _periods, mtime_key):
     return kd.project_field_options(_periods, col)
 
@@ -236,7 +317,7 @@ def project_field_options(periods, col):
     return _field_options(col, periods, _period_files_key())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=32)
 def _meeting_field_options(col, _periods, mtime_key):
     return kd.meeting_field_options(_periods, col)
 
@@ -245,7 +326,7 @@ def meeting_field_options(periods, col):
     return _meeting_field_options(col, periods, _period_files_key())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_cv(mtime_key):
     return kd.load_cv()
 
@@ -256,7 +337,7 @@ def load_cv():
     return _load_cv(_mtime(kd.CV_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_cv_outputs(mtime_key):
     return kd.load_cv_outputs()
 
@@ -265,7 +346,7 @@ def load_cv_outputs():
     return _load_cv_outputs(_mtime(kd.CV_OUTPUTS_PATH))
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_publications(mtime_key):
     return kd.load_publications()
 
@@ -274,26 +355,33 @@ def load_publications():
     return _load_publications(_mtime(kd.PUBLICATIONS_PATH))
 
 
-@st.cache_data(show_spinner=False)
-def _cv_role_metrics(period_key, mtime_key):
+@st.cache_data(show_spinner=False, max_entries=8)
+def _cv_role_metrics(period_key, mtime_key, today):
     # Reads every period workbook, the tools inventory, the time log, the pause notes and
     # both output stores, then runs the turnaround maths per period -- by far the heaviest
     # thing the CV page asks for, and all of it keyed on the files it actually reads, so a
-    # rerun that changed none of them costs nothing.
-    return kd.cv_role_metrics(
-        kd.discover_periods(), tools_df=kd.load_tools(), timelog=kd.load_timelog(dark=False)[0],
+    # rerun that changed none of them costs nothing. `today` is in the key because "data as of"
+    # and the lead times of open projects are both worked out from the current date.
+    locked = []
+    metrics = kd.cv_role_metrics(
+        kd.discover_periods(), load_projects_fn=_noting_locks(kd.load_projects, locked),
+        load_meetings_fn=_noting_locks(kd.load_meetings, locked),
+        tools_df=kd.load_tools(), timelog=kd.load_timelog(dark=False)[0],
         pause_notes=kd.load_pause_notes(), all_pubs=kd.load_publications(),
         all_outputs=kd.load_cv_outputs(),
     )
+    if locked:
+        raise _PartialRead(metrics)
+    return metrics
 
 
 def cv_role_metrics():
     mtime_key = (_mtime(kd.TOOLS_PATH), _mtime(kd.TIMELOG_PATH), _mtime(kd.PAUSE_NOTES_PATH),
                  _mtime(kd.PUBLICATIONS_PATH), _mtime(kd.CV_OUTPUTS_PATH))
-    return _cv_role_metrics(_period_files_key(), mtime_key)
+    return _allow_partial(_cv_role_metrics, _period_files_key(), mtime_key, date.today())
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=8)
 def cv_pdf_bytes(html):
     """Headless-Chromium PDF render of the CV export HTML (kd.cv_html_to_pdf) -- unlike every
     other wrapper in this module, keyed on the HTML content itself rather than a file's mtime,
@@ -305,15 +393,18 @@ def cv_pdf_bytes(html):
     return kd.cv_html_to_pdf(html)
 
 
-@st.cache_data(show_spinner=False, ttl=600)
-def fetch_calendar(url, bust):
-    """kcal.load_calendar, cached and shared by the Time Tracker and the Planner so the same
-    Google Calendar iCal file is downloaded once per TTL window, not once per page. Previously
-    each page cached its own copy under its own key (tt_cal_bust / pl_cal_bust), so a
-    "🔄 Refresh now" on one page left the other showing a stale fetch -- this single wrapper,
-    keyed the same way (`bust` is a counter a refresh button bumps, part of the cache key on
-    purpose so a manual refresh gets past the ten-minute TTL), is what makes a refresh on
-    either page felt by both: every caller should read/bump the SAME session_state counter
-    (`st.session_state["cal_bust"]`), not a page-local one, or they'd be back to two caches
-    with one key each."""
-    return kcal.load_calendar(url)
+@st.cache_data(show_spinner=False, ttl=600, max_entries=8)
+def fetch_calendar(url):
+    """(kcal.load_calendar's payload, None), or (None, why it couldn't be read).
+
+    One cache for the Time Tracker, the Planner and every browser session, so the calendar is
+    downloaded once per ten minutes and a refresh anywhere is felt everywhere. Refreshing is
+    `fetch_calendar.clear()`; a per-session counter in the key would restart at 0 on a page
+    reload and bring an older download back.
+
+    The error is returned, not raised, because st.cache_data doesn't store exceptions: raised,
+    an unreachable calendar would cost every rerun another FETCH_TIMEOUT wait."""
+    try:
+        return kcal.load_calendar(url), None
+    except kcal.CalendarError as exc:
+        return None, str(exc)

@@ -161,7 +161,7 @@ st.caption(
 )
 
 projects_now = kcache.load_projects(period["file"], period["sheet"])
-project_tags = projects_now["Project tag"].dropna().astype(str).tolist()
+project_tags = [t for t in projects_now["Project tag"] if t]
 if not project_tags:
     st.caption("No projects in this sheet yet.")
 else:
@@ -175,50 +175,52 @@ else:
         "on the **Turnaround** chart (Projects Review page), so a long gap before today "
         "reads as overdue for a follow-up."
     )
-    contact_log = kd.load_contact_log()
-    contact_entries = contact_log.get(edit_tag, [])
-    if contact_entries:
-        last_entry = contact_entries[-1]
-        last_date = pd.Timestamp(last_entry["date"])
-        days_since = (pd.Timestamp.now().normalize() - last_date).days
-        st.caption(
-            f"Last update: **{kd.format_days(days_since)} ago** ({last_date.strftime('%d %b %Y')})"
-            + (f" — _{last_entry['note']}_" if last_entry["note"] else "")
-            + f". {len(contact_entries)} logged in total."
-        )
-        with st.expander(f"History ({len(contact_entries)})"):
-            for idx in range(len(contact_entries) - 1, -1, -1):
-                e = contact_entries[idx]
-                d = pd.Timestamp(e["date"])
-                h1, h2 = st.columns([6, 1])
-                h1.markdown(f"**{d.strftime('%d %b %Y')}**" + (f" — {e['note']}" if e["note"] else ""))
-                if h2.button("🗑️", key=f"del_contact_{edit_tag}_{idx}", help="Delete this entry"):
-                    try:
-                        kd.save_contact_log(kd.remove_contact_entry(contact_log, edit_tag, idx))
-                    except PermissionError:
-                        st.error("Couldn't save — project_contact_log.json is locked "
-                                 "(OneDrive sync?). Try again in a moment.")
-                    else:
-                        st.rerun()
-    else:
-        st.caption("No updates logged yet for this project.")
+    contact_log = ks.load_store(kd.load_contact_log, kd.CONTACT_LOG_PATH,
+                                "Updates can't be logged or deleted until then.")
+    if contact_log is not None:
+        contact_entries = contact_log.get(edit_tag, [])
+        if contact_entries:
+            last_entry = contact_entries[-1]
+            last_date = pd.Timestamp(last_entry["date"])
+            days_since = (pd.Timestamp.now().normalize() - last_date).days
+            st.caption(
+                f"Last update: **{kd.format_days(days_since)} ago** ({last_date.strftime('%d %b %Y')})"
+                + (f" — _{last_entry['note']}_" if last_entry["note"] else "")
+                + f". {len(contact_entries)} logged in total."
+            )
+            with st.expander(f"History ({len(contact_entries)})"):
+                for idx in range(len(contact_entries) - 1, -1, -1):
+                    e = contact_entries[idx]
+                    d = pd.Timestamp(e["date"])
+                    h1, h2 = st.columns([6, 1])
+                    h1.markdown(f"**{d.strftime('%d %b %Y')}**" + (f" — {e['note']}" if e["note"] else ""))
+                    if h2.button("🗑️", key=f"del_contact_{edit_tag}_{idx}", help="Delete this entry"):
+                        try:
+                            kd.save_contact_log(kd.remove_contact_entry(contact_log, edit_tag, idx))
+                        except PermissionError:
+                            st.error("Couldn't save — project_contact_log.json is locked "
+                                     "(OneDrive sync?). Try again in a moment.")
+                        else:
+                            st.rerun()
+        else:
+            st.caption("No updates logged yet for this project.")
 
-    with st.form(f"contact_log_form_{edit_tag}"):
-        cl1, cl2 = st.columns([1, 3])
-        c_date = cl1.date_input("Date", value=datetime.date.today(), key=f"contact_date_{edit_tag}")
-        c_note = cl2.text_input(
-            "Note (optional)", key=f"contact_note_{edit_tag}",
-            placeholder="e.g. sent progress update, asked for missing samples",
-        )
-        if st.form_submit_button("✉️ Log update sent to the user"):
-            try:
-                kd.save_contact_log(kd.add_contact_entry(contact_log, edit_tag, c_date, c_note))
-            except PermissionError:
-                st.error("Couldn't save — project_contact_log.json is locked (OneDrive sync?). "
-                         "Try again in a moment.")
-            else:
-                st.success("Logged.")
-                st.rerun()
+        with st.form(f"contact_log_form_{edit_tag}"):
+            cl1, cl2 = st.columns([1, 3])
+            c_date = cl1.date_input("Date", value=datetime.date.today(), key=f"contact_date_{edit_tag}")
+            c_note = cl2.text_input(
+                "Note (optional)", key=f"contact_note_{edit_tag}",
+                placeholder="e.g. sent progress update, asked for missing samples",
+            )
+            if st.form_submit_button("✉️ Log update sent to the user"):
+                try:
+                    kd.save_contact_log(kd.add_contact_entry(contact_log, edit_tag, c_date, c_note))
+                except PermissionError:
+                    st.error("Couldn't save — project_contact_log.json is locked (OneDrive sync?). "
+                             "Try again in a moment.")
+                else:
+                    st.success("Logged.")
+                    st.rerun()
 
     with st.form(f"edit_project_form_{period_label}_{edit_tag}"):
         c1, c2, c2b = st.columns([2, 1, 1])
@@ -332,6 +334,9 @@ st.divider()
 # --- New project -----------------------------------------------------------------------
 anchor("new-project")
 st.subheader(f"New project — {period_label}")
+tag_warning = st.session_state.pop("add_tag_warning", None)
+if tag_warning:
+    st.warning(tag_warning, icon="⚠️")
 st.caption(f"{len(projects_now)} of {kd.PROJECT_SHEET_ROW_CAP} project rows used in this sheet.")
 
 NEW_PROJECT_KEYS = [
@@ -391,7 +396,14 @@ with st.form("new_project_form"):
                     "Register Project": register_date,
                     "Begining": begin_date,
                 })
-                kd.add_custom_tags(projects=[project_tag.strip()])
+                try:
+                    kd.add_custom_tags(projects=[project_tag.strip()])
+                except OSError:
+                    # The project row is already written; only the dropdown tag is missing.
+                    st.session_state["add_tag_warning"] = (
+                        f"\"{project_tag.strip()}\" was added to the tracker, but "
+                        f"Data/{kd.CUSTOM_TAGS_PATH.name} is locked or unreadable, so the tag "
+                        "wasn't added to the tag list.")
                 st.success(f"Added \"{project_tag}\" to {period['sheet']}.")
                 clear_fields(NEW_PROJECT_KEYS)
                 st.rerun()

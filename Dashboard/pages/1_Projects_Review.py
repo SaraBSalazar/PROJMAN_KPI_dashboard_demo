@@ -181,8 +181,14 @@ with st.expander("ℹ️ How these numbers are calculated"):
   Timesheet column otherwise — for any period that predates the time log, every hours figure
   here is Timesheet. Projects with no hours on record sit it out.
 """)
-pause_notes = kd.load_pause_notes()
-contact_log = kd.load_contact_log()
+pause_notes = ks.load_store(
+    kd.load_pause_notes, kd.PAUSE_NOTES_PATH,
+    "The turnaround figures below are shown without your forgiven pauses, and pauses can't be "
+    "edited.")
+pauses_readable = pause_notes is not None
+pause_notes = pause_notes or {}
+contact_log = ks.load_store(kd.load_contact_log, kd.CONTACT_LOG_PATH,
+                            "The turnaround chart is drawn without the update dots.") or {}
 lead_df = kd.lead_time_table(projects, df_period_for_hours, period_end=period["end"], pause_notes=pause_notes)
 lead_stats = kd.lead_time_summary(lead_df)
 
@@ -279,7 +285,8 @@ with st.expander("Per-project turnaround table"):
 
 # --- Pauses & why: every detected 2+-week hole in a project's logged weeks, each with an
 # optional user note ("waiting for user", "on hold for X") stored in project_pause_notes.json.
-paused_rows = [r for _, r in lead_df.iterrows() if r.get("gaps")] if len(lead_df) else []
+paused_rows = ([r for _, r in lead_df.iterrows() if r.get("gaps")]
+               if len(lead_df) and pauses_readable else [])
 if paused_rows:
     with st.expander(f"⏸ Pauses — {sum(len(r['gaps']) for r in paused_rows)} detected "
                      f"across {len(paused_rows)} project{'s' if len(paused_rows) != 1 else ''}"):
@@ -390,7 +397,8 @@ if "Non-quantifiable outputs" in projects.columns:
             "recorded yet), use the **Add Data** page's \"Edit a project\" form instead."
         )
         edited_impact = st.data_editor(
-            impact_table, width="stretch", hide_index=True, key=f"impact_editor_{period_label}",
+            impact_table, width="stretch", hide_index=True,
+            key=f"impact_editor_{period_label}_{kd.content_sig(impact_table)}",
             disabled=["Project tag"],
         )
         if st.button("💾 Save changes", key=f"save_impact_{period_label}"):

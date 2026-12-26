@@ -5,6 +5,9 @@ already uses, so a flag here and the one on that page can never drift apart. Str
 multipage nav can't jump straight to a widget on another page, so every row names where to
 go fix it instead."""
 
+import zipfile
+
+import pandas as pd
 import streamlit as st
 
 import kpi_cache as kcache
@@ -26,56 +29,114 @@ ks.header("Data Health",
           "Every data-quality flag the other pages compute, gathered in one place — what's "
           "wrong, and where to go fix it.")
 
-periods = kcache.discover_periods()
-if not periods:
+# What a locked, half-synced or badly re-saved file raises. ValueError covers a wrong encoding
+# and every pandas parse error, BadZipFile a damaged workbook, KeyError a missing column.
+FILE_ERRORS = (OSError, ValueError, KeyError, zipfile.BadZipFile)
+FILE_HINT = ("Close the file if it's open in Excel and refresh; if it's damaged, restore an "
+             "earlier version from OneDrive.")
+NOT_CHECKED = "Not checked — see the file error at the top of the page."
+
+
+def try_read(load, *args, **kwargs):
+    """(result, None), or (None, exc) when the file can't be read: one bad file must not take
+    down the checks that don't need it."""
+    try:
+        return load(*args, **kwargs), None
+    except FILE_ERRORS as exc:
+        return None, exc
+
+
+def reason(exc):
+    return f"`{type(exc).__name__}: {exc}`"
+
+
+periods, periods_error = try_read(kcache.discover_periods)
+if periods_error is None and not periods:
     st.error("No reporting-period sheets found in any KPI*.xlsx file in ../Data.")
     st.stop()
 
-period_labels = [p["label"] for p in periods]
-default_period_label = st.session_state.get("selected_period", period_labels[0])
-if default_period_label not in period_labels:
-    default_period_label = period_labels[0]
-period_label = st.selectbox(
-    "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
-)
-period = next(p for p in periods if p["label"] == period_label)
+period = None
+if periods:
+    period_labels = [p["label"] for p in periods]
+    default_period_label = st.session_state.get("selected_period", period_labels[0])
+    if default_period_label not in period_labels:
+        default_period_label = period_labels[0]
+    period_label = st.selectbox(
+        "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
+    )
+    period = next(p for p in periods if p["label"] == period_label)
+# The unsent-time check points at Time Tracker, which a read-only link does not have.
 st.caption("**Bad dates** and **Needs attention** are scoped to the period above. "
-           "**Behind schedule** (Special Project tasks) and the **Gains workbook** check "
-           "apply across every period — neither page they come from has a period selector either.")
+           "**Behind schedule** (Special Project tasks)"
+           + (" and the **Gains workbook** check " if READONLY else
+              ", the **Gains workbook** check and **Not yet in the time log** ")
+           + "apply across every period.")
 
 page_nav([
     ("Bad dates", "health-dates"), ("Needs attention", "health-attention"),
     ("Behind schedule", "health-tasks"), ("Gains workbook", "health-gains"),
+    *([] if READONLY else [("Not yet in the time log", "health-unsent")]),
 ])
 
-df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
-df_period_for_hours = kd.filter_to_period(df, period)
-projects = kcache.load_projects(period["file"], period["sheet"])
-pause_notes = kd.load_pause_notes()
+timelog, log_error = try_read(kcache.load_timelog, dark=st.context.theme.type == "dark")
+projects, projects_error = (
+    try_read(kcache.load_projects, period["file"], period["sheet"]) if period else (None, None))
+df_period_for_hours = (
+    kd.filter_to_period(timelog[0], period) if timelog is not None and period else None)
+try:
+    pause_notes, pause_error = kd.load_pause_notes(), None
+except OSError as exc:
+    pause_notes, pause_error = {}, exc
 
 # --- Gather every check up front, so the all-clear banner (which needs to know whether
 # ANYTHING is wrong before anything below it renders) doesn't have to re-run them. -----------
 
-lead_df = kd.lead_time_table(projects, df_period_for_hours, period_end=period["end"],
-                              pause_notes=pause_notes)
-date_flags = lead_df[lead_df["flag"] != ""] if len(lead_df) else lead_df
+dates_checked = projects is not None
+date_flags = pd.DataFrame()
+if dates_checked:
+    # The flags come from the tracker's own dates, so they stand without the time log.
+    lead_df = kd.lead_time_table(projects, df_period_for_hours, period_end=period["end"],
+                                  pause_notes=pause_notes)
+    date_flags = lead_df[lead_df["flag"] != ""] if len(lead_df) else lead_df
 
-attention = kd.project_attention(projects, df_period_for_hours)
+# Without the time log every open project would read as "no hours ever logged".
+attention_checked = projects is not None and df_period_for_hours is not None
+attention = (kd.project_attention(projects, df_period_for_hours) if attention_checked
+             else pd.DataFrame())
 ATTENTION_STYLE = {
     "not started": ("🚩", "Not started"),
     "quiet": ("⏳", "Quiet"),
     "to close": ("📋", "Ready to close"),
 }
 
-sched_tasks = kcache.load_project_tasks()
-_upcoming, overdue_tasks = kd.task_schedule(sched_tasks)
-
 try:
-    gains_data = kcache.load_expected_gains()
-    gains_error = None
-except (FileNotFoundError, PermissionError) as exc:
-    gains_data = None
-    gains_error = str(exc)
+    sched_tasks, tasks_error = kcache.load_project_tasks(), None
+except OSError as exc:
+    sched_tasks, tasks_error = {}, exc
+# Only unfinished projects still on the ratings sheet, as Special Projects itself lists them.
+goals_df, goals_error = try_read(kcache.load_goals)
+overdue_tasks = []
+if goals_error is None:
+    _upcoming, overdue_tasks = kd.task_schedule(kd.open_project_tasks(sched_tasks, goals_df))
+
+gains_data, gains_error = try_read(kcache.load_expected_gains)
+
+unsent, unsent_error = [], None
+if not READONLY and log_error is None:
+    _entries, unsent_error = try_read(kcache.load_time_entries)
+    if unsent_error is None:
+        try:
+            unsent = kcache.unsent_weeks(pd.Timestamp.now())
+        except OSError as exc:
+            unsent_error = exc
+
+# The files several checks share: said once, above the sections that then read "Not checked".
+file_errors = [f"Couldn't read {name}. {FILE_HINT}  \nReason: {reason(exc)}" for name, exc in (
+    ("one of the KPI workbooks in Data/", periods_error),
+    (f"Data/{period['file'].name}" if period else "", projects_error),
+    (f"Data/{kd.TIMELOG_PATH.name}", log_error),
+    (f"Data/{kd.GOALS_PATH.name}", goals_error),
+) if exc is not None]
 
 n_flagged = (
     len(date_flags) + len(attention) + len(overdue_tasks)
@@ -83,6 +144,8 @@ n_flagged = (
         len(gains_data[k]) for k in
         ("unmatched_tools", "unmatched_projects", "unmatched_reuse_ids", "ungrouped_gains")))
     + (1 if gains_error else 0)
+    + len(unsent) + (1 if unsent_error else 0)
+    + (1 if pause_error else 0) + (1 if tasks_error else 0) + len(file_errors)
 )
 
 st.divider()
@@ -91,17 +154,25 @@ if not n_flagged:
 else:
     st.warning(f"**{n_flagged}** thing{'s' if n_flagged != 1 else ''} flagged across the "
                "checks below.", icon="🩺")
+for message in file_errors:
+    st.error(message)
 st.divider()
 
 
-def render_section(anchor_id, icon, title, items, fix_hint, empty_text):
+def render_section(anchor_id, icon, title, items, fix_hint, empty_text, help=None,
+                   unreadable=None, checked=True):
     """One subsection: always visible (so "nothing checked yet" and "checked, all clear"
     never look the same), itemized when there's something to flag, with a single pointer
     back to where to fix it."""
     anchor(anchor_id)
-    st.subheader(f"{icon} {title}")
+    st.subheader(f"{icon} {title}", help=help)
+    if unreadable:
+        ks.store_error(*unreadable)
     if not items:
-        st.caption(empty_text)
+        if checked:
+            st.caption(empty_text)
+        elif not unreadable:
+            st.caption(NOT_CHECKED)
         return
     for item in items:
         st.markdown(f"- {item}")
@@ -114,6 +185,9 @@ render_section(
     [f"**{r['Project tag']}** — {r['flag']}" for _, r in date_flags.iterrows()],
     "Go to **Projects Review** → Turnaround section to fix the dates.",
     "No impossible or out-of-order dates in this period's tracker.",
+    unreadable=(kd.PAUSE_NOTES_PATH, pause_error,
+                "The date checks here don't use it.") if pause_error else None,
+    checked=dates_checked,
 )
 
 # --- 2. Needs attention ------------------------------------------------------------------
@@ -125,6 +199,7 @@ render_section(
     "register a start).",
     "Nothing stalling — every open project has had hours logged recently, and all "
     "delivered projects have a Closing Day.",
+    checked=attention_checked,
 )
 
 # --- 3. Behind schedule ------------------------------------------------------------------
@@ -134,16 +209,30 @@ render_section(
      f"({abs(e['days'])} day{'' if abs(e['days']) == 1 else 's'} late)" for e in overdue_tasks],
     "Go to **Special Projects** → What's next section to reschedule or tick it done.",
     "No Special Project task is overdue.",
+    unreadable=(kd.TASKS_PATH, tasks_error,
+                "Overdue tasks couldn't be checked.") if tasks_error else None,
+    checked=tasks_error is None and goals_error is None,
 )
 
 # --- 4. Gains workbook -------------------------------------------------------------------
 if gains_error is not None:
     render_section("health-gains", "🏷️", "Gains workbook",
-                    [f"Couldn't read the gains workbook — {gains_error}"],
-                    "Go to **Gains & Outputs** to see (and fix) the underlying file problem.",
-                    "")
+                    [f"Couldn't read {kd.EXPECTED_GAINS_PATH.name}, or a workbook it is checked "
+                     f"against ({kd.GOALS_PATH.name}, {kd.TOOLS_PATH.name}, KPI*.xlsx) — "
+                     f"{reason(gains_error)}"],
+                    FILE_HINT, "")
 else:
-    gains_items = []
+    gains_items, gains_hints = [], []
+    if gains_data["unmatched_tools"] or gains_data["unmatched_projects"]:
+        gains_hints.append(
+            "Add missing rows in **Gains & Outputs** → ✏️ Edit what delivers what"
+            + ("." if READONLY else ", or all at once with the button below."))
+    if gains_data["unmatched_reuse_ids"]:
+        gains_hints.append("Fix a reuse id on that development's own card, in **Tools & AI "
+                           "Skills** or **Special Projects**.")
+    if gains_data["ungrouped_gains"]:
+        gains_hints.append("A gain column gets its group in the code: add its name to "
+                           "`GAIN_GROUPS` in `Dashboard/kpi_data.py`.")
     if gains_data["unmatched_tools"]:
         gains_items.append("Tools with no row in the gains store at all: "
                             + ", ".join(gains_data["unmatched_tools"]))
@@ -158,8 +247,7 @@ else:
                             + ", ".join(gains_data["ungrouped_gains"]))
     render_section(
         "health-gains", "🏷️", "Gains workbook", gains_items,
-        "Go to **Gains & Outputs** → Data health section to add the missing rows or "
-        "assign the gain column(s) a group.",
+        " ".join(gains_hints),
         "Nothing missing or unassigned in the gains workbook.",
     )
 
@@ -184,9 +272,41 @@ else:
                     kge.add_development(name, "Special Project", "", "", "")
                 except PermissionError:
                     failed.append(name)
-            if failed:
-                st.warning("gains.xlsx is open in Excel (or locked by OneDrive) -- couldn't add: "
-                           + ", ".join(failed))
-            else:
-                st.success("Done. Reloading...")
+            # Kept for the next run: st.rerun() discards anything drawn in this one.
+            st.session_state["health_gains_result"] = (len(rowless) - len(failed), failed)
             st.rerun()
+
+# Outside the branches above: a gains.xlsx still locked on the rerun lands in the first one.
+n_added, not_added = st.session_state.pop("health_gains_result", (0, []))
+if n_added:
+    st.success(f"Added a gains-store row for {n_added} "
+               f"development{'s' if n_added != 1 else ''}.")
+if not_added:
+    st.warning("gains.xlsx is open in Excel (or locked by OneDrive), so these weren't added: "
+               + ", ".join(not_added) + ". Close it and try again.")
+
+# --- 5. Tracked time not yet in the time log --------------------------------------------------
+if not READONLY:
+    if unsent_error is not None:
+        unsent_items = [f"Couldn't read {kd.TIME_ENTRIES_PATH.name} or "
+                        f"{kd.PUSH_RECORD_PATH.name} — {reason(unsent_error)}"]
+        unsent_hint = FILE_HINT
+    else:
+        unsent_hint = ("Go to **Time Tracker**, pick that week, and send it from the "
+                       "**Breakdown** tab.")
+        if any(w["duplicates"] for w in unsent):
+            unsent_hint += (" A send skips rows duplicated in the log: merge them first in "
+                            "**Overview** → Week view.")
+        unsent_items = [
+            f"Week of **{kd.format_week_label(w['week_start'], w['week_start'] + pd.Timedelta(6, 'D'))}"
+            f"** — {kd.format_hm(w['hours'])} "
+            f"short: {w['status']}" for w in unsent]
+    render_section(
+        "health-unsent", "📤", "Not yet in the time log", unsent_items,
+        unsent_hint,
+        "Every finished week of tracked time is in the time log.",
+        checked=log_error is None,
+        help="Compares tracked time with the time log, leaving out the current week. A log "
+             "figure rounded up is not flagged; for a row with no record of a send, one "
+             "rounded or corrected down is.",
+    )

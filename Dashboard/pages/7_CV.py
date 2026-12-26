@@ -39,21 +39,36 @@ if st.query_params.get("readonly") is not None:
     st.session_state["readonly"] = st.query_params.get("readonly") in ("1", "true", "yes", "True")
 READONLY = st.session_state.get("readonly", False)
 
-cv = kcache.load_cv()
-all_pubs = kcache.load_publications()
-all_outputs = kcache.load_cv_outputs()
-metrics = kcache.cv_role_metrics()
-totals = metrics["totals"]
+_DEPENDS = "The figures and lists that depend on it, and the download, are hidden."
+cv = ks.load_store(kcache.load_cv, kd.CV_PATH,
+                   "The written sections and their editors are hidden.")
+all_pubs = ks.load_store(kcache.load_publications, kd.PUBLICATIONS_PATH, _DEPENDS)
+all_outputs = ks.load_store(kcache.load_cv_outputs, kd.CV_OUTPUTS_PATH, _DEPENDS)
+pauses_readable = ks.load_store(kd.load_pause_notes, kd.PAUSE_NOTES_PATH, _DEPENDS) is not None
+# The live figures are worked out from all three: a partial set gives wrong numbers, not gaps.
+live = all_pubs is not None and all_outputs is not None and pauses_readable
+metrics = kcache.cv_role_metrics() if live else None
+totals = metrics["totals"] if live else None
 timelog, CATEGORY_ORDER, CATEGORY_COLORS, _, _ = kcache.load_timelog(dark=DARK)
 periods = kcache.discover_periods()
-profile = kd.cv_profile(cv)
+profile = None if cv is None else kd.cv_profile(cv)
 
-publications = kd.cv_publications(cv, all_pubs)
-conferences = kd.cv_section_with_outputs(cv, "conference_contributions", all_outputs)
-teaching = kd.cv_section_with_outputs(cv, "teaching", all_outputs)
-courses = kd.cv_section_with_outputs(cv, "courses_certifications", all_outputs)
-volunteering = kd.cv_section_with_outputs(cv, "volunteering_languages", all_outputs)
-counts = kd.cv_output_counts(publications, conferences)
+
+def merged(section):
+    """A CV section with the logged ADA outputs folded in, or None if either half is missing."""
+    if cv is None or all_outputs is None:
+        return None
+    return kd.cv_section_with_outputs(cv, section, all_outputs)
+
+
+publications = (None if cv is None or all_pubs is None
+                else kd.cv_publications(cv, all_pubs))
+conferences = merged("conference_contributions")
+teaching = merged("teaching")
+courses = merged("courses_certifications")
+volunteering = merged("volunteering_languages")
+counts = (None if publications is None or conferences is None
+          else kd.cv_output_counts(publications, conferences))
 ada_outputs = kd.cv_outputs_flat(all_outputs)
 ada_pubs = kd.cv_outputs_flat(all_pubs)
 try:
@@ -70,7 +85,7 @@ if st.session_state.pop("cv_save_warning", None):
 
 top_left, top_right = st.columns([3, 1])
 with top_right:
-    EDIT = False if READONLY else st.toggle(
+    EDIT = False if READONLY or cv is None else st.toggle(
         "✏️ Edit mode", value=False, key="cv_edit_mode",
         help="Opens an editor under each section. Off, the page is just the CV.")
 if READONLY:
@@ -80,7 +95,11 @@ st.markdown(cvv.css(DARK), unsafe_allow_html=True)
 
 
 def save(message="Saved."):
-    warning = kd.save_cv(cv)
+    try:
+        warning = kd.save_cv(cv)
+    except PermissionError:
+        ks.store_locked(kd.CV_PATH)
+        return
     if warning:
         st.session_state["cv_save_warning"] = warning
     st.toast(message)
@@ -131,40 +150,95 @@ def date_label(entry):
     return f"{fmt(entry.get('start'))} – {fmt(entry.get('end'))}"
 
 
+def render_export():
+    """The standalone CV page with today's numbers. It takes nothing from cv_data.json, so
+    it is still offered when that file can't be read."""
+    # The export only exists when there's a standalone CV page to refresh. That file is a
+    # hand-built artefact, not something the dashboard creates, so its absence is a normal state
+    # (a fresh copy of this app has none) rather than an error worth a warning.
+    if not (kd.CV_HTML_PATH.exists() and metrics is not None):
+        return
+    st.markdown("##### Export")
+    st.caption(f"The standalone CV page in Data/{kd.CV_HTML_PATH.name} carries the dashboard's "
+               "numbers as placeholders. Both buttons below fill them in with what the tracker "
+               "says right now and hand you a copy to send — the file in Data/ is left "
+               "untouched.")
+    try:
+        html = kd.cv_html_with_live_metrics(metrics)
+    except OSError:
+        st.warning(f"Couldn't read Data/{kd.CV_HTML_PATH.name} — close it and reload.")
+    else:
+        today = pd.Timestamp.now().strftime("%Y%m%d")
+        exp1, exp2 = st.columns(2)
+        exp1.download_button(
+            "⬇️ CV page with today's numbers", data=html,
+            file_name=f"{kd.CV_HTML_PATH.stem}_{today}.html", mime="text/html",
+        )
+        try:
+            pdf_bytes = kcache.cv_pdf_bytes(html)
+        except Exception as exc:
+            # Rendering the PDF means launching a headless Chromium instance (Playwright) --
+            # an optional, somewhat heavy dependency, same spirit as every other
+            # optional-degrade on this page: a missing/broken install shouldn't take the CV
+            # page down, just this one button. Caught broadly since Playwright's own failure
+            # modes range from "not installed" (ImportError) to "browser not installed" or a
+            # renderer crash (its own Error/TimeoutError) -- some of which (e.g. a bare
+            # NotImplementedError from a Windows asyncio event-loop mismatch) carry no message
+            # at all, hence the class name always showing even when str(exc) is empty. The
+            # full traceback goes to the terminal running `streamlit run`, not just this
+            # one-line warning, since that's the only place it's actually diagnosable from.
+            traceback.print_exc()
+            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+            exp2.warning(f"Couldn't render the PDF ({detail}) — the HTML download above still "
+                         "works, or see Dashboard/HOW_TO_RUN.md for the one-time setup.",
+                         icon="⚠️")
+        else:
+            exp2.download_button(
+                "⬇️ CV as PDF", data=pdf_bytes,
+                file_name=f"{kd.CV_HTML_PATH.stem}_{today}.pdf", mime="application/pdf",
+            )
+
+
 page_nav([
     ("Current role", "current-role"), ("Year over year", "year-trend"),
-    ("Expertise", "expertise"), ("Details", "details"),
-    ("Skills by era", "skills"), ("Profiles & export", "links"),
+    *([] if cv is None else [("Expertise", "expertise"), ("Details", "details"),
+                             ("Skills by era", "skills"), ("Profiles & export", "links")]),
 ])
 
 # --- Who ---------------------------------------------------------------------------------
 # A mark beside the name if the app has one: put logo.gif (and optionally logo_dark.gif, for
 # a flat two-tone image that would read as a solid block in the other theme) in
 # Dashboard/static/ and it appears. The demo ships none.
-show(cvv.header(profile, ks.static_url("logo_dark.gif" if DARK else "logo.gif")
-                or ks.static_url("logo.gif")))
-if EDIT:
-    with st.expander("✏️ Name, role line, contact and summary"):
-        with st.form("cv_profile_form"):
-            name = st.text_input("Name", value=profile.get("name", ""))
-            role = st.text_input("Role line", value=profile.get("role", ""))
-            email = st.text_input("Email", value=profile.get("email", ""))
-            about = st.text_area("Summary", value=profile.get("about", ""), height=150)
-            if st.form_submit_button("💾 Save"):
-                kd.set_cv_profile(cv, {"name": name, "role": role, "email": email, "about": about})
-                save("Summary saved.")
+if cv is not None:
+    show(cvv.header(profile, ks.static_url("logo_dark.gif" if DARK else "logo.gif")
+                    or ks.static_url("logo.gif")))
+    if EDIT:
+        with st.expander("✏️ Name, role line, contact and summary"):
+            with st.form("cv_profile_form"):
+                name = st.text_input("Name", value=profile.get("name", ""))
+                role = st.text_input("Role line", value=profile.get("role", ""))
+                email = st.text_input("Email", value=profile.get("email", ""))
+                about = st.text_area("Summary", value=profile.get("about", ""), height=150)
+                if st.form_submit_button("💾 Save"):
+                    kd.set_cv_profile(cv, {"name": name, "role": role, "email": email, "about": about})
+                    save("Summary saved.")
 
-show(cvv.written_stats(cv["cv_stats"], "Institutional experience", "Institutional experience"))
-show(cvv.outputs_stats(counts, cv["cv_stats"], tools_summary))
+    show(cvv.written_stats(cv["cv_stats"], "Institutional experience", "Institutional experience"))
+    if counts is not None:
+        show(cvv.outputs_stats(counts, cv["cv_stats"], tools_summary))
+else:
+    ks.header("CV")
 
 # --- The live block ------------------------------------------------------------------------
 ks.anchor("current-role")
-show(cvv.current_role(metrics, ada_outputs, ada_pubs, kd.format_days,
-                      heading="Current role: Advanced Data Analysis group"),
-     cvv.year_table(metrics, all_outputs, kd.format_days))
+if metrics is not None:
+    show(cvv.current_role(metrics, ada_outputs, ada_pubs, kd.format_days,
+                          heading="Current role: Advanced Data Analysis group"),
+         cvv.year_table(metrics, all_outputs, kd.format_days))
 
 ks.anchor("year-trend")
-trend = kd.cv_role_trend(metrics, gains["developments"] if gains else None)
+trend = (None if metrics is None
+         else kd.cv_role_trend(metrics, gains["developments"] if gains else None))
 category_trend = kd.category_share_trend(timelog, periods, CATEGORY_ORDER)
 if trend or category_trend:
     st.markdown('<div class="cv"><h2>Year over year</h2></div>', unsafe_allow_html=True)
@@ -191,8 +265,12 @@ if EDIT:
     e3.page_link("pages/6_Publications_Courses.py", label="Log a publication or course",
                  icon=":material/menu_book:")
 
+if cv is None:
+    render_export()
+    st.stop()  # everything below is cv_data.json's own
+
 ks.anchor("expertise")
-show(cvv.expertise(cv["cv_stats"], cv["skills"], courses))
+show(cvv.expertise(cv["cv_stats"], cv["skills"], courses or []))
 if EDIT:
     section_editor("skills", "Skills", required="item",
                    caption="One row per skill: area, status (Current focus / Earlier work) and "
@@ -239,27 +317,31 @@ if EDIT:
                    caption="The id links a role to its bullets — give a new role a short "
                            "lowercase id. Text for an existing role is easier to edit above.")
 
-show(cvv.publications(publications))
+if publications is not None:
+    show(cvv.publications(publications))
 section_editor("publications", "Publications", required="title",
                caption="The lifetime list. Papers logged against a reporting period are edited "
                        "on the Publications & Courses page and shown here with their ADA tag.")
 
-show(cvv.conferences(conferences, kd.rollup_count))
+if conferences is not None:
+    show(cvv.conferences(conferences, kd.rollup_count))
 section_editor("conference_contributions", "Conference contributions", required="title")
 
-teaching_rows = [dict(row, students_label=(f"{clean(row.get('students'))} students"
-                                           if clean(row.get("students")) else ""))
-                 for row in teaching]
-show(cvv.simple_section("Teaching and mentoring", teaching_rows, "item",
-                        ["institution", "date", "students_label", "detail"]))
+if teaching is not None:
+    teaching_rows = [dict(row, students_label=(f"{clean(row.get('students'))} students"
+                                               if clean(row.get("students")) else ""))
+                     for row in teaching]
+    show(cvv.simple_section("Teaching and mentoring", teaching_rows, "item",
+                            ["institution", "date", "students_label", "detail"]))
 section_editor("teaching", "Teaching and mentoring", required="item")
 
 show(cvv.simple_section("Education", cv["education"], "degree",
                         ["institution", "years", "grade", "thesis"]))
 section_editor("education", "Education", required="degree")
 
-show(cvv.simple_section("Courses and certifications", courses, "title",
-                        ["provider", "date", "topics"]))
+if courses is not None:
+    show(cvv.simple_section("Courses and certifications", courses, "title",
+                            ["provider", "date", "topics"]))
 section_editor("courses_certifications", "Courses and certifications", required="title",
                caption="Courses taken in the ADA role are logged on the Publications & Courses "
                        "page; the rest live here.")
@@ -267,7 +349,8 @@ section_editor("courses_certifications", "Courses and certifications", required=
 show(cvv.simple_section("Awards", cv["awards"], "award", ["event", "year"]))
 section_editor("awards", "Awards", required="award")
 
-show(cvv.simple_section("Volunteering and languages", volunteering, "item", ["date"]))
+if volunteering is not None:
+    show(cvv.simple_section("Volunteering and languages", volunteering, "item", ["date"]))
 section_editor("volunteering_languages", "Volunteering and languages", required="item")
 
 # --- Where each skill was used ---------------------------------------------------------------
@@ -315,49 +398,7 @@ for col, pid in zip(link_cols, cv["profiles_ids"]):
                  unsafe_allow_html=True)
 section_editor("profiles_ids", "Profiles and IDs", required="name")
 
-# The export only exists when there's a standalone CV page to refresh. That file is a
-# hand-built artefact, not something the dashboard creates, so its absence is a normal state
-# (a fresh copy of this app has none) rather than an error worth a warning.
-if kd.CV_HTML_PATH.exists():
-    st.markdown("##### Export")
-    st.caption(f"The standalone CV page in Data/{kd.CV_HTML_PATH.name} carries the dashboard's "
-               "numbers as placeholders. Both buttons below fill them in with what the tracker "
-               "says right now and hand you a copy to send — the file in Data/ is left "
-               "untouched.")
-    try:
-        html = kd.cv_html_with_live_metrics(metrics)
-    except OSError:
-        st.warning(f"Couldn't read Data/{kd.CV_HTML_PATH.name} — close it and reload.")
-    else:
-        today = pd.Timestamp.now().strftime("%Y%m%d")
-        exp1, exp2 = st.columns(2)
-        exp1.download_button(
-            "⬇️ CV page with today's numbers", data=html,
-            file_name=f"{kd.CV_HTML_PATH.stem}_{today}.html", mime="text/html",
-        )
-        try:
-            pdf_bytes = kcache.cv_pdf_bytes(html)
-        except Exception as exc:
-            # Rendering the PDF means launching a headless Chromium instance (Playwright) --
-            # an optional, somewhat heavy dependency, same spirit as every other
-            # optional-degrade on this page: a missing/broken install shouldn't take the CV
-            # page down, just this one button. Caught broadly since Playwright's own failure
-            # modes range from "not installed" (ImportError) to "browser not installed" or a
-            # renderer crash (its own Error/TimeoutError) -- some of which (e.g. a bare
-            # NotImplementedError from a Windows asyncio event-loop mismatch) carry no message
-            # at all, hence the class name always showing even when str(exc) is empty. The
-            # full traceback goes to the terminal running `streamlit run`, not just this
-            # one-line warning, since that's the only place it's actually diagnosable from.
-            traceback.print_exc()
-            detail = f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
-            exp2.warning(f"Couldn't render the PDF ({detail}) — the HTML download above still "
-                         "works, or see Dashboard/HOW_TO_RUN.md for the one-time setup.",
-                         icon="⚠️")
-        else:
-            exp2.download_button(
-                "⬇️ CV as PDF", data=pdf_bytes,
-                file_name=f"{kd.CV_HTML_PATH.stem}_{today}.pdf", mime="application/pdf",
-            )
+render_export()
 
 st.divider()
 st.caption(f"CV content: Data/{kd.CV_PATH.name} (source of truth), mirrored to "

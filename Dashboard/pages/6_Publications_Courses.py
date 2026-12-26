@@ -68,10 +68,13 @@ page_nav([
 ACCENT = kd.TL_PALETTE_DARK[2] if st.context.theme.type == "dark" else kd.TL_PALETTE[2]
 
 # Both stores, loaded once: the tiles below count them, and each section edits its own slice.
-all_pubs = kcache.load_publications()
-all_outputs = kcache.load_cv_outputs()
-pub_entries = all_pubs.setdefault(period_label, [])
-entries = all_outputs.setdefault(period_label, [])
+all_pubs = ks.load_store(kcache.load_publications, kd.PUBLICATIONS_PATH,
+                         "The publications section below is switched off.")
+all_outputs = ks.load_store(
+    kcache.load_cv_outputs, kd.CV_OUTPUTS_PATH,
+    "The courses, teaching, conference and outreach sections below are switched off.")
+pub_entries = [] if all_pubs is None else all_pubs.setdefault(period_label, [])
+entries = [] if all_outputs is None else all_outputs.setdefault(period_label, [])
 
 
 # The tags an entry can be linked to, taken from the tracker itself so the hint can't drift
@@ -131,11 +134,13 @@ def tagged_editor_rows(edited, columns, required):
 
 
 def _count(kinds):
+    if all_outputs is None:
+        return "—"
     return sum(1 for e in entries if e.get("kind") in kinds)
 
 
 t1, t2, t3, t4 = st.columns(4)
-t1.metric("Publications", len(pub_entries))
+t1.metric("Publications", "—" if all_pubs is None else len(pub_entries))
 t2.metric("Courses & training", _count(["Course attended", "Certification"]))
 t3.metric("Teaching & juries", _count(["Course taught", "Thesis jury"]))
 t4.metric("Conference contributions", _count(["Conference poster", "Conference talk"]))
@@ -182,7 +187,9 @@ if st.session_state.pop("pub_save_warning", None):
     st.warning(f"Saved, but couldn't update {kd.PUBLICATIONS_XLSX_PATH.name} — close it in "
                "Excel to refresh the mirror on the next edit.", icon="⚠️")
 
-if not pub_entries:
+if all_pubs is None:
+    st.caption(f"Not shown: {kd.PUBLICATIONS_PATH.name} can't be read.")
+elif not pub_entries:
     st.caption("No publications logged for this period yet.")
 for pub in pub_entries:
     render_card(_clean(pub.get("title")), _clean(pub.get("url")),
@@ -190,13 +197,13 @@ for pub in pub_entries:
                 badge="Preprint" if kd.is_preprint(pub) else None)
 
 PUB_COLUMNS = ["title", "venue", "date", "preprint", "url", "projects"]
-if not READONLY:
+if not READONLY and all_pubs is not None:
     with st.expander("✏️ Add or edit publications"):
         st.caption("Tick 🗑 then save to remove a row — blank/unfilled rows are harmless to "
                    "tick too.")
         edited = st.data_editor(
             tagged_editor_frame(pub_entries, PUB_COLUMNS), num_rows="fixed", width="stretch",
-            key=f"pub_editor_{period_label}",
+            key=f"pub_editor_{period_label}_{kd.content_sig(pub_entries)}",
             column_config={
                 "🗑": st.column_config.CheckboxColumn(
                     "🗑", default=False, width="small", help="Tick to delete this row when you save."),
@@ -215,10 +222,14 @@ if not READONLY:
         )
         if st.button("💾 Save publications", key=f"pub_save_{period_label}"):
             all_pubs[period_label] = tagged_editor_rows(edited, PUB_COLUMNS, required="title")
-            warning = kd.save_publications(all_pubs)
-            if warning:
-                st.session_state["pub_save_warning"] = warning
-            st.rerun()
+            try:
+                warning = kd.save_publications(all_pubs)
+            except PermissionError:
+                ks.store_locked(kd.PUBLICATIONS_PATH)
+            else:
+                if warning:
+                    st.session_state["pub_save_warning"] = warning
+                st.rerun()
 
 
 # --- Everything else: one store, grouped by what the kinds are for --------------------------
@@ -232,7 +243,11 @@ def save_outputs(kinds, rows):
     each section edits its own slice of one shared list."""
     others = [e for e in entries if e.get("kind") not in kinds]
     all_outputs[period_label] = others + rows
-    warning = kd.save_cv_outputs(all_outputs)
+    try:
+        warning = kd.save_cv_outputs(all_outputs)
+    except PermissionError:
+        ks.store_locked(kd.CV_OUTPUTS_PATH)
+        return
     if warning:
         st.session_state["outputs_save_warning"] = warning
     st.rerun()
@@ -243,6 +258,9 @@ def output_section(heading, anchor_id, kinds, caption, title_label, where_label,
     st.divider()
     st.subheader(f"{heading} — {period_label}", anchor=anchor_id)
     st.caption(caption)
+    if all_outputs is None:
+        st.caption(f"Not shown: {kd.CV_OUTPUTS_PATH.name} can't be read.")
+        return
 
     rows = [e for e in entries if e.get("kind") in kinds]
     rows.sort(key=lambda r: str(r.get("date") or ""), reverse=True)
@@ -265,7 +283,7 @@ def output_section(heading, anchor_id, kinds, caption, title_label, where_label,
         columns = kd.CV_OUTPUT_FIELDS
         edited = st.data_editor(
             tagged_editor_frame(rows, columns), num_rows="fixed", width="stretch",
-            key=f"outputs_{anchor_id}_{period_label}",
+            key=f"outputs_{anchor_id}_{period_label}_{kd.content_sig(rows)}",
             column_config={
                 "🗑": st.column_config.CheckboxColumn(
                     "🗑", default=False, width="small", help="Tick to delete this row when you save."),
@@ -347,14 +365,22 @@ if st.session_state.pop("beyond_save_warning", None):
     st.warning(f"Saved, but couldn't update {kd.BEYOND_XLSX_PATH.name} — close it in Excel to "
                "refresh the mirror on the next edit.", icon="⚠️")
 
-all_beyond = kd.load_beyond_projects()
-beyond_cards = all_beyond.setdefault(period_label, [])
+all_beyond = ks.load_store(kd.load_beyond_projects, kd.BEYOND_PATH,
+                           "These cards are switched off.")
+beyond_cards = [] if all_beyond is None else all_beyond.setdefault(period_label, [])
 
 
 def _save_beyond(all_cards):
-    warning = kd.save_beyond_projects(all_cards)
+    """True once saved; False, with the reason on screen, if the file is locked."""
+    try:
+        warning = kd.save_beyond_projects(all_cards)
+    except PermissionError:
+        ks.store_locked(kd.BEYOND_PATH)
+        return False
     if warning:
         st.session_state["beyond_save_warning"] = warning
+    return True
+
 
 beyond_cols = st.columns(2)
 for i, card in enumerate(beyond_cards):
@@ -379,14 +405,16 @@ for i, card in enumerate(beyond_cards):
                         removed = b_del.form_submit_button("🗑️ Remove card")
                     if saved:
                         card.update(title=title, value=value, description=desc, color=color)
-                        _save_beyond(all_beyond)
-                        st.rerun()
+                        if _save_beyond(all_beyond):
+                            st.rerun()
                     if removed:
-                        beyond_cards.pop(i)
-                        _save_beyond(all_beyond)
-                        st.rerun()
+                        # A new list: the loop above is still walking the old one.
+                        all_beyond[period_label] = beyond_cards[:i] + beyond_cards[i + 1:]
+                        if _save_beyond(all_beyond):
+                            st.rerun()
 
-if not READONLY and st.button("➕ Add card", key=f"beyond_add_{period_label}"):
+if (not READONLY and all_beyond is not None
+        and st.button("➕ Add card", key=f"beyond_add_{period_label}")):
     beyond_cards.append(kd.new_beyond_card())
-    _save_beyond(all_beyond)
-    st.rerun()
+    if _save_beyond(all_beyond):
+        st.rerun()

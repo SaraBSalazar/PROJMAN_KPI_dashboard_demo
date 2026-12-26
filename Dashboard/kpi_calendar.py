@@ -60,9 +60,14 @@ def load_settings():
 
 def save_settings(**fields):
     settings = load_settings()
+    old_url = settings["url"]
     settings.update({k: v for k, v in fields.items() if k in settings})
     try:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
+        # load_calendar's fallback copy doesn't say which calendar it came from, so it must
+        # not outlive the address: a failed first fetch would show the old one's meetings.
+        if settings["url"] != old_url:
+            CACHE_PATH.unlink(missing_ok=True)
         SETTINGS_PATH.write_text(json.dumps(settings, indent=1), encoding="utf-8")
     except OSError as exc:
         raise CalendarError(f"Couldn't save the calendar settings: {exc}") from exc
@@ -138,20 +143,25 @@ def load_calendar(url):
     return {"ics": text, "fetched_at": datetime.now(), "stale": False, "error": None}
 
 
-def tracked_overlap(event, entries):
+def tracked_overlap(event, entries, now):
     """How much of one calendar event already has tracked time against it, in hours.
 
     Calendar events and tracked stretches are different things that happen to share a clock,
     so this is only a hint -- but it is the hint that stops a meeting being added twice,
-    which is the obvious way this feature would otherwise go wrong."""
+    which is the obvious way this feature would otherwise go wrong.
+
+    A running entry (blank end) counts up to `now`, which the caller passes so that this
+    agrees with the clock reading the rest of its page was drawn from."""
     covered = timedelta(0)
     for _, row in entries.iterrows():
         start, end = row.get("start_dt"), row.get("end_dt")
         # `x != x` is true for both a bare NaN and a pandas NaT, same as pd.isna(x) would say,
         # without this (deliberately pandas-free, see the module docstring) module importing
         # pandas just for that one check.
-        if start is None or end is None or start != start or end != end:
+        if start is None or start != start:
             continue
+        if end is None or end != end:
+            end = now
         lo = max(event["from"], start.to_pydatetime() if hasattr(start, "to_pydatetime") else start)
         hi = min(event["to"], end.to_pydatetime() if hasattr(end, "to_pydatetime") else end)
         if hi > lo:

@@ -12,7 +12,7 @@ from plotly.subplots import make_subplots
 from kpi_data import (
     BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_COLLAB_COL,
     GAIN_COLLAB_LEVELS, GAIN_GROUPS,
-    GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK, MUTED,
+    GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK, MUTED, NO_TAG_LABEL,
     drawn_minutes, pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
@@ -627,7 +627,8 @@ def fig_hours_by_project(projects, df_period=None):
     (clipped at 0: it can show a stale negative/blank value for a just-registered project
     before Timesheet settles) for a project the time log doesn't cover, e.g. one from a period
     that predates the time log entirely."""
-    project_desc = projects.set_index("Project tag")["Short Description"] if "Short Description" in projects.columns else pd.Series(dtype=str)
+    project_desc = (projects[projects["Project tag"] != ""].set_index("Project tag")["Short Description"]
+                    if "Short Description" in projects.columns else pd.Series(dtype=str))
 
     hours, source = project_hours_with_source(projects, df_period)
     project_hours = pd.Series(hours, dtype=float)
@@ -755,7 +756,7 @@ def _project_bullets(projects, mask, empty_text="(none)"):
     lines = []
     for _, r in sub.iterrows():
         desc = r.get("Short Description") if has_desc else None
-        lines.append(f"• {r['Project tag']}" + (f" — {desc}" if pd.notna(desc) and desc else ""))
+        lines.append(f"• {r['Project tag'] or NO_TAG_LABEL}" + (f" — {desc}" if pd.notna(desc) and desc else ""))
     return "<br>".join(lines)
 
 
@@ -773,7 +774,7 @@ def _finished_bullets(projects, mask, empty_text="No projects finished"):
     lines = []
     for _, r in sub.iterrows():
         desc = r.get("Short Description") if has_desc else None
-        line = f"• {r['Project tag']}" + (f" — {desc}" if pd.notna(desc) and desc else "")
+        line = f"• {r['Project tag'] or NO_TAG_LABEL}" + (f" — {desc}" if pd.notna(desc) and desc else "")
         closing = r.get("Closing Day")
         if pd.notna(closing):
             line += f" — closed {pd.Timestamp(closing).strftime('%d %b')}"
@@ -929,7 +930,7 @@ def fig_project_complexity(projects, df_period=None):
 
         hover_text = [
             (
-                f"<b>{r['Project tag']}</b><br>"
+                f"<b>{r['Project tag'] or NO_TAG_LABEL}</b><br>"
                 f"{_metric_text(r['Number of Reports'], reports_known.loc[i], 'Reports')}<br>"
                 f"{_metric_text(r['Number of Meetings'], meetings_known.loc[i], 'Meetings')}<br>"
                 + (
@@ -946,7 +947,7 @@ def fig_project_complexity(projects, df_period=None):
             x=jx, y=jy, mode="markers+text",
             marker=dict(size=bubble_size, sizemode="area", sizeref=2.0 * bubble_size.max() / (60.0 ** 2),
                         sizemin=6, color=FINISHED_COLOR, opacity=0.85, line=dict(color="white", width=1.5)),
-            text=bubble["Project tag"], textposition=textpos, textfont=dict(size=10, color=INK),
+            text=bubble["Project tag"].replace("", NO_TAG_LABEL), textposition=textpos, textfont=dict(size=10, color=INK),
             hovertext=hover_text, hoverinfo="text",
         ))
         x_pad = (bubble["Number of Reports"].max() - bubble["Number of Reports"].min()) * 0.25 or 1
@@ -3823,6 +3824,11 @@ PLANNED_WIDTH = 0.94
 PX_PER_HOUR = 60
 MIN_PLOT_HEIGHT = 480
 MAX_PLOT_HEIGHT = 1400
+# The hours the week calendar always shows, in minutes from midnight. Content outside them widens
+# the window, content inside them never narrows it: a window fitted to the content alone leaves a
+# timer started before the first thing on the calendar off the chart.
+DAY_WINDOW_START = 8 * 60
+DAY_WINDOW_END = 20 * 60
 # What fig_week_calendar reserves above and below the plot area. Hoisted out of the
 # update_layout call at the bottom so the pixels-per-minute maths can subtract them; the two
 # must stay in step, which is why they are named here rather than written twice.
@@ -4259,7 +4265,7 @@ def _add_planned_layer(planned, px_per_min=1.0, px_per_x=1.0):
 
 def fig_week_calendar(segments, week_start, color_by="category", colors=None,
                       now=None, title=None, height=None, planned=None, selected=None,
-                      days=None, kind="tracked", show_title=True):
+                      days=None, kind="tracked", show_title=True, subtitle_note=None):
     """The week as a calendar grid: one column per day, time of day down the side, one
     rounded block per tracked stretch, colored by `color_by` ("category" or "project").
 
@@ -4309,6 +4315,9 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     Day totals ride in the column headers and the week total in the subtitle: they are the
     numbers you read a calendar for, and they belong on the figure rather than in a caption
     under it.
+
+    `subtitle_note` is an optional last item for the kind="tracked" subtitle (the empty-state
+    one too), for a fact only the caller knows -- the Time Tracker's time-log status.
 
     `show_title` (default True) draws the in-figure title+subtitle as always -- the Time
     Tracker's own week/day view. Passing False suppresses BOTH entirely and shrinks the top
@@ -4392,6 +4401,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
         else:
             empty_subtitle = f"Nothing tracked this {span_word} yet"
             empty_hint = "Start the timer, or add an entry by hand, and it shows up here"
+            if subtitle_note:
+                empty_subtitle += f" · {subtitle_note}"
         layout = (base_layout(title, width=None, height=360, subtitle=empty_subtitle)
                  if show_title else base_layout("", width=None, height=360, subtitle=None))
         # No title/day-headers to reserve room for either way (the axes are hidden below) --
@@ -4431,9 +4442,7 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
     starts, ends = min(e[0] for e in edges), max(e[1] for e in edges)
     lo = max(0, math.floor(starts / 60) * 60 - 30)
     hi = min(1440, math.ceil(ends / 60) * 60 + 30)
-    if hi - lo < 360:  # never zoom tighter than a 6-hour window -- a two-entry day otherwise
-        hi = min(1440, lo + 360)  # renders as two enormous slabs with no sense of a day
-        lo = max(0, hi - 360)
+    lo, hi = min(lo, DAY_WINDOW_START), max(hi, DAY_WINDOW_END)
 
     # The plot area is sized first and the margins added on, rather than the other way round:
     # blocks are drawn in the plot area alone, so that is what "60px per hour" has to mean and
@@ -4630,7 +4639,8 @@ def fig_week_calendar(segments, week_start, color_by="category", colors=None,
             subtitle = (f"{format_hm(shown_total)} tracked · "
                        f"{len(segments['id'].unique()) if len(segments) else 0} entries"
                        + (f" · {format_hm(sum(b['hours'] for b in planned))} planned"
-                          if planned else ""))
+                          if planned else "")
+                       + (f" · {subtitle_note}" if subtitle_note else ""))
         layout = base_layout(title, width=None, height=chart_height, subtitle=subtitle)
         # The title+subtitle block and the per-day header (pinned to the x-axis's top side,
         # just above the plot) both draw into the same reserved top margin. Left to Plotly's

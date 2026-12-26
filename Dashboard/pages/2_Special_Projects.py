@@ -267,9 +267,33 @@ def _task_index(tasks, task_id):
 def _save_tasks(all_tasks):
     """Save and stash any Excel-mirror lock warning so it survives the st.rerun() that
     usually follows (shown and cleared by render_tasks on the next run)."""
-    warning = kd.save_project_tasks(all_tasks)
+    try:
+        warning = kd.save_project_tasks(all_tasks)
+    except PermissionError:
+        ks.store_locked(kd.TASKS_PATH)
+        # Stop before the caller's rerun: it would find the same unsaved change and loop.
+        st.stop()
     if warning:
         st.session_state["tasks_save_warning"] = warning
+
+
+RENAME_BLOCKED = (f"Not saved — renaming would leave the checklist behind while "
+                  f"Data/{kd.TASKS_PATH.name} can't be read. Fix that file first, or save "
+                  "without changing the name.")
+
+
+def _move_checklist(old, new):
+    """Follow a saved rename with the checklist. Returns what to tell the user if it
+    couldn't."""
+    try:
+        warning = kd.rename_project_tasks(old, new)
+    except OSError:
+        return (f"Ratings saved, but \"{old}\"'s checklist couldn't be moved to \"{new}\": "
+                f"Data/{kd.TASKS_PATH.name} is locked or unreadable. Once it's free, rename "
+                f"the project back to \"{old}\", then rename it again.")
+    if warning:
+        st.session_state["tasks_save_warning"] = warning
+    return None
 
 
 def _rerun(charts=False):
@@ -465,7 +489,10 @@ def render_tasks(project_name):
         st.info(f"The {kd.TASKS_XLSX_PATH.name} mirror is a little behind — close it in Excel "
                 "if it's open there, and it'll catch up next time this page loads. Nothing "
                 "is lost: the checklists themselves are safely saved.", icon="📄")
-    all_tasks = kcache.load_project_tasks()
+    # Checked here too: a fragment rerun doesn't pass through the page-level check.
+    all_tasks = ks.load_store(kcache.load_project_tasks, kd.TASKS_PATH)
+    if all_tasks is None:
+        return
     # .get, not setdefault: merely viewing a project with no checklist must not insert an
     # empty entry that the next save would write to the JSON (and the Excel mirror).
     tasks = all_tasks.get(project_name, [])
@@ -692,6 +719,8 @@ def render_goal_editor(goals_df, row, project_names):
                     st.error("Project name can't be empty.")
                 elif clean_name != old_name and kd.name_taken(clean_name, others):
                     st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
+                elif clean_name != old_name and not TASKS_READABLE:
+                    st.error(RENAME_BLOCKED)
                 else:
                     edited = goals_df[kd.GOALS_EDIT_COLS].copy()
                     mask = edited["Project"].astype(str).str.strip() == old_name
@@ -728,18 +757,19 @@ def render_goal_editor(goals_df, row, project_names):
                                  "(or locked by OneDrive). Close it and save again.")
                     else:
                         if clean_name != old_name:
-                            warning = kd.rename_project_tasks(old_name, clean_name)
-                            if warning:
-                                st.session_state["tasks_save_warning"] = warning
+                            problems = [_move_checklist(old_name, clean_name)]
                             try:
                                 kge.rename_development(old_name, clean_name)
                             except PermissionError:
-                                st.session_state["gains_rename_warning"] = (
+                                problems.append(
                                     f"Ratings saved, but couldn't rename \"{old_name}\" to "
                                     f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
                                     "locked by OneDrive). Close it, then change the name by hand in "
                                     "the Project column of its Overview sheet."
                                 )
+                            if any(problems):
+                                st.session_state["gains_rename_warning"] = "\n\n".join(
+                                    p for p in problems if p)
                             st.session_state["_renamed_to"] = clean_name
                         # The ratings grid below caches its own edits against the old values.
                         st.session_state.pop("goals_editor", None)
@@ -764,6 +794,12 @@ def render_goal_editor(goals_df, row, project_names):
 
 ks.header("Special Projects",
           "Goal ratings, per-project task checklists, and predicted timelines")
+sched_tasks = ks.load_store(
+    kcache.load_project_tasks, kd.TASKS_PATH,
+    "\"What's next\", the timelines and the checklists are hidden, and a project can't be "
+    "renamed.")
+TASKS_READABLE = sched_tasks is not None
+sched_tasks = sched_tasks or {}
 # The one definition of the jump links. The flag marks a link whose section is only drawn when
 # the ratings sheet has rows (the `else:` further down), so an empty sheet leaves it out rather
 # than advertising a target that isn't on the page. Written into this slot now so the nav stays
@@ -772,7 +808,7 @@ PAGE_NAV = [
     ("What's next", "whats-next", False),
     ("Goals chart", "goals-chart", True),
     ("Project card", "project-card", True),
-    ("Timeline", "timeline", True),
+    ("Timeline", "timeline-chart", True),
     ("All projects", "timeline-all", True),
     ("All ratings", "all-ratings", True),
     ("Hours by special project", "hours-by-special-project", True),
@@ -803,50 +839,49 @@ _overview_goals_df["_collab_level"] = [
     kd.collaboration_level_for(p, _collab_lookup) for p in _overview_goals_df["Project"]
 ]
 if len(_overview_goals_df):
-    _overview_sched_tasks = kcache.load_project_tasks()
     _sp_names = _overview_goals_df["Project"].astype(str).str.strip()
     _sp_started = sum(
         1 for n in _sp_names
-        if any(t.get("done") for t in _overview_sched_tasks.get(n, []))
+        if any(t.get("done") for t in sched_tasks.get(n, []))
     )
     m1, m2, m3 = st.columns(3)
     m1.metric("Special projects", len(_overview_goals_df))
     m2.metric("Finished", int(_overview_goals_df["_finished"].sum()))
-    m3.metric("Started", _sp_started)
+    m3.metric("Started", _sp_started if TASKS_READABLE else "—")
 
 # --- What's next / what's late, across every special project -------------------------------
 # First after the headline numbers: this is the one actionable, time-sensitive panel here, so it comes before
 # the goals chart and project drill-down rather than being buried under them. Finished projects
 # are left out, as in the Planner's own missed-tasks warning, and so is a checklist whose
 # project is no longer on the sheet, since there is no card to open it from.
-anchor("whats-next")
-sched_tasks = kcache.load_project_tasks()
-upcoming, overdue = kd.task_schedule(
-    kd.open_project_tasks(sched_tasks, _overview_goals_df), within_days=60)
+if TASKS_READABLE:
+    anchor("whats-next")
+    upcoming, overdue = kd.task_schedule(
+        kd.open_project_tasks(sched_tasks, _overview_goals_df), within_days=60)
 
 
-def render_schedule(entries, empty_text, late):
-    if not entries:
-        st.caption(empty_text)
-        return
-    for e in entries:
-        when = (f"{abs(e['days'])} day{'' if abs(e['days']) == 1 else 's'} late" if late
-                else "today" if e["days"] == 0
-                else f"in {e['days']} day{'' if e['days'] == 1 else 's'}")
-        colour = "red" if late else "blue"
-        st.markdown(
-            f"**{e['due'].strftime('%d %b %Y')}** · :{colour}[{when}]  \n"
-            f"{e['text']} — *{e['project']}*"
-        )
+    def render_schedule(entries, empty_text, late):
+        if not entries:
+            st.caption(empty_text)
+            return
+        for e in entries:
+            when = (f"{abs(e['days'])} day{'' if abs(e['days']) == 1 else 's'} late" if late
+                    else "today" if e["days"] == 0
+                    else f"in {e['days']} day{'' if e['days'] == 1 else 's'}")
+            colour = "red" if late else "blue"
+            st.markdown(
+                f"**{e['due'].strftime('%d %b %Y')}** · :{colour}[{when}]  \n"
+                f"{e['text']} — *{e['project']}*"
+            )
 
 
-n1, n2 = st.columns(2)
-with n1:
-    st.markdown(f"#### ⏭️ Coming up in 2 months ({len(upcoming)})")
-    render_schedule(upcoming, "No dated tasks in the next 2 months — add planned dates to a project's tasks.", late=False)
-with n2:
-    st.markdown(f"#### ⚠️ Behind ({len(overdue)})")
-    render_schedule(overdue, "Nothing overdue.", late=True)
+    n1, n2 = st.columns(2)
+    with n1:
+        st.markdown(f"#### ⏭️ Coming up in 2 months ({len(upcoming)})")
+        render_schedule(upcoming, "No dated tasks in the next 2 months — add planned dates to a project's tasks.", late=False)
+    with n2:
+        st.markdown(f"#### ⚠️ Behind ({len(overdue)})")
+        render_schedule(overdue, "Nothing overdue.", late=True)
 
 st.caption(
     "x = Development stars, y = Impact stars, bubble size = Visibility stars, colored by "
@@ -882,7 +917,7 @@ def quadrant_key():
 # session-state key, not "tasks_save_warning" -- nothing was actually SAVED on this pass (no
 # edit happened, this just catches a stale mirror up), so re-using that key's save-phrased
 # message would tell the user something was saved when it wasn't.
-if not READONLY and not st.session_state.get("_tasks_excel_synced"):
+if not READONLY and TASKS_READABLE and not st.session_state.get("_tasks_excel_synced"):
     st.session_state["_tasks_excel_synced"] = True
     if kd.sync_tasks_excel():
         st.session_state["tasks_mirror_warning"] = True
@@ -908,7 +943,8 @@ if goals_deleted_warning:
 
 with nav_slot:
     page_nav([(label, aid) for label, aid, needs_rows in PAGE_NAV
-              if len(goals_df) or not needs_rows])
+              if (len(goals_df) or not needs_rows)
+              and (TASKS_READABLE or aid not in ("whats-next", "timeline-chart", "timeline-all"))])
 
 if not len(goals_df):
     st.info("Special_Projects_Ratings.xlsx has no rows yet.")
@@ -955,38 +991,39 @@ else:
 
     _sync_chart_click(event, project_names, "_last_raw_click")
 
-    st.subheader("All special projects", anchor="timeline-all")
-    # Pin the axis to the whole reporting year so projects sit on a stable calendar rather
-    # than on a window that shifts with whatever dates happen to be set. The chart widens it
-    # past the year when a project is planned to finish later, so no bar gets cut off. Leads
-    # the stack -- above the project card, its edit forms and the checklist -- as the one
-    # glance-able summary across every project, rather than buried under a single project's
-    # own detail. It doesn't depend on which project is selected below, so it draws before
-    # the selector exists.
-    periods = kcache.discover_periods()
-    year_range = (periods[0]["start"], periods[0]["end"]) if periods else None
-    st.caption(
-        "Each project from the month its first planned task falls in to the month it should "
-        "finish, labelled with top-level tasks done (the checklist below counts sub-tasks too); "
-        "a red box marks the dates of a late top-level task; "
-        "hover a bar for its top-level tasks, click it to open its card. "
-        + (f"The axis covers the full {periods[0]['label']} reporting year, extended to the "
-           "last planned month when a project runs past it. " if periods else "")
-        + "Projects without planned dates don't appear — add dates to a project's tasks to place it here."
-    )
-    timeline_event = st.plotly_chart(
-        kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range),
-        width="stretch", key=f"chart_all_timelines_{st.session_state.get('_timeline_gen', 0)}",
-        on_select=partial(_release_other_chart, "_last_raw_click", "_goals_chart_gen"),
-        selection_mode="points",
-        alt="Clickable horizontal timeline bar for every special project, spanning its first "
-            "planned task to its predicted finish, with a progress fill for the share of "
-            "top-level tasks done and a colour for whether it's complete, on track, or overdue, and a "
-            "red box over the dates of each late top-level task. Click a bar to select that "
-            "project below.",
-    )
-    # Read before the selectbox below exists, same as the bubble chart's click above.
-    _sync_chart_click(timeline_event, project_names, "_last_raw_timeline_click")
+    if TASKS_READABLE:
+        st.subheader("All special projects", anchor="timeline-all")
+        # Pin the axis to the whole reporting year so projects sit on a stable calendar rather
+        # than on a window that shifts with whatever dates happen to be set. The chart widens it
+        # past the year when a project is planned to finish later, so no bar gets cut off. Leads
+        # the stack -- above the project card, its edit forms and the checklist -- as the one
+        # glance-able summary across every project, rather than buried under a single project's
+        # own detail. It doesn't depend on which project is selected below, so it draws before
+        # the selector exists.
+        periods = kcache.discover_periods()
+        year_range = (periods[0]["start"], periods[0]["end"]) if periods else None
+        st.caption(
+            "Each project from the month its first planned task falls in to the month it should "
+            "finish, labelled with top-level tasks done (the checklist below counts sub-tasks too); "
+            "a red box marks the dates of a late top-level task; "
+            "hover a bar for its top-level tasks, click it to open its card. "
+            + (f"The axis covers the full {periods[0]['label']} reporting year, extended to the "
+               "last planned month when a project runs past it. " if periods else "")
+            + "Projects without planned dates don't appear — add dates to a project's tasks to place it here."
+        )
+        timeline_event = st.plotly_chart(
+            kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range),
+            width="stretch", key=f"chart_all_timelines_{st.session_state.get('_timeline_gen', 0)}",
+            on_select=partial(_release_other_chart, "_last_raw_click", "_goals_chart_gen"),
+            selection_mode="points",
+            alt="Clickable horizontal timeline bar for every special project, spanning its first "
+                "planned task to its predicted finish, with a progress fill for the share of "
+                "top-level tasks done and a colour for whether it's complete, on track, or overdue, and a "
+                "red box over the dates of each late top-level task. Click a bar to select that "
+                "project below.",
+        )
+        # Read before the selectbox below exists, same as the bubble chart's click above.
+        _sync_chart_click(timeline_event, project_names, "_last_raw_timeline_click")
 
     st.subheader("Project card", anchor="project-card")
     default_name = st.session_state.get("selected_project_name", project_names[0])
@@ -1006,7 +1043,7 @@ else:
     # width too now, same as everything else here -- reverses the earlier width=760 cap from a
     # previous round (explicitly asked for this time, not an oversight).
     with st.container(key="sp_project_card", border=True):
-        render_card(row, kcache.load_project_tasks().get(selected_name, []), _collab_lookup)
+        render_card(row, sched_tasks.get(selected_name, []), _collab_lookup)
     # One-shot: only fires on a NEW chart click (see _sync_chart_click), never on a rerun from
     # something else on the page, such as typing in the edit form below or a project-tasks edit.
     scroll_token = st.session_state.pop("sp_scroll_pending", None)
@@ -1018,20 +1055,21 @@ else:
         # one cell the Gains page's lineage tree is drawn from.
         kge.render_reuse_editor(selected_name, "sp", READONLY)
 
-    with st.container(key="tasks-panel", border=True):
-        # Always the trimmed name: checklists are keyed by project name, and keying them
-        # by the raw sheet value stranded them whenever the name got trimmed later.
-        render_tasks(selected_name)
+    if TASKS_READABLE:
+        with st.container(key="tasks-panel", border=True):
+            # Always the trimmed name: checklists are keyed by project name, and keying them
+            # by the raw sheet value stranded them whenever the name got trimmed later.
+            render_tasks(selected_name)
 
-    anchor("timeline")
-    # Stable keys let Streamlit reuse the existing chart elements across reruns instead of
-    # tearing them down and rebuilding them in the browser.
-    st.plotly_chart(
-        kc.fig_task_timeline(sched_tasks.get(selected_name, []), selected_name),
-        width="stretch", key="chart_project_timeline",
-        alt=f"Timeline of {selected_name}'s own tasks, each drawn over its planned start-to-due "
-            "span with a marker for its actual finish date where one was recorded.",
-    )
+        anchor("timeline-chart")
+        # Stable keys let Streamlit reuse the existing chart elements across reruns instead of
+        # tearing them down and rebuilding them in the browser.
+        st.plotly_chart(
+            kc.fig_task_timeline(sched_tasks.get(selected_name, []), selected_name),
+            width="stretch", key="chart_project_timeline",
+            alt=f"Timeline of {selected_name}'s own tasks, each drawn over its planned start-to-due "
+                "span with a marker for its actual finish date where one was recorded.",
+        )
 
     st.subheader("All ratings", anchor="all-ratings")
     edit_df = goals_df[kd.GOALS_EDIT_COLS].copy()
@@ -1094,6 +1132,8 @@ else:
                     if pos in orig_names.index and orig_names.loc[pos]
                 ]
                 name_problem = kd.grid_name_problem(orig_names, edited["Project"], renames)
+                if not name_problem and renames and not TASKS_READABLE:
+                    name_problem = RENAME_BLOCKED
                 if name_problem:
                     st.error(name_problem)
                 else:
@@ -1107,9 +1147,9 @@ else:
                     else:
                         problems = []
                         for old, new in renames:
-                            warning = kd.rename_project_tasks(old, new)
-                            if warning:
-                                st.session_state["tasks_save_warning"] = warning
+                            problem = _move_checklist(old, new)
+                            if problem:
+                                problems.append(problem)
                             try:
                                 kge.rename_development(old, new)
                             except PermissionError:

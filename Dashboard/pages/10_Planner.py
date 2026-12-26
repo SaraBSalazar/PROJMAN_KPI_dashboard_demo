@@ -90,9 +90,15 @@ st.markdown('<p class="kpi-sub">Mark what\'s coming — a day on the Month view,
 entries = kcache.load_time_entries()
 blocks = kcache.load_planner_blocks()
 timelog_df, CATEGORY_ORDER, _cat_colors, _task_category, _timelog_raw = kcache.load_timelog(dark=DARK)
-custom_tags = kd.load_custom_tags()
+custom_tags = ks.load_store(
+    kd.load_custom_tags, kd.CUSTOM_TAGS_PATH,
+    "A new tag stays on its block but isn't added to the tag list.") or {}
 goals_df = kcache.load_goals()
-all_tasks = kcache.load_project_tasks()
+all_tasks = ks.load_store(
+    kcache.load_project_tasks, kd.TASKS_PATH,
+    "Task dates, missed tasks and the task picker are hidden; a block keeps its task link.")
+TASKS_READABLE = all_tasks is not None
+all_tasks = all_tasks or {}
 
 options = kd.tag_options(timelog_df, custom_tags, kcache.load_tools(), goals_df, CATEGORY_ORDER)
 
@@ -504,6 +510,8 @@ def render_tag_fields(key_prefix, defaults):
     sp_task_id = stored_task_id if stale_link else ""
     if not special_project:
         st.caption("Pick a Special project first to attach this to one of its tasks.")
+    elif not TASKS_READABLE:
+        st.caption("The task list can't be read, so no task can be picked here.")
     elif not task_choices:
         st.caption(f"“{special_project}” has no open tasks to attach this to (or isn't a "
                    "tracked Special Project).")
@@ -1282,18 +1290,13 @@ def _allday_row_html(buckets, colors, marker_color=None):
            + "".join(cols) + "</div>")
 
 
-# The fetch itself (kcache.fetch_calendar) and its bust counter (session_state["cal_bust"])
-# are SHARED with the Time Tracker, which still needs the calendar's DATA for its own wash --
-# both pages calling the same cached wrapper under the same key means one download serves
-# both, and a refresh from either page (this page owns the connect/refresh UI; the Tracker
-# just points here) is felt by both.
+# The fetch itself (kcache.fetch_calendar) is SHARED with the Time Tracker, which still needs
+# the calendar's DATA for its own wash: one download serves both, and a refresh here (this page
+# owns the connect/refresh UI; the Tracker just points here) is felt by both.
 cal_settings = kcal.load_settings()
 cal_payload, cal_error = None, None
 if cal_settings["url"]:
-    try:
-        cal_payload = kcache.fetch_calendar(cal_settings["url"], st.session_state.get("cal_bust", 0))
-    except kcal.CalendarError as exc:
-        cal_error = str(exc)
+    cal_payload, cal_error = kcache.fetch_calendar(cal_settings["url"])
 
 flash = st.session_state.pop("pl_flash", None)
 if flash:
@@ -1658,7 +1661,7 @@ computer only, never in the project folder and never in OneDrive.
             st.rerun()
     if b2.button("🔄 Refresh now", key="pl_cal_refresh", disabled=not connected,
                  help="The calendar is re-downloaded every 10 minutes anyway."):
-        st.session_state["cal_bust"] = st.session_state.get("cal_bust", 0) + 1
+        kcache.fetch_calendar.clear()
         st.rerun()
     if connected and cal_payload:
         b3.caption(f"Last downloaded **{cal_payload['fetched_at']:%a %d %b, %H:%M}**.")

@@ -94,7 +94,11 @@ def _isolate_machine_state(tmp):
 def main():
     tmp = tempfile.mkdtemp(prefix="kpi_smoke_")
     try:
-        return _run(_isolate_machine_state(tmp))
+        fetches = _isolate_machine_state(tmp)
+        # Loading the Time Tracker records which time-log rows already agree with it.
+        import kpi_data as kd
+        kd.PUSH_RECORD_PATH = Path(tmp) / "time_log_sent.json"
+        return _run(fetches)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

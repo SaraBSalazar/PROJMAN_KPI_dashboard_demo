@@ -33,7 +33,20 @@ DARK = dict(card="#232321", ink2="#d0cec7", ink3="#938f87", line="#3c3b38",
 def inject(dark: bool):
     """Load the webfont and apply the page polish for the active (light/dark) theme."""
     t = DARK if dark else LIGHT
-    st.markdown(
+    # Light mode only: a switch that is OFF draws its track at 15% alpha of a grey-blue, which
+    # on the near-white page is almost the page colour, so its white knob has nothing to sit
+    # against and the control reads as absent. The track is darkened to the ink3 token (about
+    # 3:1 against the page) only while the switch is unchecked, and only for the Time Tracker's
+    # "Show what was planned" switch, so the ON state and every other switch keep their look.
+    # Dark mode's off track is already visible, so it gets no rule at all.
+    light_switch = "" if dark else f"""
+.st-key-tt_show_planned label:has(input[role="switch"]:not(:checked)) > div:first-of-type {{
+  background: {LIGHT['ink3']};
+}}
+"""
+    # The trailing empty div is deliberate: st.html moves a style-only body out of the page flow,
+    # which would lift every page by one element gap.
+    st.html(
         f"""<style>
 @import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;600&display=swap');
 
@@ -90,9 +103,13 @@ h2, h3 {{ font-weight: 650 !important; letter-spacing: -0.01em; }}
 
 /* Page header block */
 .kpi-sub {{ color: {t['ink2']}; font-size: 0.95rem; margin: -0.35rem 0 0.9rem; }}
+/* header()'s st.html subtitle has no Markdown wrapper to override that margin and size. */
+[data-testid="stHtml"] .kpi-sub {{ margin: 0 0 -0.1rem; font-size: 1rem; }}
 
-</style>""",
-        unsafe_allow_html=True,
+/* The chip row sits close to what follows it. */
+.stElementContainer:has(.page-nav) {{ margin-bottom: -1rem; }}
+{light_switch}
+</style><div></div>""",
     )
 
 
@@ -100,12 +117,39 @@ def header(title, subtitle=None):
     """Page title with an optional one-line subtitle under it."""
     st.title(title)
     if subtitle:
-        st.markdown(f'<p class="kpi-sub">{subtitle}</p>', unsafe_allow_html=True)
+        st.html(f'<p class="kpi-sub">{subtitle}</p>')
+
+
+def store_error(path, exc, note=""):
+    """A JSON store that is there but can't be read (kd.read_json_store's OSError)."""
+    st.error(f"Couldn't read Data/{path.name}, so nothing will be written to it. "
+             + (f"{note} " if note else "")
+             + "Fix the file, or restore an earlier version from OneDrive.  \n"
+             + f"Reason: `{exc}`")
+
+
+def load_store(load, path, note=""):
+    """`load()`, or None, with the reason on screen, when the store can't be read. A caller
+    that gets None must not offer a save for that store."""
+    try:
+        return load()
+    except OSError as exc:
+        store_error(path, exc, note)
+        return None
+
+
+def store_locked(path):
+    """For a save that hit a PermissionError."""
+    st.error(f"Couldn't save — Data/{path.name} is locked (OneDrive sync?). Try again in a "
+             "moment.")
 
 
 def anchor(id_):
-    """An invisible jump target -- lets page_nav() link here without adding a visible header."""
-    st.markdown(f'<div id="{id_}"></div>', unsafe_allow_html=True)
+    """An invisible jump target -- lets page_nav() link here without adding a visible header.
+
+    `id_` must not be the name of a `document` property ("timeline", "images", "links", "title"
+    and so on): st.html's sanitiser silently strips such an id, and the link goes nowhere."""
+    st.html(f'<div id="{id_}"></div>')
 
 
 def confirm_delete(clicked, slot, ident, question, yes="Yes, delete"):
@@ -137,4 +181,4 @@ def confirm_delete(clicked, slot, ident, question, yes="Yes, delete"):
 def page_nav(links):
     """links: list of (label, anchor_id). A row of pill-style in-page jump links."""
     chips = "".join(f'<a href="#{aid}">{label}</a>' for label, aid in links)
-    st.markdown(f'<div class="page-nav">{chips}</div>', unsafe_allow_html=True)
+    st.html(f'<div class="page-nav">{chips}</div>')

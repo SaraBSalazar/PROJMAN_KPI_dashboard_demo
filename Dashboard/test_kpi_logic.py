@@ -2,9 +2,9 @@
 kpi_charts.py (also Streamlit-free -- it only takes already-filtered data and builds Plotly
 figures, so its own non-rendering logic, like fig_cv_skill_matrix's eras union, is just as
 testable here), plus the handful of helpers in kpi_gains_editor.py that decide WHAT an editor
-writes before any widget is involved (_parent_carryover, _save_delivered). Four exceptions
+writes before any widget is involved (_parent_carryover, _save_delivered). Five exceptions
 run a page on made-up data in a sandbox: test_special_projects_page, test_tools_page,
-test_time_tracker_delete and test_planner_delete.
+test_time_tracker_delete, test_planner_delete and test_pages_with_an_unreadable_store.
 
 Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
 and checks every page still runs, but says nothing about whether any particular number or
@@ -378,6 +378,24 @@ def test_lead_time_coverage():
 # verify, since the only requirement this function checks before writing a new row is that
 # the Project cell itself isn't blank.
 
+def test_zero_hour_rows_are_not_activity():
+    mondays = [pd.Timestamp("2026-01-05") + pd.Timedelta(7 * i, "D") for i in range(3)]
+    df = pd.DataFrame({"Project": ["DNA_A"] * 3 + ["DNA_B"], "Hours (exact)": [2.0, 0.0, 1.0, 0.0],
+                       "_week_sort": mondays + mondays[:1]})
+    df["_week_end"] = df["_week_sort"] + pd.Timedelta(6, "D")
+    activity = kd.project_activity(df)
+    projects = pd.DataFrame({"Project tag": ["DNA_A"], "Begining": [mondays[0]]})
+    flagged = kd.project_attention(projects, df[df["_week_sort"] < mondays[2]], quiet_days=14,
+                                   today=pd.Timestamp("2026-01-26"))
+    return [
+        check("zero_hours: not an active week", activity["DNA_A"]["n_active"], 2),
+        check("zero_hours: does not hide a pause", len(activity["DNA_A"]["gaps"]), 1),
+        check("zero_hours: a project with nothing else has no activity", "DNA_B" in activity, False),
+        check("zero_hours: does not reset 'quiet'",
+              flagged[["kind", "days"]].values.tolist(), [["quiet", 15]]),
+    ]
+
+
 def test_apply_week_edits():
     results = []
 
@@ -436,6 +454,35 @@ def test_apply_week_edits():
 
 
 # --- timelog_push_preview: new / changed / same / duplicate ------------------------------
+
+def test_accepted_push_rows():
+    proposals = [{"project": name} for name in ("A", "B", "C", "D")]
+    # What st.data_editor hands back after cells are cleared: an int or bool column with a
+    # blanked cell comes back holding NaN, a text one holding None.
+    nan = float("nan")
+    edited = pd.DataFrame({
+        "Send": pd.Series([True, True, nan, False], dtype=object),
+        "Hrs": [nan, 2.0, 1.0, 1.0],
+        "Min": [30.0, nan, 0.0, 0.0],
+        "Timesheet": [None, "Yes", "No", "No"],
+        "Notes": ["n", None, "", ""],
+    })
+    try:
+        accepted = kd.accepted_push_rows(proposals, edited)
+    except ValueError as exc:
+        return [check(f"push_grid: a cleared Hrs/Min doesn't raise ({exc})", False, True)]
+    by_project = {p["project"]: p for p in accepted}
+    return [
+        check("push_grid: a cleared Hrs means zero",
+              (by_project["A"]["hrs"], by_project["A"]["min"]) == (0, 30), True),
+        check("push_grid: a cleared Min means zero",
+              (by_project["B"]["hrs"], by_project["B"]["min"]) == (2, 0), True),
+        check("push_grid: a cleared or unticked Send is not written",
+              sorted(by_project), ["A", "B"]),
+        check("push_grid: cleared Timesheet/Notes stay blank, not 'nan'/'None'",
+              (by_project["A"]["timesheet"], by_project["B"]["notes"]) == ("", ""), True),
+    ]
+
 
 def test_timelog_push_preview():
     results = []
@@ -498,6 +545,354 @@ def test_timelog_push_preview():
 
 
 # --- pack_lanes: side-by-side lanes for blocks overlapping within a day ------------------
+
+def test_push_blank_cells_round_trip():
+    week_start = pd.Timestamp("2026-01-05")
+    base = dict(category="Cat1", tool="", special_project="", description="", running=False,
+                day=0)
+
+    def send(raw, segments):
+        df = kd.load_timelog()[0]
+        proposals = kd.timelog_push_preview(df, raw, segments, week_start)
+        updated, n_up, n_new = kd.apply_timelog_push(raw, proposals, week_start)
+        kd.save_timelog(updated)
+        return proposals, n_up, n_new
+
+    real_path = kd.TIMELOG_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        kd.TIMELOG_PATH = Path(tmp) / "track_time.csv"
+        try:
+            row = kd.new_timelog_row(week_start, project="ProjA", category="Cat1",
+                                     major_task="Task1", hrs=1, mins=0, notes="")
+            kd.save_timelog(pd.DataFrame([row]))
+
+            # A blank note, sent again with more time.
+            segments = pd.DataFrame([dict(base, project="ProjA", major_task="Task1", hours=2.0)])
+            noted, _, _ = send(kd.load_timelog()[4], segments)
+            notes_on_disk = kd.load_timelog()[4]["Notes"]
+
+            # A blank project, sent twice.
+            segments = pd.DataFrame([dict(base, project="", major_task="Task2", hours=1.0)])
+            send(kd.load_timelog()[4], segments)
+            again, n_up, n_new = send(kd.load_timelog()[4], segments)
+            n_rows = len(kd.load_timelog()[4])
+        finally:
+            kd.TIMELOG_PATH = real_path
+
+    return [
+        check("push_round_trip: a blank note is offered back blank",
+              noted[0]["current_notes"], ""),
+        check("push_round_trip: a blank note is not written as 'nan'",
+              notes_on_disk.fillna("").tolist(), [""]),
+        check("push_round_trip: a blank-project row matches itself on the second send",
+              (again[0]["status"], n_up, n_new), ("same", 1, 0)),
+        check("push_round_trip: ...so it is not appended again", n_rows, 2),
+    ]
+
+
+def test_push_send_default():
+    week_start = pd.Timestamp("2026-01-05")
+    # Two stretches, 0h40 then 0h45: 1h25 tracked against whatever the log holds.
+    base = dict(project="ProjA", category="Cat1", major_task="Task1", tool="",
+                special_project="", description="", running=False, day=0)
+    segments = pd.DataFrame([dict(base, hours=40 / 60), dict(base, hours=45 / 60)])
+
+    def preview(logged, segments=segments):
+        rows = [] if logged is None else [logged]
+        timelog_df = pd.DataFrame({
+            "_week_sort": [week_start] * len(rows), "Project": ["ProjA"] * len(rows),
+            "Category": ["Cat1"] * len(rows), "Major task name (chart)": ["Task1"] * len(rows),
+            "Tool/AI name": [""] * len(rows), "Special project name": [""] * len(rows),
+            "Hours (exact)": rows,
+        })
+        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * len(rows),
+                                    "Notes": [""] * len(rows)})
+        p, = kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start)
+        return p["status"], p["send"]
+
+    unfiled = segments.assign(category="")
+    return [
+        check("push_send: first send is ticked", preview(None), ("new", True)),
+        check("push_send: log corrected down is not ticked", preview(1.0), ("changed", False)),
+        check("push_send: log corrected up is not ticked", preview(3.0), ("changed", False)),
+        check("push_send: with no record of a send, extra tracked time is offered unticked",
+              preview(40 / 60), ("changed", False)),
+        check("push_send: an agreeing row is not ticked", preview(85 / 60), ("same", False)),
+        check("push_send: an unfiled new row is not ticked",
+              preview(None, unfiled), ("new", False)),
+    ]
+
+
+def test_push_status():
+    def row(status, unfiled=False, recorded=False):
+        return dict(status=status, unfiled=unfiled,
+                    send=not unfiled and (status == "new" or recorded))
+
+    return [
+        check("push_status: an unfiled new row is not 'to write'",
+              kd.push_status([row("new", True)]), "1 needs filing"),
+        check("push_status: a changed row with no send on record is not 'to write'",
+              kd.push_status([row("changed")]), "1 differs from the log"),
+        check("push_status: ...one with a record starts ticked, so it is",
+              kd.push_status([row("changed", recorded=True)]), "1 row(s) to write"),
+        check("push_status: each kind named once",
+              kd.push_status([row("new"), row("new"), row("changed"), row("changed"),
+                              row("changed", True), row("duplicate"), row("same")]),
+              "2 row(s) to write, 2 differ from the log, 1 needs filing, "
+              "1 duplicated in the log"),
+        check("push_status: matching rows, unfiled or not, are up to date",
+              kd.push_status([row("same"), row("same", True)]), "up to date"),
+    ]
+
+
+def test_push_record():
+    week_start = pd.Timestamp("2026-01-05")
+    key = ("ProjA", "Cat1", "Task1", "", "")
+
+    def preview(logged, tracked, sent, task="Task1", log_task=None, category="Cat1"):
+        """All times in minutes; logged None = no log row, tracked 0 = no entries."""
+        rows = [] if logged is None else [logged / 60]
+        n = len(rows)
+        timelog_df = pd.DataFrame({
+            "_week_sort": [week_start] * n, "Project": ["ProjA"] * n,
+            "Category": [category] * n, "Major task name (chart)": [log_task or task] * n,
+            "Tool/AI name": [""] * n, "Special project name": [""] * n,
+            "Hours (exact)": rows,
+        })
+        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * n, "Notes": [""] * n})
+        segments = pd.DataFrame(
+            [dict(project="ProjA", category=category, major_task=task, tool="",
+                  special_project="", description="", running=False, day=0,
+                  hours=tracked / 60)] if tracked else [],
+            columns=["project", "category", "major_task", "tool", "special_project",
+                     "description", "running", "day", "hours"])
+        return kd.timelog_push_preview(timelog_df, timelog_raw, segments, week_start,
+                                       sent=sent)
+
+    def row(*args, **kwargs):
+        p, = preview(*args, **kwargs)
+        return p["status"], p["hrs"] * 60 + p["min"], p["send"]
+
+    sent = {key: (85, 85)}
+    results = [
+        check("push_record: log corrected to a figure later tracked -> still added",
+              row(115, 115, {key: (85, 115)}), ("changed", 145, True)),
+        check("push_record: ...and the same with time removed",
+              row(60, 60, {key: (85, 60)}), ("changed", 35, True)),
+        check("push_record: new time typed into the log by hand -> not added again",
+              row(115, 115, sent), ("same", 115, False)),
+        check("push_record: a record from before the log figure was kept",
+              row(115, 115, {key: (85, None)}), ("same", 115, False)),
+        check("push_record: corrected log, nothing new -> already matches",
+              row(60, 85, sent), ("same", 60, False)),
+        check("push_record: corrected log plus new time -> correction kept, ticked",
+              row(60, 115, sent), ("changed", 90, True)),
+        check("push_record: untouched log plus new time -> tracked total, ticked",
+              row(85, 115, sent), ("changed", 115, True)),
+        check("push_record: log corrected up plus new time -> added on top",
+              row(180, 115, sent), ("changed", 210, True)),
+        check("push_record: time removed after a send -> lowered, ticked",
+              row(60, 65, sent), ("changed", 40, True)),
+        check("push_record: a drop never goes below zero",
+              row(10, 25, sent), ("changed", 0, True)),
+        check("push_record: log equal to tracked matches, whatever was sent",
+              row(60, 60, sent), ("same", 60, False)),
+        check("push_record: all of a sent row's time gone -> still proposed, lowered",
+              row(100, 0, sent), ("changed", 15, True)),
+        check("push_record: ...but not once that is recorded", preview(15, 0, {key: (0, 15)}), []),
+        check("push_record: ...nor when the log row is gone too", preview(None, 0, sent), []),
+        check("push_record: a row removed from the log is not added back",
+              row(None, 85, sent), ("removed", 85, False)),
+        check("push_record: ...only the time tracked since is offered",
+              row(None, 115, sent), ("new", 30, True)),
+        check("push_record: an unfiled row is never ticked",
+              row(60, 115, {("ProjA", "", "Task1", "", ""): (85, 85)}, category=""),
+              ("changed", 90, False)),
+        check("push_record: no record, log differs -> tracked figure, unticked",
+              row(60, 115, {}), ("changed", 115, False)),
+        check("push_record: no record, first send -> ticked",
+              row(None, 85, {}), ("new", 85, True)),
+    ]
+
+    # A renamed major task: the record and the log row still carry the old name.
+    old_name, new_name = next(iter(kd.MAJOR_TASK_RENAMES.items()))
+    real_path = kd.PUSH_RECORD_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        kd.PUSH_RECORD_PATH = Path(tmp) / "time_log_sent.json"
+        try:
+            empty = kd.load_push_record(week_start)
+            first, = preview(None, 85, {}, task=old_name, log_task=new_name)
+            kd.save_push_record(week_start, [{**first, "major_task": old_name}])
+            renamed = kd.load_push_record(week_start)
+            results += [
+                check("push_record: no file yet reads as nothing sent", empty, {}),
+                check("push_record: a record under the old task name is found under the new",
+                      row(60, 115, renamed, task=new_name), ("changed", 90, True)),
+                check("push_record: ...also when the entries still carry the old name",
+                      row(60, 115, renamed, task=old_name, log_task=new_name),
+                      ("changed", 90, True)),
+                check("push_record: another week is unaffected",
+                      kd.load_push_record(week_start + pd.Timedelta(7, "D")), {}),
+            ]
+
+            # What is recorded is the tracked time, not a figure typed into the send table.
+            offered = preview(None, 85, {})
+            typed = pd.DataFrame([{"Send": True, "Hrs": 1, "Min": 0, "Timesheet": "", "Notes": ""}])
+            kd.save_push_record(week_start, kd.accepted_push_rows(offered, typed))
+            results.append(check(
+                "push_record: a figure typed in the send table counts as a correction",
+                row(60, 85, kd.load_push_record(week_start)), ("same", 60, False)))
+
+            # A row that agrees with the log is noted without a send; a corrected one is not.
+            kd.PUSH_RECORD_PATH.unlink()
+            kd.save_push_record(week_start, kd.agreeing_push_rows(preview(60, 85, {})))
+            untouched = kd.PUSH_RECORD_PATH.exists()
+            kd.save_push_record(week_start, kd.agreeing_push_rows(preview(85, 85, {})))
+            results += [
+                check("push_record: a differing row with no record is not guessed at",
+                      untouched, False),
+                check("push_record: an agreeing row is recorded",
+                      kd.load_push_record(week_start), {key: (85, 85)}),
+            ]
+
+            # Sent, then taken out of the log: the record follows the tracked time down, so
+            # time tracked later under the same tags is new.
+            for label, left, later, want in (("all of it refiled", 0, 60, 60),
+                                             ("part of it deleted", 60, 90, 30)):
+                kd.PUSH_RECORD_PATH.unlink(missing_ok=True)
+                kd.save_push_record(week_start, preview(None, 120, {}))
+                before = kd.load_push_record(week_start)
+                kd.save_push_record(week_start, kd.agreeing_push_rows(
+                    preview(None, left, before), before))
+                noted = kd.load_push_record(week_start)
+                results += [
+                    check(f"push_record: {label} -> the record follows", noted, {key: (left, 0)}),
+                    check(f"push_record: {label}, then more tracked -> offered, ticked",
+                          row(None, later, noted), ("new", want, True)),
+                    check(f"push_record: {label} -> nothing left to note",
+                          kd.agreeing_push_rows(preview(None, 0, {key: (0, 0)}), {key: (0, 0)}),
+                          []),
+                ]
+            kd.PUSH_RECORD_PATH.unlink()
+            kd.save_push_record(week_start, preview(None, 120, {}))
+            kept = kd.load_push_record(week_start)
+            results.append(check(
+                "push_record: a row only taken out of the log keeps its record",
+                kd.agreeing_push_rows(preview(None, 120, kept), kept), []))
+            kd.PUSH_RECORD_PATH.unlink()
+
+            # Send 2h, correct the log to 3h, then track a third hour.
+            kd.save_push_record(week_start, preview(None, 120, {}))
+            kd.save_push_record(week_start, kd.agreeing_push_rows(
+                preview(180, 120, kd.load_push_record(week_start))))
+            corrected = kd.load_push_record(week_start)
+            pending = preview(180, 180, corrected)
+            results += [
+                check("push_record: a correction is noted before more is tracked",
+                      corrected, {key: (120, 180)}),
+                check("push_record: ...so the new hour is added to it",
+                      row(180, 180, corrected), ("changed", 240, True)),
+                check("push_record: ...and is not recorded until it is sent",
+                      kd.agreeing_push_rows(pending), []),
+            ]
+
+            # An unreadable record is an error, and is never written over.
+            for name, content in (
+                    ("broken", '{"2026-01-05": ['), ("not an object", "[]"),
+                    ("null-week", '{"2026-01-05": null}'),
+                    ("odd-row", '{"2026-01-05": [{"project": "A", "tracked_min": "x"}]}')):
+                kd.PUSH_RECORD_PATH.write_text(content, encoding="utf-8")
+                raised = 0
+                for call in (lambda: kd.load_push_record(week_start),
+                             lambda: kd.save_push_record(week_start, preview(None, 85, {}))):
+                    try:
+                        call()
+                    except OSError:
+                        raised += 1
+                results.append(check(
+                    f"push_record: {name} file raises and is left as it was",
+                    (raised, kd.PUSH_RECORD_PATH.read_text(encoding="utf-8")), (2, content)))
+            kd.PUSH_RECORD_PATH.write_text("{}", encoding="utf-8-sig")
+            results.append(check("push_record: a byte-order mark is tolerated",
+                                 kd.load_push_record(week_start), {}))
+        finally:
+            kd.PUSH_RECORD_PATH = real_path
+
+    return results
+
+
+def test_unsent_weeks():
+    monday = pd.Timestamp("2026-01-05")
+    today = pd.Timestamp("2026-01-21 12:00")
+
+    def entries(*stretches, project="ProjA", category="Cat1"):
+        """(start, minutes) pairs; minutes None = still running."""
+        starts = [pd.Timestamp(s) for s, _ in stretches]
+        frame = pd.DataFrame({
+            "id": [str(i) for i in range(len(stretches))], "start_dt": starts,
+            "end_dt": [pd.NaT if m is None else s + pd.Timedelta(m, "min")
+                       for s, (_, m) in zip(starts, stretches)],
+            "project": project, "category": category, "major_task": "Task1",
+            "tool": "", "special_project": "", "description": "",
+            "running": [m is None for _, m in stretches]})
+        for col in ("start", "end"):
+            frame[col] = frame[f"{col}_dt"].map(lambda t: "" if pd.isna(t) else t.isoformat())
+        return frame
+
+    def run(logged=(), tracked=entries(("2026-01-05 09:00", 90)), sent=None, key=None):
+        n = len(logged)
+        timelog_df = pd.DataFrame({
+            "_week_sort": [monday] * n, "Project": ["ProjA"] * n, "Category": ["Cat1"] * n,
+            "Major task name (chart)": ["Task1"] * n, "Tool/AI name": [""] * n,
+            "Special project name": [""] * n, "Hours (exact)": [m / 60 for m in logged]})
+        timelog_raw = pd.DataFrame({"Timesheet updated": ["No"] * n, "Notes": [""] * n})
+        kd.PUSH_RECORD_PATH.unlink(missing_ok=True)
+        if sent is not None:
+            tags = dict(project="ProjA", category="Cat1", major_task="Task1", tool="",
+                        special_project="")
+            kd.save_push_record(monday, [{**tags, "tracked_min": sent, "hrs": 0, "min": sent,
+                                          "status": "new"}])
+        weeks = kd.unsent_weeks(timelog_df, timelog_raw, tracked, today)
+        if key:
+            return [w[key] for w in weeks]
+        return [(w["week_start"], round(w["hours"] * 60), w["status"]) for w in weeks]
+
+    real_path = kd.PUSH_RECORD_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        kd.PUSH_RECORD_PATH = Path(tmp) / "time_log_sent.json"
+        try:
+            return [
+                check("unsent: a week never sent", run(), [(monday, 90, "1 row(s) to write")]),
+                check("unsent: log agrees", run([90]), []),
+                check("unsent: log rounded up", run([120]), []),
+                check("unsent: log rounded down, no record", run([60]),
+                      [(monday, 30, "1 differs from the log")]),
+                check("unsent: log corrected down after a send", run([60], sent=90), []),
+                check("unsent: time tracked since a send", run([60], sent=75),
+                      [(monday, 15, "1 row(s) to write")]),
+                check("unsent: time removed after a send", run([90], sent=120), []),
+                check("unsent: row deleted from the log after a send", run(sent=90), []),
+                check("unsent: unfiled time",
+                      run(tracked=entries(("2026-01-05 09:00", 90), category="")),
+                      [(monday, 90, "1 needs filing")]),
+                check("unsent: duplicated rows that add up to enough", run([60, 30]), []),
+                check("unsent: duplicated rows that fall short", run([30, 30]),
+                      [(monday, 30, "1 duplicated in the log")]),
+                check("unsent: rows a send would skip are counted",
+                      (run([30, 30], key="duplicates"), run([60], key="duplicates")), ([1], [0])),
+                check("unsent: duplicated rows lowered after a send", run([30, 30], sent=90), []),
+                check("unsent: ...are short only by the time tracked since",
+                      run([30, 30], sent=80), [(monday, 10, "1 duplicated in the log")]),
+                check("unsent: the current week and a running timer are left out",
+                      run(tracked=entries(("2026-01-19 09:00", 60), ("2026-01-12 09:00", None))),
+                      []),
+                check("unsent: a stretch over Sunday midnight flags both weeks",
+                      [w for w, *_ in run(tracked=entries(("2026-01-04 23:00", 120)))],
+                      [monday - pd.Timedelta(7, "D"), monday]),
+            ]
+        finally:
+            kd.PUSH_RECORD_PATH = real_path
+
 
 def test_pack_lanes():
     results = []
@@ -1604,6 +1999,24 @@ def test_fig_week_calendar():
     results.append(check(
         "fig_week_calendar: an empty week still returns a figure with no traces",
         len(empty_fig.data), 0))
+
+    # The time window: always 08:00-20:00, wider when content falls outside it. The y-axis is
+    # reversed, so the range reads [bottom, top] in minutes.
+    def _window(spans):
+        entries = pd.DataFrame(
+            [_entry_row(f"w{i}", f"2026-12-07T{a}:00", f"2026-12-07T{b}:00")
+             for i, (a, b) in enumerate(spans)])
+        fig_w = kc.fig_week_calendar(kd.entry_segments(entries, "2026-12-07"), "2026-12-07")
+        return list(fig_w.layout.yaxis.range)
+
+    for label, spans, want in (
+            ("one mid-afternoon hour still shows 08:00-20:00",
+             [("14:00", "15:00")], [1200, 480]),
+            ("an 06:30 start widens the top", [("06:30", "07:00")], [1200, 330]),
+            ("a 22:00 finish widens the bottom", [("21:00", "22:00")], [1350, 480]),
+            ("content at both ends of the day clamps to 00:00-24:00",
+             [("00:10", "00:40"), ("23:10", "23:50")], [1440, 0])):
+        results.append(check(f"fig_week_calendar: {label}", _window(spans), want))
 
     # kind="planner": every drawn bar's own customdata is tagged "planner" instead of the
     # default "tracked", so a click on a Planner-drawn block resolves through the same
@@ -2979,6 +3392,32 @@ def test_entry_segments():
         "entry_segments: a frame with no start/end columns yields no segments rather than "
         "raising",
         len(kd.entry_segments(pd.DataFrame({"id": ["x"]}), week_start)), 0))
+
+    # --- a timer started this instant -----------------------------------------------------
+    # The Start button writes `start` and snapshots the chart's `now` in the same second, so
+    # the entry has no extent yet. It must still come back, or the calendar shows nothing.
+    fresh = pd.DataFrame([_entry_row("j1", "2026-01-06T11:05:00", "")])
+    for label, at in (("now == start", "2026-01-06T11:05:00"),
+                      ("now before start", "2026-01-06T11:04:00")):
+        seg = kd.entry_segments(fresh, week_start, now=pd.Timestamp(at))
+        results.append(check(
+            f"entry_segments: a just-started entry ({label}) gets one zero-hour segment",
+            [(r["day"], r["start_min"], r["end_min"], r["hours"], bool(r["running"]))
+             for _, r in seg.iterrows()],
+            [(1, 665.0, 665.0, 0.0, True)]))
+    results.append(check(
+        "entry_segments: a just-started segment is drawn at MIN_DRAWN_MINUTES",
+        list(kd.drawn_minutes(seg)), [float(kd.MIN_DRAWN_MINUTES)]))
+    monday = pd.DataFrame([_entry_row("j2", "2026-01-05T00:00:00", "")])
+    results.append(check(
+        "entry_segments: a timer started on the stroke of Monday 00:00 is in that week",
+        list(kd.entry_segments(monday, week_start, now=week_start)["day"]), [0]))
+    results.append(check(
+        "entry_segments: ...and not in the week before",
+        len(kd.entry_segments(monday, week_start - pd.Timedelta(7, "D"), now=week_start)), 0))
+    results.append(check(
+        "entry_segments: now=None still leaves a just-started entry out",
+        len(kd.entry_segments(fresh, week_start, now=None)), 0))
 
     return results
 
@@ -4380,6 +4819,85 @@ def test_rename_project_tasks():
     return results
 
 
+def test_json_stores_refuse_an_unreadable_file():
+    """An unreadable store must never read as an empty one: the next save would write that
+    emptiness, plus the new edit, over the real file."""
+    results = []
+    with _sandboxed_kd() as k:
+        no_tags = {kind: [] for kind in k._TAG_KINDS}
+        no_cv = {"meta": {}, **{section: [] for section in k.CV_SECTIONS}}
+        card = {"2026-2027": [{"title": "t", "value": "1", "color": "#000000",
+                               "description": "d"}]}
+        note = {"A": {"2026-01-05": {"note": "n", "forgive_working": True,
+                                     "forgive_total": False}}}
+        contact = {"A": [{"date": "2026-01-05", "note": "n"}]}
+        # name, loader, path, what a missing file reads as, save, what to save and read back
+        stores = [
+            ("custom_tags", k.load_custom_tags, k.CUSTOM_TAGS_PATH, no_tags,
+             lambda v: k.add_custom_tags(projects=v["projects"]), {**no_tags, "projects": ["A"]}),
+            ("project_tasks", k.load_project_tasks, k.TASKS_PATH, {},
+             k.save_project_tasks, {"A": [_task("t")]}),
+            ("beyond_projects", k.load_beyond_projects, k.BEYOND_PATH, k._BEYOND_SEED,
+             k.save_beyond_projects, card),
+            ("publications", k.load_publications, k.PUBLICATIONS_PATH, k._PUBLICATIONS_SEED,
+             k.save_publications, {"2026-2027": [{"title": "t"}]}),
+            ("cv", k.load_cv, k.CV_PATH, no_cv,
+             lambda v: k.save_cv(v, stamp_today=False), {**no_cv, "awards": [{"award": "a"}]}),
+            ("cv_outputs", k.load_cv_outputs, k.CV_OUTPUTS_PATH, {},
+             k.save_cv_outputs, {"2026-2027": [{"title": "t"}]}),
+            ("pause_notes", k.load_pause_notes, k.PAUSE_NOTES_PATH, {},
+             k.save_pause_notes, note),
+            ("contact_log", k.load_contact_log, k.CONTACT_LOG_PATH, {},
+             k.save_contact_log, contact),
+        ]
+
+        def raised(call):
+            try:
+                call()
+            except OSError as exc:
+                return str(exc)
+            return ""
+
+        for name, load, path, missing, save, value in stores:
+            results.append(check(f"{name}: no file yet reads as empty or seeded", load(), missing))
+            save(value)
+            results.append(check(f"{name}: a save reads back, leaving no temp file",
+                                  (load(), list(path.parent.glob("*.tmp"))), (value, [])))
+            for label, content in (("cut-off JSON", b'{"A": '), ("an empty file", b""),
+                                   ("a list", b"[]"), ("not UTF-8", b'{"A": "\xff"}')):
+                path.write_bytes(content)
+                message = raised(load)
+                results.append(check(f"{name}: {label} raises, naming the file, and is left "
+                                      "as it was",
+                                      (path.name in message, path.read_bytes() == content),
+                                      (True, True)))
+            path.write_text(json.dumps(value), encoding="utf-8-sig")
+            results.append(check(f"{name}: a file saved with a BOM still reads", load(), value))
+
+        k.CUSTOM_TAGS_PATH.write_bytes(b"{")
+        results.append(check("add_custom_tags: unreadable tags raise and nothing is written",
+                              (bool(raised(lambda: k.add_custom_tags(projects=["B"]))),
+                               k.CUSTOM_TAGS_PATH.read_bytes()), (True, b"{")))
+        k.TASKS_PATH.write_bytes(b"{")
+        k.TASKS_XLSX_PATH.unlink(missing_ok=True)
+        results.append(check("sync_tasks_excel: unreadable tasks raise, no empty mirror written",
+                              (bool(raised(k.sync_tasks_excel)), k.TASKS_XLSX_PATH.exists()),
+                              (True, False)))
+        results.append(check("rename_project_tasks: unreadable tasks raise and are left as they "
+                              "were",
+                              (bool(raised(lambda: k.rename_project_tasks("A", "B"))),
+                               k.TASKS_PATH.read_bytes()), (True, b"{")))
+        k.PAUSE_NOTES_PATH.write_text(json.dumps(
+            {"A": {"w1": "old note", "w2": {"note": "n", "forgive": True}}}), encoding="utf-8")
+        results.append(check("load_pause_notes: both older formats are still read",
+                              k.load_pause_notes(), {"A": {
+                                  "w1": {"note": "old note", "forgive_working": False,
+                                         "forgive_total": False},
+                                  "w2": {"note": "n", "forgive_working": True,
+                                         "forgive_total": True}}}))
+    return results
+
+
 def test_task_date_helpers():
     results = []
     both = _task(start="2026-01-02", due="2026-01-05", done_on="2026-01-06")
@@ -4783,6 +5301,609 @@ def test_time_tracker_delete():
     return results
 
 
+def test_time_tracker_panel_keeps_seconds():
+    """Saving from the block panel keeps the seconds of a time whose box wasn't edited."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+
+        def at_time(clock, day=today):
+            return day + pd.Timedelta(clock)
+
+        entries = k.load_time_entries()
+        for ident, start, end in (("te_a", "09:00:17", "10:00:43"),
+                                  ("te_short", "11:29:10", "11:29:45"),
+                                  ("te_night", "23:50:30", "00:10:20")):
+            entries = k.add_entry(entries, at_time(start), at_time(end), id=ident)
+        entries = k.start_entry(entries, at_time("00:00:07"))
+        running_id = k.running_entry(entries)["id"]
+        k.save_time_entries(entries)
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+
+        def save(ident, start=None, end=None, day=None):
+            at.session_state["tt_selected"] = ("tracked", ident)
+            at.run()
+            if start:
+                at.text_input(key=f"tt_sel_start_{ident}").set_value(start)
+            if end:
+                at.text_input(key=f"tt_sel_end_{ident}").set_value(end)
+            if day:
+                at.date_input(key=f"tt_sel_date_{ident}").set_value(day.date())
+            at.text_input(key=f"tt_sel_e_desc_{ident}").set_value("edited")
+            at.button(key=f"tt_sel_save_{ident}").click().run()
+            stored = k.load_time_entries().set_index("id").loc[ident]
+            return (stored["start"], stored["end"])
+
+        def span(start, end, day=today, end_day=None):
+            return (k.iso_stamp(at_time(start, day)),
+                    k.iso_stamp(at_time(end, end_day or day)) if end else "")
+
+        tomorrow = today + pd.Timedelta(1, "D")
+        yesterday = today - pd.Timedelta(1, "D")
+        results.append(check("block panel: saving untouched times keeps their seconds",
+                              save("te_a"), span("09:00:17", "10:00:43")))
+        results.append(check("block panel: editing End leaves Start's seconds",
+                              save("te_a", end="10:30"), span("09:00:17", "10:30:00")))
+        results.append(check("block panel: editing Start leaves End's seconds",
+                              save("te_short", start="11:00"), span("11:00:00", "11:29:45")))
+        k.save_time_entries(k.add_entry(k.delete_entries(k.load_time_entries(), ["te_short"]),
+                                        at_time("11:29:10"), at_time("11:29:45"), id="te_short"))
+        results.append(check("block panel: a start and end in one minute don't become a day",
+                              save("te_short"), span("11:29:10", "11:29:45")))
+        results.append(check("block panel: a cross-midnight entry keeps both",
+                              save("te_night"), span("23:50:30", "00:10:20", end_day=tomorrow)))
+        results.append(check("block panel: changing only the date keeps both",
+                              save("te_a", day=yesterday),
+                              span("09:00:17", "10:30:00", day=yesterday)))
+        results.append(check("block panel: a running entry keeps its start's seconds",
+                              save(running_id), span("00:00:07", None)))
+        results.append(check("block panel: no page errors", len(at.exception), 0))
+    return results
+
+
+def test_time_tracker_panel_follows_the_entry():
+    """An open block panel takes up changes made to its entry from outside it, so Save can't
+    write an old value back over them."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+
+        def at_time(clock):
+            return today + pd.Timedelta(clock)
+
+        def change(**values):
+            entries = k.load_time_entries()
+            for col, value in values.items():
+                entries.loc[entries["id"] == ident, col] = value
+            k.save_time_entries(entries)
+
+        def stored():
+            row = k.load_time_entries().set_index("id").loc[ident]
+            return (row["start"], row["end"], row["description"], row["project"])
+
+        entries = k.start_entry(k.load_time_entries(), at_time("00:00:07"), project="A")
+        ident = k.running_entry(entries)["id"]
+        k.save_time_entries(entries)
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+        at.session_state["tt_selected"] = ("tracked", ident)
+        at.run()
+        # Stands in for a panel opened long ago: the disabled End box holds that old reading.
+        at.session_state[f"tt_sel_end_{ident}"] = "00:01"
+        at.run()
+        at.text_input(key=f"tt_sel_e_desc_{ident}").set_value("half typed")
+        at.run()
+        change(end=k.iso_stamp(at_time("00:30:40")))  # stopped
+        at.run()
+        results.append(check("block panel: End is refilled when the timer stops",
+                              at.text_input(key=f"tt_sel_end_{ident}").value, "00:30"))
+        results.append(check("block panel: stopping keeps what is being typed elsewhere",
+                              at.text_input(key=f"tt_sel_e_desc_{ident}").value, "half typed"))
+        at.button(key=f"tt_sel_save_{ident}").click().run()
+        results.append(check("block panel: Save after Stop keeps the stopped End", stored(),
+                              (k.iso_stamp(at_time("00:00:07")), k.iso_stamp(at_time("00:30:40")),
+                               "half typed", "A")))
+
+        at.session_state["tt_selected"] = ("tracked", ident)
+        at.run()
+        change(start=k.iso_stamp(at_time("00:05:00")), end=k.iso_stamp(at_time("00:20:00")),
+               description="from the table", project="")
+        at.run()
+        at.button(key=f"tt_sel_save_{ident}").click().run()
+        results.append(check("block panel: Save keeps a change made in the week table", stored(),
+                              (k.iso_stamp(at_time("00:05:00")), k.iso_stamp(at_time("00:20:00")),
+                               "from the table", "")))
+        results.append(check("block panel: refilling raises no errors or warnings",
+                              (len(at.exception), [w.value for w in at.warning if "Session State" in w.value]), (0, [])))
+    return results
+
+
+def test_time_tracker_tick_column_counts_the_running_timer():
+    """A meeting being tracked right now reads as tracked, so it isn't added a second time."""
+    results = []
+    from datetime import datetime
+    from streamlit.testing.v1 import AppTest
+    import streamlit
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        kcal = sb.imports("kpi_calendar")
+        now = pd.Timestamp.now().floor("s")
+        start = now - pd.Timedelta(30, "min")
+        meeting = {"uid": "u", "title": "Meeting", "key": "u@x", "from": start.to_pydatetime(),
+                   "to": (now - pd.Timedelta(1, "min")).to_pydatetime(), "hours": 29 / 60}
+        k.save_time_entries(k.start_entry(k.load_time_entries(), start))
+        running = k.load_time_entries()
+        results.append(check("tracked_overlap: a running entry covers up to now",
+                             round(kcal.tracked_overlap(meeting, running, now) * 60), 29))
+        results.append(check("tracked_overlap: nothing past now is covered",
+                             round(kcal.tracked_overlap(
+                                 meeting, running, start + pd.Timedelta(10, "min")) * 60), 10))
+
+        kcal.save_settings(url="https://example.invalid/x.ics")
+        kcal.events_in_week = lambda *a, **kw: ([meeting], [])
+        shown, real = [], streamlit.data_editor
+
+        def spy(data, *a, **kw):
+            if str(kw.get("key", "")).startswith("tt_track_"):
+                shown.extend(data["\u2713"])
+            return real(data, *a, **kw)
+
+        streamlit.data_editor = spy
+        try:
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"),
+                                   default_timeout=60)
+            at.run()
+        finally:
+            streamlit.data_editor = real
+        results.append(check("events table: the meeting being timed is ticked as tracked",
+                             (len(at.exception), shown), (0, ["already tracked"])))
+    return results
+
+
+def test_time_tracker_grid_guards():
+    """The week table's save: a cleared date doesn't raise, and an End typed before the Start
+    isn't saved as a day-long stretch."""
+    results = []
+    from datetime import time
+    from streamlit.testing.v1 import AppTest
+    import streamlit
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+        week = today - pd.Timedelta(today.weekday(), "D")
+        day = today.date()
+
+        def at_time(clock):
+            return today + pd.Timedelta(clock)
+
+        def save(changes, seed=(("te_a", "09:00:00", "10:00:00"),)):
+            """Save the week table after writing `changes` ({row number: {column: value}})
+            into what it returns. Returns (exceptions, stored spans by id, warnings)."""
+            entries = k.load_time_entries().iloc[0:0]
+            for ident, start, end in seed:
+                entries = k.add_entry(entries, at_time(start), at_time(end), id=ident,
+                                      description=ident)
+            k.save_time_entries(entries)
+            real = streamlit.data_editor
+
+            def edit(data, *a, **kw):
+                out = real(data, *a, **kw)
+                if str(kw.get("key", "")).startswith("tt_editor_"):
+                    out = out.copy()
+                    for row, values in changes.items():
+                        for col, value in values.items():
+                            out.at[row, col] = value
+                return out
+
+            streamlit.data_editor = edit
+            try:
+                at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"),
+                                       default_timeout=60)
+                at.run()
+                at.button(key=f"tt_save_{week.date()}").click().run()
+            finally:
+                streamlit.data_editor = real
+            stored = {r["description"]: (r["start"], r["end"])
+                      for _, r in k.load_time_entries().iterrows()}
+            return len(at.exception), stored, sum("12 hours" in w.value for w in at.warning)
+
+        def span(start, end):
+            return (k.iso_stamp(at_time(start)), k.iso_stamp(at_time(end)))
+
+        kept = {"te_a": span("09:00:00", "10:00:00")}
+        results.append(check("week table: a cleared (NaT) Date keeps the row's times and warns",
+                             save({0: {"Date": pd.NaT}}), (0, kept, 1)))
+        results.append(check("week table: a blank row holding only a NaT Date is ignored",
+                             save({1: {"Date": pd.NaT}}), (0, kept, 0)))
+        results.append(check("week table: an End typed before the Start keeps the times and warns",
+                             save({0: {"End": time(8, 0)}}), (0, kept, 1)))
+        results.append(check("week table: a new row with that typo is skipped and warns",
+                             save({1: {"Date": day, "Start": time(14), "End": time(13),
+                                       "Description": "typo"}}), (0, kept, 1)))
+        results.append(check("week table: a short stretch over midnight is still saved",
+                             save({1: {"Date": day, "Start": time(23), "End": time(1),
+                                       "Description": "late"}}),
+                             (0, {**kept, "late": span("23:00:00", "25:00:00")}, 0)))
+        results.append(check("week table: a long overnight entry left untouched doesn't warn",
+                             save({}, seed=(("te_n", "17:00:00", "33:00:00"),)),
+                             (0, {"te_n": span("17:00:00", "33:00:00")}, 0)))
+    return results
+
+
+def test_time_tracker_saves_keep_what_they_should():
+    """A long entry keeps its real end, a locked file loses nothing typed, and a saved grid
+    comes back under a new key (the browser keeps its ticks under the old one)."""
+    results = []
+    from datetime import time
+    from streamlit.testing.v1 import AppTest
+    import streamlit
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        ka = sb.imports("kpi_activity")
+        monday = k.week_start_of(pd.Timestamp.now())
+        # Last week, so nothing here depends on the hour the tests run at.
+        friday = monday - pd.Timedelta(3, "D")
+        week = monday - pd.Timedelta(7, "D")
+
+        def at_time(clock, day=friday):
+            return day + pd.Timedelta(clock)
+
+        def seed(*rows):
+            entries = k.load_time_entries().iloc[0:0]
+            for ident, start, end in rows:
+                entries = k.add_entry(entries, at_time(start), at_time(end), id=ident,
+                                      description=ident, project="A", category="C",
+                                      major_task="T")
+            k.save_time_entries(entries)
+
+        def stored(ident):
+            row = k.load_time_entries().set_index("id").loc[ident]
+            return row["start"], row["end"]
+
+        def span(start, end, day=friday):
+            return k.iso_stamp(at_time(start, day)), k.iso_stamp(at_time(end, day))
+
+        def page():
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"),
+                                   default_timeout=60)
+            at.session_state["tt_jump_to"] = friday.date()
+            return at
+
+        def panel_save(ident, **typed):
+            at = page()
+            at.session_state["tt_selected"] = ("tracked", ident)
+            at.run()
+            for box, value in typed.items():
+                if box == "date":
+                    at.date_input(key=f"tt_sel_date_{ident}").set_value(value)
+                else:
+                    at.text_input(key=f"tt_sel_{box}_{ident}").set_value(value)
+            at.button(key=f"tt_sel_save_{ident}").click().run()
+            return len(at.exception), stored(ident), len(at.error)
+
+        long_rows = (("te_day", "14:00:00", "14:30:00"), ("te_night", "17:00:05", "33:00:07"),
+                     ("te_days", "17:00:05", "81:00:07"))  # Friday 17:00 to Monday 09:00
+        seed(*long_rows)
+        results.append(check("block panel: an End typed before the Start is refused",
+                             panel_save("te_day", end="13:00"),
+                             (0, span("14:00:00", "14:30:00"), 1)))
+        for ident, start, end in long_rows[1:]:
+            results.append(check(f"block panel: retagging {ident} keeps its long span",
+                                 panel_save(ident, e_desc="edited"), (0, span(start, end), 0)))
+        thursday = friday - pd.Timedelta(1, "D")
+        results.append(check("block panel: moving a multi-day entry moves both ends",
+                             panel_save("te_days", date=thursday.date()),
+                             (0, span("17:00:05", "81:00:07", day=thursday), 0)))
+
+        real_editor, keys, edits = streamlit.data_editor, {}, {}
+
+        def editor(data, *a, **kw):
+            out = real_editor(data, *a, **kw)
+            grid = str(kw.get("key", "")).split("_")[1]
+            keys.setdefault(grid, []).append(kw["key"])
+            if edits.get(grid):
+                out = out.copy()
+                for (row, col), value in edits[grid].items():
+                    out.at[row, col] = value
+            return out
+
+        real_save, real_away, real_ack = k.save_time_entries, ka.away_periods, ka.acknowledge
+        acknowledged = []
+
+        def locked(frame):
+            raise PermissionError("open in Excel")
+
+        streamlit.data_editor = editor
+        try:
+            def table_save(changes):
+                seed(*long_rows)
+                edits["editor"] = changes
+                at = page().run()
+                before = keys["editor"][-1]
+                at.button(key=f"tt_save_{week.date()}").click().run()
+                edits.clear()
+                return (len(at.exception), [stored(i) for i, *_ in long_rows],
+                        keys["editor"][-1] != before)
+
+            day, night, days = (span(s, e) for _, s, e in long_rows)
+            results.append(check("week table: editing one row leaves the long ones alone",
+                                 table_save({(0, "End"): time(15)}),
+                                 (0, [span("14:00:00", "15:00:00"), night, days], True)))
+            results.append(check("week table: a new Start leaves a multi-day End where it was",
+                                 table_save({(2, "Start"): time(18)}),
+                                 (0, [day, night, span("18:00:00", "81:00:07")], True)))
+            results.append(check("week table: a new End on a multi-day entry is read from its Date",
+                                 table_save({(2, "End"): time(18)}),
+                                 (0, [day, night, span("17:00:05", "18:00:00")], True)))
+
+            k.save_planner_blocks(k.add_planner_block(
+                k.load_planner_blocks(), at_time("08:00:00"), at_time("09:00:00"), id="pb_a",
+                description="planned"))
+            at = page().run()
+            edits["track"] = {(0, "Track"): True}
+            before, n = keys["track"][-1], len(k.load_time_entries())
+            at.button(key=f"tt_track_add_{week.date()}").click().run()
+            edits.clear()
+            results.append(check("calendar grid: adding the ticked rows renews the grid",
+                                 (len(k.load_time_entries()) - n,
+                                  before.rsplit("_", 1)[1], keys["track"][-1].rsplit("_", 1)[1]),
+                                 (1, "0", "1")))
+            before = keys["push"][-1]
+            at.button(key=f"tt_push_go_{week.date()}").click().run()
+            results.append(check("push grid: writing the ticked rows renews the grid",
+                                 (len(at.exception), before.rsplit("_", 1)[1],
+                                  keys["push"][-1].rsplit("_", 1)[1]), (0, "0", "1")))
+
+            # --- time_entries.csv open in Excel
+            at = page()
+            at.session_state["tt_selected"] = ("new", "new")
+            at.run()
+            at.text_input(key="tt_sel_start_new").set_value("10:00")
+            at.text_input(key="tt_sel_end_new").set_value("10:20")
+            at.text_input(key="tt_sel_e_desc_new").set_value("typed")
+            k.save_time_entries = locked
+            for button in ("tt_sel_add_new", "tt_sel_again_new"):
+                at.button(key=button).click().run()
+                errors = len(at.error)
+                at.run()
+                results.append(check(f"block panel: {button} on a locked file keeps what was typed",
+                                     (errors, [at.text_input(key=f"tt_sel_{b}_new").value
+                                               for b in ("start", "end", "e_desc")],
+                                      "tt_jump_to" in at.session_state),
+                                     (1, ["10:00", "10:20", "typed"], False)))
+            k.save_time_entries = real_save
+            at.button(key="tt_sel_add_new").click().run()
+            results.append(check("block panel: once unlocked the entry is added and it closes",
+                                 ((k.load_time_entries()["description"] == "typed").sum(),
+                                  "tt_selected" in at.session_state), (1, False)))
+
+            for button in ("tt_resume", "tt_start"):
+                real_save(k.load_time_entries().iloc[0:0])
+                at = page()
+                at.session_state["tt_paused"] = {
+                    "description": "paused work", "project": "A", "category": "",
+                    "major_task": "", "tool": "", "special_project": ""}
+                at.run()
+                k.save_time_entries = locked
+                at.button(key=button).click().run()
+                kept = (len(at.exception), len(at.error), "tt_paused" in at.session_state,
+                        "tt_jump_to" in at.session_state)
+                k.save_time_entries = real_save
+                at.button(key=button).click().run()
+                results.append(check(f"{button}: the paused card goes only once the timer is saved",
+                                     (kept, len(at.exception), "tt_paused" in at.session_state,
+                                      k.running_entry(k.load_time_entries()) is not None),
+                                     ((0, 1, True, False), 0, False, True)))
+
+            now = pd.Timestamp.now().floor("s")
+            real_save(k.start_entry(k.load_time_entries().iloc[0:0], now - pd.Timedelta(3, "h")))
+            at = page().run()
+            k.save_time_entries = locked
+            at.button(key="tt_pause").click().run()
+            kept = (len(at.exception), len(at.error), "tt_paused" in at.session_state)
+            k.save_time_entries = real_save
+            at.button(key="tt_pause").click().run()
+            results.append(check("tt_pause: the paused card appears only once the stop is saved",
+                                 (kept, len(at.exception), "tt_paused" in at.session_state,
+                                  k.running_entry(k.load_time_entries())),
+                                 ((0, 1, False), 0, True, None)))
+
+            real_save(k.start_entry(k.load_time_entries().iloc[0:0], now - pd.Timedelta(3, "h")))
+            gap = {"kind": "idle", "minutes": 60,
+                   "from": (now - pd.Timedelta(2, "h")).to_pydatetime(),
+                   "to": (now - pd.Timedelta(1, "h")).to_pydatetime()}
+            ka.away_periods = lambda *a, **kw: [] if acknowledged else [gap]
+            ka.acknowledge = acknowledged.append
+            at = page().run()
+            k.save_time_entries = locked
+            at.button(key="tt_away_cut_stop").click().run()
+            results.append(check("away cut: a locked file leaves the question open",
+                                 (len(at.exception), len(at.error), len(acknowledged)), (0, 1, 0)))
+            k.save_time_entries = real_save
+            at.button(key="tt_away_cut_stop").click().run()
+            results.append(check("away cut: once written it is acknowledged",
+                                 (len(at.exception), len(acknowledged),
+                                  k.running_entry(k.load_time_entries())), (0, 1, None)))
+        finally:
+            streamlit.data_editor = real_editor
+            k.save_time_entries = real_save
+            ka.away_periods, ka.acknowledge = real_away, real_ack
+    return results
+
+
+def test_time_tracker_panel_adds_a_backdated_entry():
+    """"Add as new entry" writes the boxes' date and times under the clicked block's tags, as a
+    second entry, and never touches the block that was clicked."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        today = pd.Timestamp.now().normalize()
+        earlier = today - pd.Timedelta(8, "D")  # always a week before this one
+
+        def at_time(clock, day=today):
+            return day + pd.Timedelta(clock)
+
+        tags = dict(description="report", project="A", category="C", major_task="T",
+                    tool="Alpha", special_project="S")
+        entries = k.add_entry(k.load_time_entries(), at_time("09:00:17"), at_time("10:00:43"),
+                              id="te_a", notes="only on the original", **tags)
+        k.save_time_entries(entries)
+        original = k.load_time_entries().set_index("id").loc["te_a", k.TIME_ENTRY_COLS[1:]]
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+
+        def add(start=None, end=None, day=None):
+            """Open te_a, type into its boxes, press the button. Returns (the entries it
+            added, whether te_a is unchanged, the refusals shown)."""
+            before = set(k.load_time_entries()["id"])
+            at.session_state["tt_selected"] = ("tracked", "te_a")
+            at.run()
+            if start:
+                at.text_input(key="tt_sel_start_te_a").set_value(start)
+            if end:
+                at.text_input(key="tt_sel_end_te_a").set_value(end)
+            if day:
+                at.date_input(key="tt_sel_date_te_a").set_value(day.date())
+            at.button(key="tt_sel_add_te_a").click().run()
+            stored = k.load_time_entries().set_index("id")
+            new = stored.loc[[i for i in stored.index if i not in before]]
+            untouched = stored.loc["te_a", k.TIME_ENTRY_COLS[1:]].equals(original)
+            refused = [e.value for e in at.error]
+            if refused:  # close, so the next call starts from the block's own times
+                at.button(key="tt_sel_close_te_a").click().run()
+            return new, untouched, refused
+
+        def span(start, end, day=today, end_day=None):
+            return (k.iso_stamp(at_time(start, day)), k.iso_stamp(at_time(end, end_day or day)))
+
+        def outcome(result):
+            new, untouched, refused = result
+            return [(r["start"], r["end"]) for _, r in new.iterrows()], untouched, len(refused)
+
+        results.append(check("add as new: unchanged date and times are refused",
+                             outcome(add()), ([], True, 1)))
+        results.append(check("add as new: an unreadable time is refused",
+                             outcome(add(start="soon")), ([], True, 1)))
+        results.append(check("add as new: an End typed before the Start is refused",
+                             outcome(add(start="14:00", end="13:00")), ([], True, 1)))
+        results.append(check("add as new: the same day at other times",
+                             outcome(add(start="10:30", end="10:40")),
+                             ([span("10:30:00", "10:40:00")], True, 0)))
+        results.append(check("add as new: a short stretch over midnight",
+                             outcome(add(start="23:50", end="00:10")),
+                             ([span("23:50:00", "00:10:00",
+                                    end_day=today + pd.Timedelta(1, "D"))], True, 0)))
+
+        new, untouched, refused = add(day=earlier)
+        results.append(check("add as new: another day keeps the block's own times",
+                             outcome((new, untouched, refused)),
+                             ([span("09:00:17", "10:00:43", day=earlier)], True, 0)))
+        results.append(check("add as new: the tags and description come along, the note doesn't",
+                             {c: new.iloc[0][c] for c in [*tags, "notes"]}, {**tags, "notes": ""}))
+        results.append(check("add as new: the new entry has its own id",
+                             new.index[0].startswith("te_") and new.index[0] != "te_a", True))
+        results.append(check("add as new: the calendar moves to the new entry's week",
+                             k.week_start_of(at.date_input(key="tt_week_pick").value),
+                             k.week_start_of(earlier)))
+
+        k.save_time_entries(k.start_entry(k.load_time_entries(), pd.Timestamp.now()))
+        running_id = k.running_entry(k.load_time_entries())["id"]
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+        at.session_state["tt_selected"] = ("tracked", running_id)
+        at.run()
+        results.append(check("add as new: off for the running timer, whose End can't be typed",
+                             (len(at.exception), at.button(key=f"tt_sel_add_{running_id}").disabled),
+                             (0, True)))
+    return results
+
+
+def test_time_tracker_panel_opens_empty():
+    """"Add an entry" opens the block panel with no block behind it, and a calendar click then
+    replaces it outright. AppTest can't click a chart, so the click stands in at
+    kc.calendar_selection and the page's own click handling runs from there."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        charts = sb.imports("kpi_charts")
+        click = []
+        charts.calendar_selection = lambda event: click[0] if click else None
+        today = pd.Timestamp.now().normalize()
+        k.save_time_entries(k.add_entry(
+            k.load_time_entries(), today + pd.Timedelta("09:00:17"),
+            today + pd.Timedelta("10:00:43"), id="te_a", description="report", project="A"))
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"), default_timeout=60)
+
+        def keys():
+            return {b.key for b in at.button}
+
+        def boxes(ident):
+            return tuple(at.text_input(key=f"tt_sel_{f}_{ident}").value
+                         for f in ("start", "end", "e_desc"))
+
+        at.run()
+        at.button(key="tt_add_open").click().run()
+        results.append(check("empty panel: opens with blank times and description, on today",
+                             (boxes("new"), at.date_input(key="tt_sel_date_new").value),
+                             (("", "", ""), today.date())))
+        results.append(check("empty panel: no Save or Delete, and the open button is off",
+                             ("tt_sel_save_new" in keys(), "tt_sel_delete_new" in keys(),
+                              at.button(key="tt_add_open").disabled), (False, False, True)))
+        results.append(check("empty panel: untouched boxes aren't flagged as errors",
+                             sum("Not a time" in c.value for c in at.caption), 0))
+        at.button(key="tt_sel_add_new").click().run()
+        results.append(check("empty panel: adding without times writes nothing",
+                             (len(at.error), len(k.load_time_entries())), (1, 1)))
+
+        at.text_input(key="tt_sel_start_new").set_value("14:00")
+        at.text_input(key="tt_sel_end_new").set_value("14:10")
+        at.text_input(key="tt_sel_e_desc_new").set_value("forgot the clock")
+        at.button(key="tt_sel_add_new").click().run()
+        stored = k.load_time_entries()
+        new = stored[stored["id"] != "te_a"]
+        results.append(check("empty panel: adds what was typed, as its own entry",
+                             [(r["start"], r["end"], r["description"]) for _, r in new.iterrows()],
+                             [(k.iso_stamp(today + pd.Timedelta("14:00:00")),
+                               k.iso_stamp(today + pd.Timedelta("14:10:00")), "forgot the clock")]))
+        results.append(check("empty panel: closes once the entry is added",
+                             "tt_sel_add_new" in keys(), False))
+
+        at.button(key="tt_add_open").click().run()
+        results.append(check("empty panel: reopens empty after an add", boxes("new"), ("", "", "")))
+        at.text_input(key="tt_sel_start_new").set_value("15:00")
+        at.text_input(key="tt_sel_e_desc_new").set_value("half typed").run()
+        click[:] = [("tracked", "te_a")]
+        at.run()
+        results.append(check("empty panel: a click swaps in that block and nothing typed stays",
+                             (boxes("te_a"), "tt_sel_add_new" in keys()),
+                             (("09:00", "10:00", "report"), False)))
+        click[:] = []
+        at.button(key="tt_add_open").click().run()
+        results.append(check("empty panel: opening it from a block starts blank again",
+                             (boxes("new"), "tt_sel_save_te_a" in keys()), (("", "", ""), False)))
+
+        at.text_input(key="tt_sel_e_desc_new").set_value("from nothing")
+        at.button(key="tt_sel_again_new").click().run()
+        running = k.running_entry(k.load_time_entries())
+        results.append(check("empty panel: can start a timer from the typed fields",
+                             (len(at.exception), running["description"]), (0, "from nothing")))
+
+        at.segmented_control(key="tt_cal_view").set_value("Day").run()
+        at.segmented_control(key="tt_cal_day").set_value(2).run()
+        at.button(key="tt_add_open").click().run()
+        results.append(check("empty panel: in Day view it opens on the day shown",
+                             at.date_input(key="tt_sel_date_new").value,
+                             (k.week_start_of(today) + pd.Timedelta(2, "D")).date()))
+    return results
+
+
 def test_planner_delete():
     """Both Planner deletes ask first, same setup as test_special_projects_page."""
     results = []
@@ -4837,6 +5958,355 @@ def test_planner_delete():
         at.button(key="pl_ask_item_yes").click().run()
         results.append(check("Planner month: 'Yes, delete' removes that item only",
                               (len(at.exception), _asking(at), stored()), (0, 0, ["pb_c"])))
+    return results
+
+
+def test_pages_with_an_unreadable_store():
+    """A page that can't read a JSON store says so, keeps working and leaves the file alone,
+    same setup as test_special_projects_page."""
+    results = []
+    import json
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1 import AppTest
+    cut_off = b'{"Alpha": ['
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        sb.imports("kpi_gains_editor")
+        k.save_goals(pd.DataFrame([_rating_row("Alpha"), _rating_row("Beta")]))
+        _write_test_gains_workbook(k.GAINS_PATH, [{"ID": "SP01", "Project": "Alpha"}], {})
+
+        def page(name):
+            return AppTest.from_file(str(sb.dashboard / "pages" / name), default_timeout=60)
+
+        def named(at, path):
+            return any(path.name in e.value for e in at.error)
+
+        def run_sending(at, widget_id, value):
+            """Run with a value AppTest can't type itself (a new tag, a grid edit), sent the
+            way the browser would, along with whatever else was set or clicked."""
+            states = at._tree.get_widget_states()
+            for state in [s for s in states.widgets if s.id == widget_id]:
+                states.widgets.remove(state)
+            states.widgets.append(WidgetState(id=widget_id, string_value=value))
+            return at._run(states)
+
+        k.CUSTOM_TAGS_PATH.write_bytes(cut_off)
+        at = page("8_Time_Tracker.py").run()
+        at.text_input(key="tt_desc").set_value("still timed")
+        at.button(key="tt_start").click()
+        run_sending(at, at.selectbox(key="tt_tool").id, "A tool typed just now")
+        running = k.running_entry(k.load_time_entries())
+        results.append(check("Time Tracker: unreadable custom tags don't block the timer",
+                              (len(at.exception), named(at, k.CUSTOM_TAGS_PATH),
+                               None if running is None else (running["description"], running["tool"]),
+                               k.CUSTOM_TAGS_PATH.read_bytes()),
+                              (0, True, ("still timed", "A tool typed just now"), cut_off)))
+        k.CUSTOM_TAGS_PATH.unlink()
+
+        k.TASKS_PATH.write_bytes(cut_off)
+        today = pd.Timestamp.now().normalize()
+        k.save_planner_blocks(k.add_planner_block(
+            k.load_planner_blocks(), today + pd.Timedelta(9, "h"), today + pd.Timedelta(10, "h"),
+            id="pb_a", special_project="Alpha", sp_task_id="task-1"))
+        at = page("10_Planner.py")
+        at.session_state["pl_view"] = "Week"
+        at.session_state["pl_block_selected"] = ("planner", "pb_a")
+        at.run().button(key="pl_blk_save_pb_a").click().run()
+        results.append(check("Planner: saving a block keeps its task link while the task list "
+                              "can't be read",
+                              (len(at.exception), named(at, k.TASKS_PATH),
+                               list(k.load_planner_blocks()["sp_task_id"]),
+                               k.TASKS_PATH.read_bytes()),
+                              (0, True, ["task-1"], cut_off)))
+
+        def stored():
+            return (sorted(k.load_goals()["Project"]),
+                    list(k.load_gains_sheets()["Overview"]["Project"]), k.TASKS_PATH.read_bytes())
+
+        unchanged = (["Alpha", "Beta"], ["Alpha"], cut_off)
+
+        def refused(at):
+            return sum("renaming would leave the checklist behind" in e.value for e in at.error)
+
+        at = page("2_Special_Projects.py")
+        at.session_state["selected_project_name"] = "Alpha"
+        at.run().toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+        at.text_input(key="gname_Alpha").set_value("Gamma")
+        next(b for b in at.button if b.label == "💾 Save project").click().run()
+        results.append(check("Special Projects: a rename is refused while the task list can't "
+                              "be read", (len(at.exception), refused(at), stored()),
+                              (0, 1, unchanged)))
+
+        at = page("2_Special_Projects.py")
+        at.session_state["show_ratings_table"] = True
+        at.run()
+        grid = next(e for e in at.dataframe if "goals_editor" in e.proto.id)
+        next(b for b in at.button
+             if b.label == "💾 Save changes to Special_Projects_Ratings.xlsx").click()
+        run_sending(at, grid.proto.id, json.dumps(
+            {"edited_rows": {"0": {"Project": "Gamma"}}, "added_rows": [], "deleted_rows": []}))
+        results.append(check("Special Projects: the ratings table refuses a rename too",
+                              (len(at.exception), refused(at), stored()), (0, 1, unchanged)))
+    return results
+
+
+def test_cache_keeps_no_failed_read():
+    """kpi_cache: what was read while a file was locked, or on another day, or from another
+    calendar address, isn't served afterwards."""
+    results = []
+    import json
+    from datetime import timedelta
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        kcache, cal = sb.imports("kpi_cache", "kpi_calendar")
+
+        # --- a workbook locked for one read, its mtime unchanged ---
+        k.load_publications()  # its first load writes the seed file, which would change the CV key
+        period = {"label": "P1", "file": "wb.xlsx", "sheet": "s", "meetings_sheet": "m",
+                  "start": pd.Timestamp("2026-10-15"), "end": pd.Timestamp("2027-10-15")}
+        projects = pd.DataFrame({"Project tag": ["DNA_001"], "Closing Day": [pd.NaT]})
+        reads, failure = [], [PermissionError(13, "locked")]
+
+        def load_projects(path, sheet):
+            reads.append(path)
+            if failure[0]:
+                raise failure[0]
+            return projects
+
+        real = (k.discover_periods, k.load_projects, k.load_expected_gains, k.cv_role_metrics)
+        k.discover_periods, k.load_projects = lambda: [period], load_projects
+        k.load_expected_gains = lambda goals, tools, lookup: sorted(lookup)
+
+        def cv_role_metrics(periods, load_projects_fn=load_projects, **_):
+            try:
+                return len(load_projects_fn(periods[0]["file"], periods[0]["sheet"]))
+            except Exception:
+                return 0
+
+        k.cv_role_metrics = cv_role_metrics
+        real_date = kcache.date
+        try:
+            for name, call, partial, whole in (
+                    ("build_project_lookup", lambda: sorted(kcache.build_project_lookup()),
+                     [], ["DNA_001"]),
+                    ("load_expected_gains", kcache.load_expected_gains, [], ["DNA_001"]),
+                    ("cv_role_metrics", kcache.cv_role_metrics, 0, 1)):
+                kcache.st.cache_data.clear()
+                failure[0] = PermissionError(13, "locked")
+                while_locked = call()
+                failure[0] = None
+                after = call()
+                reads.clear()
+                results.append(check(f"kcache.{name}: a locked workbook is skipped but not "
+                                      "remembered; the full result is",
+                                      (while_locked, after, call(), reads),
+                                      (partial, whole, whole, [])))
+            tomorrow = real_date.today() + timedelta(1)
+            kcache.date = type("Tomorrow", (), {"today": staticmethod(lambda: tomorrow)})
+            kcache.cv_role_metrics()
+            results.append(check("kcache.cv_role_metrics: worked out again on a new day",
+                                  len(reads), 1))
+            failure[0] = KeyError("Closing Day")
+            kcache.st.cache_data.clear()
+            kcache.build_project_lookup()
+            reads.clear()
+            kcache.build_project_lookup()
+            results.append(check("kcache.build_project_lookup: a malformed sheet isn't re-read "
+                                  "every time", reads, []))
+        finally:
+            (k.discover_periods, k.load_projects, k.load_expected_gains,
+             k.cv_role_metrics) = real
+            kcache.date = real_date
+            kcache.st.cache_data.clear()
+
+        # --- the pins ---
+        k.add_custom_tags(projects=["DNA_001", "DNA_002"])
+        k.save_tracker_prefs(pinned_projects=["DNA_001"], hide_finished=False)
+        good = k.TRACKER_PREFS_PATH.read_bytes()
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "8_Time_Tracker.py"),
+                               default_timeout=60).run()
+        shown = [at.multiselect(key="tt_pins").value]
+        k.TRACKER_PREFS_PATH.write_bytes(b'{"pinned')
+        at.run()
+        results.append(check("Time Tracker: unreadable prefs are named, the pin controls are "
+                              "withheld and the file is left alone",
+                              (len(at.exception),
+                               any(k.TRACKER_PREFS_PATH.name in e.value for e in at.error),
+                               [m.key for m in at.multiselect if m.key == "tt_pins"],
+                               k.TRACKER_PREFS_PATH.read_bytes()), (0, True, [], b'{"pinned')))
+        k.TRACKER_PREFS_PATH.write_bytes(good)
+        at.run()
+        shown.append(at.multiselect(key="tt_pins").value)
+        results.append(check("Time Tracker: the pins come back once the file can be read",
+                              (len(at.exception), shown, at.checkbox(key="tt_hide_finished").value,
+                               json.loads(k.TRACKER_PREFS_PATH.read_text(encoding="utf-8"))),
+                              (0, [["DNA_001"]] * 2, False,
+                               {"pinned_projects": ["DNA_001"], "hide_finished": False})))
+
+        # --- the calendar ---
+        fetches = []
+
+        def unreachable(url):
+            fetches.append(url)
+            raise cal.CalendarError("offline")
+
+        stub, cal.load_calendar = cal.load_calendar, unreachable
+        try:
+            answers = [kcache.fetch_calendar("https://a/x.ics") for _ in range(3)]
+            results.append(check("kcache.fetch_calendar: an unreachable calendar is asked once",
+                                  (answers, len(fetches)), ([(None, "offline")] * 3, 1)))
+            cal.save_settings(url="https://a/x.ics")
+            planner = AppTest.from_file(str(sb.dashboard / "pages" / "10_Planner.py"),
+                                        default_timeout=60).run()
+            fetches.clear()
+            planner.run()
+            before = len(fetches)
+            planner.button(key="pl_cal_refresh").click().run()
+            results.append(check("Planner: only Refresh asks an unreachable calendar again",
+                                  (len(planner.exception), before, len(fetches),
+                                   any("offline" in w.value for w in planner.warning)),
+                                  (0, 0, 1, True)))
+        finally:
+            cal.load_calendar = stub
+            kcache.fetch_calendar.clear()
+
+        cal.CACHE_PATH.write_text("BEGIN:VCALENDAR", encoding="utf-8")
+        cal.save_settings(url="https://a/x.ics", email="me@example.org")
+        kept = cal.CACHE_PATH.exists()
+        cal.save_settings(url="https://b/y.ics")
+        results.append(check("save_settings: the offline copy goes when the address changes, "
+                              "not before", (kept, cal.CACHE_PATH.exists()), (True, False)))
+    return results
+
+
+def test_data_health_page():
+    """One unreadable file costs Data Health only the checks that need it, and each hint names a
+    place that has the fix. Same setup as test_special_projects_page."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    today = pd.Timestamp.now().normalize()
+    begun = today - pd.Timedelta(200, "D")
+    label = str(today.year)
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        _write_empty_timelog(k)
+        k.save_tools(pd.DataFrame([{**dict.fromkeys(k.TOOLS_COLS, ""), "Name": "Lonely tool",
+                                    "Delivered": False, "Active": True}]))
+        k.save_goals(pd.DataFrame([
+            _rating_row("Alpha"), _rating_row("Closed", Completed="2026-01-01")]))
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Closed"}], {})
+        k.save_project_tasks({name: [_task(f"{name} task", due="2020-01-01")]
+                              for name in ("Alpha", "Closed", "Deleted")})
+        workbook = k.DATA_DIR / f"KPI_{label}.xlsx"
+        with pd.ExcelWriter(workbook) as writer:
+            pd.DataFrame([{
+                "Project tag": "STAT_001", "Project Trigger": "User Request",
+                "Short Description": "d", "Register Project": begun, "Begining": begun,
+                "First User Meeting/Shared Data": begun + pd.Timedelta(9, "D"),
+                "Final Report Sent": None, "Closing Day": None, "Hours in Timesheet": 5,
+                "Number of Meetings": 1, "Number of Reports": 1,
+            }]).to_excel(writer, sheet_name=f"{label}_CALENDAR", index=False)
+            pd.DataFrame({"Grupo": [], "Meeting Outputs": []}).to_excel(
+                writer, sheet_name=f"{label}_CALENDAR_meetings", index=False)
+
+        def page():
+            return AppTest.from_file(str(sb.dashboard / "pages" / "9_Data_Health.py"),
+                                     default_timeout=60).run()
+
+        def seen(at):
+            """Which checks found their planted problem, then how many read "Not checked"."""
+            text = " ".join(m.value for m in at.markdown)
+            return (len(at.exception),
+                    [name for name, planted in (
+                        ("dates", "work started before first contact"),
+                        ("attention", "no hours ever logged"), ("tasks", "Alpha task"),
+                        ("gains", "Lonely tool")) if planted in text],
+                    sum(c.value.startswith("Not checked") for c in at.caption))
+
+        every = ["dates", "attention", "tasks", "gains"]
+        at = page()
+        results.append(check("Data Health: every planted problem is listed",
+                              (seen(at), len(at.error)), ((0, every, 0), 0)))
+        results.append(check("Data Health: tasks of a finished or deleted project are left out",
+                              [name for name in ("Closed task", "Deleted task")
+                               if any(name in m.value for m in at.markdown)], []))
+
+        for what, path, junk, expected in (
+                ("an ANSI time log", k.TIMELOG_PATH,
+                 k.TIMELOG_PATH.read_bytes() + "é".encode("cp1252"),
+                 (0, ["dates", "tasks", "gains"], 2)),
+                ("a damaged period workbook", workbook, b"junk", (0, ["tasks"], 2)),
+                ("a damaged ratings sheet", k.GOALS_PATH, b"junk",
+                 (0, ["dates", "attention"], 1)),
+                ("a damaged gains.xlsx", k.GAINS_PATH, b"junk",
+                 (0, ["dates", "attention", "tasks"], 0)),
+                ("an ANSI time_entries.csv", k.TIME_ENTRIES_PATH, "id;é".encode("cp1252"),
+                 (0, every, 0)),
+                ("an empty time_entries.csv", k.TIME_ENTRIES_PATH, b"", (0, every, 0))):
+            before = path.read_bytes() if path.exists() else None
+            path.write_bytes(junk)
+            at = page()
+            told = [e.value for e in at.error] + [
+                m.value for m in at.markdown if m.value.startswith("- Couldn't read")]
+            results.append(check(f"Data Health: {what} costs only the checks that need it",
+                                  (seen(at), any(path.name in t or "KPI workbooks" in t for t in told),
+                                   len(at.success)), (expected, True, 0)))
+            if before is None:
+                path.unlink()
+            else:
+                path.write_bytes(before)
+
+        real_projects = k.load_projects
+
+        def locked(*args, **kwargs):
+            raise PermissionError(13, "Permission denied")
+
+        import streamlit as st
+        k.load_projects = locked
+        st.cache_data.clear()
+        try:
+            at = page()
+        finally:
+            k.load_projects = real_projects
+            st.cache_data.clear()
+        results.append(check("Data Health: a period workbook locked after its sheets were found",
+                              (seen(at), [workbook.name in e.value for e in at.error]),
+                              ((0, ["tasks", "gains"], 2), [True])))
+
+        def add_all(at):
+            return next(b for b in at.button if "Add a gains-store row" in b.label).click().run()
+
+        real_save, k.save_gains_sheets = k.save_gains_sheets, locked
+        try:
+            at = add_all(page())
+        finally:
+            k.save_gains_sheets = real_save
+        results.append(check("Data Health: a locked gains.xlsx is reported after the button",
+                              (len(at.exception), sum("weren't added: Lonely tool" in w.value
+                                                      for w in at.warning)), (0, 1)))
+        at = add_all(page())
+        results.append(check("Data Health: ...and so is a row that was added",
+                              (len(at.exception), [s.value for s in at.success],
+                               "Lonely tool" in list(k.load_gains_sheets()["Overview"]["Project"])),
+                              (0, ["Added a gains-store row for 1 development."], True)))
+        results.append(check("Data Health: the message is shown once",
+                              len(at.run().success), 0))
+
+        import kpi_cache as kcache
+        real_weeks = kcache.unsent_weeks
+        merge = []
+        try:
+            for n in (0, 1):
+                kcache.unsent_weeks = lambda now, n=n: [
+                    {"week_start": pd.Timestamp("2026-01-05"), "hours": 1.0, "status": "s",
+                     "duplicates": n}]
+                merge.append(any("merge them first" in c.value for c in page().caption))
+        finally:
+            kcache.unsent_weeks = real_weeks
+        results.append(check("Data Health: only a duplicated log row brings the merge hint",
+                              merge, [False, True]))
     return results
 
 
@@ -4997,6 +6467,142 @@ def test_load_goals_migrations():
                               ([date(2026, 3, 1), None, None], [True, False, False])))
         results.append(check("load_goals: Completed stays plain text, unparseable kept as typed",
                               list(g["Completed"]), ["2026-03-01", "", "soon"]))
+    return results
+
+
+def test_blank_project_tag():
+    """A tracker row with no Project tag stays a row, but is never a project called "nan"."""
+    results = []
+    base = {"Project Trigger": "User Request", "Short Description": "d",
+            "Register Project": pd.Timestamp("2026-01-05"), "Begining": pd.Timestamp("2026-01-12"),
+            "First User Meeting/Shared Data": pd.Timestamp("2026-01-05"),
+            "Final Report Sent": None, "Closing Day": None, "Hours in Timesheet": 5,
+            "Number of Meetings": 1, "Number of Reports": 1}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "blank_tag.xlsx"
+        pd.DataFrame([{"Project tag": "STAT_001", **base}, {"Project tag": None, **base}]).to_excel(
+            path, sheet_name="Projects", index=False)
+        projects = kd.load_projects(path, "Projects")
+    results.append(check("load_projects: a blank tag is '' and the row is kept",
+                          list(projects["Project tag"]), ["STAT_001", ""]))
+    hours, _ = kd.project_hours_with_source(projects)
+    results.append(check("blank tag: no hours entry", sorted(hours), ["STAT_001"]))
+    attention = kd.project_attention(projects, today=pd.Timestamp("2026-06-01"))
+    results.append(check("blank tag: not flagged for attention",
+                          list(attention["Project tag"]), ["STAT_001"]))
+    lead = kd.lead_time_table(projects, period_end=pd.Timestamp("2026-10-15"))
+    results.append(check("blank tag: not in the turnaround table",
+                          list(lead["Project tag"]), ["STAT_001"]))
+    cov = kd.lead_time_coverage(projects, lead, kd.lead_time_summary(lead))
+    results.append(check("blank tag: coverage counts add up",
+                          (cov["total"], cov["charted"] + cov["consulting"] + cov["undated"]),
+                          (1, 1)))
+    every = pd.Series(True, index=projects.index)
+    bubble = kc.fig_project_complexity(projects).data[0]
+    results.append(check("blank tag: the bubble chart labels it (no tag)",
+                          sorted(bubble.text), ["(no tag)", "STAT_001"]))
+    results.append(check("blank tag: the received/finished hover labels it (no tag)",
+                          "• (no tag) — d" in kc._project_bullets(projects, every), True))
+    return results
+
+
+def test_saved_grids_do_not_reapply_edits():
+    """A save that reorders a grid's rows gives it a new key, so the edit just saved isn't
+    applied again to whichever row now sits in its place."""
+    results = []
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1 import AppTest
+    today = pd.Timestamp.now().normalize()
+    label = str(today.year)
+    with _Sandbox() as sb:
+        k = _tracker_and_planner_sandbox(sb)
+        with pd.ExcelWriter(k.DATA_DIR / f"KPI_{label}.xlsx") as writer:
+            pd.DataFrame([{
+                "Project tag": "STAT_001", "Project Trigger": "User Request",
+                "Short Description": "d", "Register Project": today, "Begining": today,
+                "First User Meeting/Shared Data": today, "Final Report Sent": None,
+                "Closing Day": None, "Hours in Timesheet": 5, "Number of Meetings": 1,
+                "Number of Reports": 1,
+            }]).to_excel(writer, sheet_name=f"{label}_CALENDAR", index=False)
+            pd.DataFrame({"Grupo": [], "Meeting Outputs": []}).to_excel(
+                writer, sheet_name=f"{label}_CALENDAR_meetings", index=False)
+        period = k.discover_periods()[0]["label"]
+
+        def page(name):
+            return AppTest.from_file(str(sb.dashboard / "KPI_Report.py"),
+                                     default_timeout=60).switch_page(f"pages/{name}")
+
+        def save_twice(at, find, button, edits):
+            """Save `edits` the way the browser sends them, then send them again under the same
+            widget id and save again. Returns whether the grid was renewed."""
+            old = next(e for e in at.dataframe if find in e.proto.id).proto.id
+            for _ in range(2):
+                next(b for b in at.button if b.label == button).click()
+                states = at._tree.get_widget_states()
+                for state in [s for s in states.widgets if s.id == old]:
+                    states.widgets.remove(state)
+                states.widgets.append(WidgetState(id=old, string_value=json.dumps(
+                    {"edited_rows": edits, "added_rows": [], "deleted_rows": []})))
+                at._run(states)
+            return next(e for e in at.dataframe if find in e.proto.id).proto.id != old
+
+        course = {"kind": "Course attended", "where": "x"}
+        k.save_cv_outputs({period: [{**course, "title": t, "date": d} for t, d in (
+            ("Newest", "2026-12-01"), ("Middle", "2026-11-01"), ("Oldest", "2026-10-20"))]})
+        at = page("6_Publications_Courses.py").run()
+        renewed = save_twice(at, "outputs_courses", "💾 Save courses & training",
+                             {"2": {"date": "2026-12-20"}})
+        results.append(check("Publications & Courses: a re-dated course doesn't re-date another",
+                              (len(at.exception), renewed,
+                               {e["title"]: e["date"] for e in k.load_cv_outputs()[period]}),
+                              (0, True, {"Newest": "2026-12-01", "Middle": "2026-11-01",
+                                         "Oldest": "2026-12-20"})))
+
+        week = k.week_start_of(today)
+        k.save_timelog(pd.DataFrame([
+            k.new_timelog_row(week, "STAT_001", "Projects", task, hrs, 0)
+            for task, hrs in (("a", 1), ("b", 2), ("zero", 0))]))
+        at = page("0_Overview.py").run()
+        tiles = {m.label: m.value for m in at.metric[:4]}
+        results.append(check("Overview: a log of whole hours loads, and a 0h row is not an entry",
+                              (len(at.exception), tiles["Entries"]), (0, "2")))
+        at.selectbox(key="week_sort_col").set_value("Hrs").run()
+        renewed = save_twice(at, "editor_", "💾 Save changes to track_time.csv",
+                             {"1": {"Hrs": 9}})
+        log = k.load_timelog()[0]
+        results.append(check("Overview: a sorted week's edit stays on its own row",
+                              (len(at.exception), renewed,
+                               dict(zip(log["Major task name (chart)"], log["Hrs"]))),
+                              (0, True, {"a": 9, "b": 2, "zero": 0})))
+
+        # Pins the project list doesn't offer: only custom_tags.json knew them, and it broke.
+        k.add_custom_tags(projects=["ONLY_CUSTOM"])
+        k.save_tracker_prefs(pinned_projects=["STAT_001", "ONLY_CUSTOM"], hide_finished=True)
+        k.CUSTOM_TAGS_PATH.write_bytes(b"{")
+        at = page("8_Time_Tracker.py").run()
+        at.checkbox(key="tt_hide_finished").set_value(False).run()
+        results.append(check("Time Tracker: a pin survives while its tag list can't be read",
+                              (len(at.exception), k.load_tracker_prefs()),
+                              (0, {"pinned_projects": ["STAT_001", "ONLY_CUSTOM"],
+                                   "hide_finished": False})))
+    return results
+
+
+def test_planner_blank_end():
+    """None, "" and NaT all mean "no end" to both planner writers."""
+    results = []
+    start = pd.Timestamp("2026-03-02 09:30")
+    empty = pd.DataFrame(columns=kd.PLANNER_BLOCK_COLS)
+    for name, blank in (("None", None), ("empty text", ""), ("NaT", pd.NaT)):
+        added = kd.add_planner_block(empty, start, blank, id="a").iloc[0]
+        results.append(check(f"add_planner_block: end={name} makes an untimed block",
+                              (bool(added["all_day"]), added["start"], added["end"]),
+                              (True, "2026-03-02T00:00:00", "")))
+        blocks = kd.add_planner_block(empty, start, None, id="a")
+        updated = kd.update_planner_block(blocks, "a", start=blank, end=blank).iloc[0]
+        results.append(check(f"update_planner_block: {name} blanks the stamps, stays untimed",
+                              (bool(updated["all_day"]), updated["start"], updated["end"]),
+                              (True, "", "")))
     return results
 
 
@@ -5253,8 +6859,15 @@ def main():
     all_results += test_category_share_trend()
     all_results += test_specials_started_by_period()
     all_results += test_lead_time_coverage()
+    all_results += test_zero_hour_rows_are_not_activity()
     all_results += test_apply_week_edits()
+    all_results += test_accepted_push_rows()
     all_results += test_timelog_push_preview()
+    all_results += test_push_send_default()
+    all_results += test_push_record()
+    all_results += test_push_status()
+    all_results += test_unsent_weeks()
+    all_results += test_push_blank_cells_round_trip()
     all_results += test_pack_lanes()
     all_results += test_gap_weeks()
     all_results += test_split_and_format_hm()
@@ -5306,6 +6919,7 @@ def main():
     all_results += test_normalize_task_keys()
     all_results += test_task_store_and_excel_mirror()
     all_results += test_rename_project_tasks()
+    all_results += test_json_stores_refuse_an_unreadable_file()
     all_results += test_task_date_helpers()
     all_results += test_task_schedule_cutoffs()
     all_results += test_predicted_end_fallback_order()
@@ -5315,13 +6929,26 @@ def main():
     all_results += test_grid_name_problem()
     all_results += test_name_taken_and_open_project_tasks()
     all_results += test_rename_development()
+    all_results += test_pages_with_an_unreadable_store()
+    all_results += test_cache_keeps_no_failed_read()
+    all_results += test_data_health_page()
     all_results += test_special_projects_page()
     all_results += test_tools_page()
     all_results += test_time_tracker_delete()
+    all_results += test_time_tracker_panel_keeps_seconds()
+    all_results += test_time_tracker_panel_follows_the_entry()
+    all_results += test_time_tracker_tick_column_counts_the_running_timer()
+    all_results += test_time_tracker_grid_guards()
+    all_results += test_time_tracker_saves_keep_what_they_should()
+    all_results += test_time_tracker_panel_adds_a_backdated_entry()
+    all_results += test_time_tracker_panel_opens_empty()
     all_results += test_planner_delete()
     all_results += test_reuse_count_and_repeat_development()
     all_results += test_load_goals_migrations()
     all_results += test_stored_stamps_not_in_iso()
+    all_results += test_blank_project_tag()
+    all_results += test_saved_grids_do_not_reapply_edits()
+    all_results += test_planner_blank_end()
     all_results += test_collaboration_level_by_name()
     all_results += test_fig_goals_at_a_glance()
     all_results += test_fig_task_timeline()

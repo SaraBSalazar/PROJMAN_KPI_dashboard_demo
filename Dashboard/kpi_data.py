@@ -8,6 +8,7 @@ functions directly, which is what makes "edit a file and rerun" still work: any 
 the file's mtime, which changes the cache key, which transparently reloads.
 """
 
+import hashlib
 import json
 import math
 import re
@@ -285,6 +286,12 @@ def format_week_label(start, end):
     return f"{start.strftime('%b')} {start.day}-{end.day}"
 
 
+def save_timelog(raw_df):
+    """Write track_time.csv back in the format load_timelog reads. A locked file raises
+    PermissionError, which each caller reports in its own words."""
+    raw_df.to_csv(TIMELOG_PATH, sep=";", index=False, encoding="utf-8-sig")
+
+
 def load_timelog(dark=False):
     """Read track_time.csv and return (df, category_order, category_colors, task_category,
     raw_df). `raw_df` keeps the original columns/row order so edits can be written back
@@ -461,11 +468,15 @@ def _fill_blank_formula_cells(xlsx_path, sheet_name, df, columns):
     return df
 
 
+NO_TAG_LABEL = "(no tag)"  # what a chart shows for a blank tag; never stored in the data
+
+
 def load_projects(xlsx_path, sheet_name):
     """The 20-ish-row project tracker for one reporting-period sheet."""
     projects = pd.read_excel(xlsx_path, sheet_name=sheet_name, header=0, nrows=20, engine="openpyxl")
     projects = projects.replace("AI Agent", "AI Skills")
-    projects["Project tag"] = projects["Project tag"].astype(str).str.strip()
+    # A blank tag is "", never the text "nan": every per-project view skips "" and keeps the row.
+    projects["Project tag"] = projects["Project tag"].fillna("").astype(str).str.strip()
 
     for col in DATE_COLS:
         if col in projects.columns:
@@ -533,6 +544,37 @@ def finished_projects(project_lookup):
     return {tag for tag, info in (project_lookup or {}).items() if info.get("finished")}
 
 
+# --- JSON stores: a file that can't be read must not look like an empty one -----------------
+def read_json_store(path):
+    """The dict in a JSON store, {} when the file doesn't exist yet. Anything else that stops
+    it being read (locked, not valid JSON, not an object) is an OSError: a caller that took it
+    for empty would write that emptiness back over the file on its next save."""
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except ValueError as exc:
+        raise OSError(f"{path.name} is not valid JSON ({exc})") from exc
+    if not isinstance(data, dict):
+        raise OSError(f"{path.name} does not hold a JSON object")
+    return data
+
+
+def write_json_store(path, data):
+    """Rewritten whole through a temp file, so an interrupted write leaves the old one intact."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)
+
+
+def content_sig(rows):
+    """A short signature of a table's rows (DataFrame or list of dicts), for the end of a
+    st.data_editor key. The editor stores edits by row position, so under a constant key a save
+    that reorders the rows leaves the old edits sitting on other rows."""
+    text = rows.to_csv() if isinstance(rows, pd.DataFrame) else json.dumps(rows, default=str)
+    return hashlib.md5(text.encode("utf-8")).hexdigest()[:12]
+
+
 # --- Which projects sit at the top of a dropdown ------------------------------------------
 # Small enough to live beside custom_tags.json, but deliberately NOT inside it: every caller
 # of add_custom_tags rewrites that file from load_custom_tags()'s output, which only carries
@@ -542,19 +584,15 @@ TRACKER_PREFS_PATH = DATA_DIR / "tracker_prefs.json"
 
 
 def load_tracker_prefs():
-    """{"pinned_projects": [...], "hide_finished": bool}. A missing or unreadable file is
-    "no preferences yet", never an error -- this only reorders a list."""
-    prefs = {"pinned_projects": [], "hide_finished": True}
-    try:
-        data = json.loads(TRACKER_PREFS_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        return prefs
-    if isinstance(data, dict):
-        pinned = data.get("pinned_projects")
-        if isinstance(pinned, list):
-            prefs["pinned_projects"] = [str(v).strip() for v in pinned if str(v).strip()]
-        prefs["hide_finished"] = bool(data.get("hide_finished", True))
-    return prefs
+    """{"pinned_projects": [...], "hide_finished": bool}, the defaults when there is no file
+    yet. OSError if it is there but unreadable (read_json_store): the Time Tracker saves
+    whatever its pin controls show, so defaults shown by mistake would replace the real pins."""
+    data = read_json_store(TRACKER_PREFS_PATH)
+    pinned = data.get("pinned_projects")
+    if not isinstance(pinned, list):
+        pinned = []
+    return {"pinned_projects": [str(v).strip() for v in pinned if str(v).strip()],
+            "hide_finished": bool(data.get("hide_finished", True))}
 
 
 def save_tracker_prefs(pinned_projects=None, hide_finished=None):
@@ -563,8 +601,7 @@ def save_tracker_prefs(pinned_projects=None, hide_finished=None):
         prefs["pinned_projects"] = [str(v).strip() for v in pinned_projects if str(v).strip()]
     if hide_finished is not None:
         prefs["hide_finished"] = bool(hide_finished)
-    TRACKER_PREFS_PATH.write_text(json.dumps(prefs, indent=2, ensure_ascii=False),
-                                  encoding="utf-8")
+    write_json_store(TRACKER_PREFS_PATH, prefs)
     return prefs
 
 
@@ -721,7 +758,7 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
 # The Project / Category / Major task columns hold one tag each, but the grid renders them
 # as MultiselectColumn -- the only st.column_config type that takes accept_new_options, and
 # so the only one a brand-new tag can be typed into (SelectboxColumn still has no such
-# parameter as of Streamlit 1.67). These convert between the stored text and the one-item
+# parameter as of Streamlit 1.68.0). These convert between the stored text and the one-item
 # lists the multiselect cells want.
 def tag_to_cell(value):
     """Stored tag text -> the list a multiselect cell expects ([] when blank)."""
@@ -803,14 +840,9 @@ _TAG_KINDS = ("projects", "categories", "major_tasks", "tools", "special_project
 def load_custom_tags():
     """User-added dropdown tags that aren't (yet) used in any saved row, so they survive
     app restarts: {"projects": [...], "categories": [...], "major_tasks": [...],
-    "tools": [...], "special_projects": [...]}."""
-    empty = {k: [] for k in _TAG_KINDS}
-    if not CUSTOM_TAGS_PATH.exists():
-        return empty
-    try:
-        data = json.loads(CUSTOM_TAGS_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return empty
+    "tools": [...], "special_projects": [...]}.
+    OSError if the file is there but unreadable (read_json_store)."""
+    data = read_json_store(CUSTOM_TAGS_PATH)
     return {k: [str(v) for v in data.get(k, [])] for k in _TAG_KINDS}
 
 
@@ -827,8 +859,14 @@ def add_custom_tags(projects=(), categories=(), major_tasks=(), tools=(), specia
                 tags[kind].append(v)
                 added.append(v)
     if added:
-        CUSTOM_TAGS_PATH.write_text(json.dumps(tags, indent=2, ensure_ascii=False), encoding="utf-8")
+        write_json_store(CUSTOM_TAGS_PATH, tags)
     return added
+
+
+def worked_rows(df):
+    """The time-log rows with hours in them. A send leaves a 0h row behind when time is refiled
+    under other tags, and that is not a project touched, an entry or a week with entries."""
+    return df[df["Hours (exact)"] > 0]
 
 
 def filter_to_period(df, period):
@@ -931,13 +969,9 @@ def _normalize_task_keys(all_tasks):
 
 def load_project_tasks():
     """Per-project completion checklists, keyed by (stripped) project name. Lives in its own
-    JSON file (not the Excel) since it's dashboard-only state, not part of the ratings data."""
-    if not TASKS_PATH.exists():
-        return {}
-    try:
-        return _normalize_task_keys(json.loads(TASKS_PATH.read_text(encoding="utf-8")))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    JSON file (not the Excel) since it's dashboard-only state, not part of the ratings data.
+    OSError if the file is there but unreadable (read_json_store)."""
+    return _normalize_task_keys(read_json_store(TASKS_PATH))
 
 
 # How far the Excel mirror may trail the JSON while you're editing. Rewriting a workbook
@@ -973,7 +1007,7 @@ def save_project_tasks(all_tasks):
     couldn't be written (file open in Excel / locked by OneDrive) -- the JSON save still
     succeeded, so task edits are never lost to a lock."""
     all_tasks = _normalize_task_keys(all_tasks)
-    TASKS_PATH.write_text(json.dumps(all_tasks, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_store(TASKS_PATH, all_tasks)
     return sync_tasks_excel(all_tasks, max_lag=TASKS_MIRROR_MAX_LAG)
 
 
@@ -2837,10 +2871,7 @@ def load_beyond_projects():
     if not BEYOND_PATH.exists():
         save_beyond_projects(dict(_BEYOND_SEED))
         return dict(_BEYOND_SEED)
-    try:
-        return json.loads(BEYOND_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return read_json_store(BEYOND_PATH)
 
 
 def export_beyond_to_excel(all_cards):
@@ -2864,7 +2895,7 @@ def save_beyond_projects(all_cards):
     """Write the JSON source of truth, then mirror to Excel. Returns a warning string if
     the Excel mirror couldn't be written (file open in Excel / locked by OneDrive) -- the
     JSON save still succeeded, so edits are never lost to a lock."""
-    BEYOND_PATH.write_text(json.dumps(all_cards, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_store(BEYOND_PATH, all_cards)
     try:
         export_beyond_to_excel(all_cards)
     except PermissionError:
@@ -2901,10 +2932,7 @@ def load_publications():
     if not PUBLICATIONS_PATH.exists():
         save_publications(dict(_PUBLICATIONS_SEED))
         return dict(_PUBLICATIONS_SEED)
-    try:
-        return json.loads(PUBLICATIONS_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return read_json_store(PUBLICATIONS_PATH)
 
 
 def export_publications_to_excel(all_pubs):
@@ -2929,7 +2957,7 @@ def save_publications(all_pubs):
     """Write the JSON source of truth, then mirror to Excel. Returns a warning string if
     the Excel mirror couldn't be written (file open in Excel / locked by OneDrive) -- the
     JSON save still succeeded, so edits are never lost to a lock."""
-    PUBLICATIONS_PATH.write_text(json.dumps(all_pubs, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_store(PUBLICATIONS_PATH, all_pubs)
     try:
         export_publications_to_excel(all_pubs)
     except PermissionError:
@@ -2973,13 +3001,9 @@ CV_SECTIONS = {
 
 def load_cv():
     """The CV content store. Always returns every section key (an absent one as an empty
-    list), so callers never have to guard."""
-    cv = {}
-    if CV_PATH.exists():
-        try:
-            cv = json.loads(CV_PATH.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            cv = {}
+    list), so callers never have to guard. OSError if the file is there but unreadable
+    (read_json_store)."""
+    cv = read_json_store(CV_PATH)
     cv.setdefault("meta", {})
     for section in CV_SECTIONS:
         cv.setdefault(section, [])
@@ -3031,7 +3055,7 @@ def save_cv(cv, stamp_today=True):
     still succeeded, so an edit is never lost to a lock."""
     if stamp_today:
         cv.setdefault("meta", {})["Updated"] = pd.Timestamp.now().strftime("%Y-%m-%d")
-    CV_PATH.write_text(json.dumps(cv, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_store(CV_PATH, cv)
     try:
         export_cv_to_excel(cv)
     except PermissionError:
@@ -3136,12 +3160,7 @@ CV_OUTPUT_FIELDS = ["kind", "title", "where", "date", "length", "financing", "de
 
 
 def load_cv_outputs():
-    if not CV_OUTPUTS_PATH.exists():
-        return {}
-    try:
-        return json.loads(CV_OUTPUTS_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    return read_json_store(CV_OUTPUTS_PATH)
 
 
 def export_cv_outputs_to_excel(all_outputs):
@@ -3163,7 +3182,7 @@ def export_cv_outputs_to_excel(all_outputs):
 def save_cv_outputs(all_outputs):
     """Write the JSON source of truth, then mirror to Excel. Same lock-tolerant contract as
     save_publications: a warning string back, never a lost edit."""
-    CV_OUTPUTS_PATH.write_text(json.dumps(all_outputs, indent=2, ensure_ascii=False), encoding="utf-8")
+    write_json_store(CV_OUTPUTS_PATH, all_outputs)
     try:
         export_cv_outputs_to_excel(all_outputs)
     except PermissionError:
@@ -3970,7 +3989,8 @@ def project_attention(projects, df_period=None, quiet_days=ATTENTION_QUIET_DAYS,
 
     last_activity = {}
     if df_period is not None and len(df_period) and "_week_end" in df_period.columns:
-        last_activity = df_period.groupby("Project")["_week_end"].max().to_dict()
+        worked = df_period[df_period["Hours (exact)"] > 0]
+        last_activity = worked.groupby("Project")["_week_end"].max().to_dict()
 
     rows = []
     for _, p in projects.iterrows():
@@ -4025,11 +4045,13 @@ def project_activity(df_period):
     `first` is the start of the first week with logged hours, `last_end` the end of the last
     one, `n_active` the number of distinct weeks with hours, and `gaps` the pauses — runs of
     >= PAUSE_MIN_WEEKS consecutive empty weeks strictly between two active weeks, each as
-    {"start": ts, "end": ts, "weeks": int} (end = last day of the empty run)."""
+    {"start": ts, "end": ts, "weeks": int} (end = last day of the empty run). A 0h row (what
+    a send leaves when a row's time is refiled) is not activity."""
     activity = {}
     if df_period is None or not len(df_period):
         return activity
-    for project, weeks in df_period.groupby("Project")["_week_sort"].unique().items():
+    worked = df_period[df_period["Hours (exact)"] > 0]
+    for project, weeks in worked.groupby("Project")["_week_sort"].unique().items():
         weeks = sorted(pd.Timestamp(w) for w in weeks)
         gaps = []
         for prev, nxt in zip(weeks, weeks[1:]):
@@ -4287,13 +4309,9 @@ def load_pause_notes():
     reads the two older formats so nothing written under
     them is lost: the plain-string format from before "forgive" existed (note only), and
     the single-"forgive" format from before it split in two (that one value, applied to
-    both -- the combination that reproduced the old behavior exactly)."""
-    if not PAUSE_NOTES_PATH.exists():
-        return {}
-    try:
-        data = json.loads(PAUSE_NOTES_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    both -- the combination that reproduced the old behavior exactly). OSError if the file
+    is there but unreadable (read_json_store)."""
+    data = read_json_store(PAUSE_NOTES_PATH)
 
     def normalize(entry):
         if isinstance(entry, str):
@@ -4325,8 +4343,7 @@ def save_pause_notes(notes):
                              "forgive_total": forgive_total}
         if kept:
             cleaned[proj] = kept
-    PAUSE_NOTES_PATH.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False),
-                                encoding="utf-8")
+    write_json_store(PAUSE_NOTES_PATH, cleaned)
 
 
 # --- Contact log: every time an update/message was sent to the user -- independent of hours
@@ -4339,16 +4356,10 @@ CONTACT_LOG_PATH = DATA_DIR / "project_contact_log.json"
 
 
 def load_contact_log():
-    """{project: [{"date": iso string, "note": str}, ...]}, oldest entry first. Tolerant of a
-    missing/corrupt file, same as load_pause_notes."""
-    if not CONTACT_LOG_PATH.exists():
-        return {}
-    try:
-        data = json.loads(CONTACT_LOG_PATH.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
+    """{project: [{"date": iso string, "note": str}, ...]}, oldest entry first. {} if there
+    is no file yet, OSError if it is there but unreadable, same as load_pause_notes."""
     out = {}
-    for proj, entries in (data or {}).items():
+    for proj, entries in read_json_store(CONTACT_LOG_PATH).items():
         cleaned = [{"date": str(e.get("date", "")), "note": str(e.get("note", "")).strip()}
                    for e in (entries or []) if e.get("date")]
         if cleaned:
@@ -4379,8 +4390,7 @@ def save_contact_log(log):
     """Persist the contact log, dropping a project once it has no entries left. Callers
     should guard with PermissionError like every other save."""
     cleaned = {proj: entries for proj, entries in log.items() if entries}
-    CONTACT_LOG_PATH.write_text(json.dumps(cleaned, indent=2, ensure_ascii=False),
-                                encoding="utf-8")
+    write_json_store(CONTACT_LOG_PATH, cleaned)
 
 
 def lead_time_summary(lead_df):
@@ -4937,7 +4947,9 @@ def entry_segments(entries, week_start, now=None):
 
     The still-running entry is drawn up to `now`, so the calendar shows what is happening
     right now. Pass `now=None` to leave it out entirely -- which is what the push does: time
-    that has not stopped yet is not time you can report.
+    that has not stopped yet is not time you can report. A running entry with no extent yet
+    (`now` at or before its start) still gets one segment, zero minutes and zero hours long,
+    so drawn_minutes can give it a visible height the moment the timer starts.
 
     Returns a frame with every TIME_ENTRY_COL plus `day` (0 = Monday), `start_min`/`end_min`
     (minutes from that day's midnight), `hours`, `running`, and the `lane`/`lanes` that
@@ -4972,6 +4984,10 @@ def entry_segments(entries, week_start, now=None):
     # the `now is None` branch above is harmless here too -- `keep` already carries that row as
     # False regardless of what this test computes for it.
     keep &= ~((effective_end <= week_start) | (start_all >= week_end))
+    # A timer started this instant has effective_end == start. The test above would drop one
+    # started on the stroke of Monday 00:00, so it is added back by its start alone.
+    just_started = running_all & (effective_end == start_all)
+    keep |= just_started & (start_all >= week_start) & (start_all < week_end)
 
     # Iterated by POSITION, not by index label: the frame this is handed normally carries a
     # unique RangeIndex, but entries.loc[label] on a duplicated index returns a frame rather
@@ -4988,20 +5004,27 @@ def entry_segments(entries, week_start, now=None):
         running = bool(running_vals[pos])
         seg_start, seg_end = max(start, week_start), min(end, week_end)
 
+        spans = []
         day = seg_start.normalize()
         while day < seg_end:
             nxt = day + pd.Timedelta(1, "D")
             a, b = max(seg_start, day), min(seg_end, nxt)
             if b > a:
-                rows.append({
-                    **{c: e.get(c, "") for c in TIME_ENTRY_COLS},
-                    "day": int((day - week_start).days),
-                    "start_min": (a - day).total_seconds() / 60,
-                    "end_min": (b - day).total_seconds() / 60,
-                    "hours": (b - a).total_seconds() / 3600,
-                    "running": running,
-                })
+                spans.append((a, b))
             day = nxt
+        if running and end == start:  # just started -- see the docstring
+            spans = [(start, start)]
+
+        for a, b in spans:
+            day = a.normalize()
+            rows.append({
+                **{c: e.get(c, "") for c in TIME_ENTRY_COLS},
+                "day": int((day - week_start).days),
+                "start_min": (a - day).total_seconds() / 60,
+                "end_min": (b - day).total_seconds() / 60,
+                "hours": (b - a).total_seconds() / 3600,
+                "running": running,
+            })
 
     segments = pd.DataFrame(rows, columns=cols)
     return pack_lanes(segments)
@@ -5184,10 +5207,63 @@ def tracker_breakdown(segments, level1, level2=None):
 
 
 def _key_text(value):
-    return str(value or "").strip()
+    """A cell or tag as matchable text, blank when empty. NaN (a blank CSV cell) has to be
+    tested for: it is truthy, so `value or ""` keeps it and str() makes it "nan"."""
+    return "" if pd.isna(value) else str(value or "").strip()
 
 
-def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
+# The tracked time behind each time-log row as of its last send, and the figure the log held
+# for it. track_time.csv holds the reported figure, which may have been corrected by hand; only
+# this tells a correction apart from time tracked since. Created on the first send or agreement.
+PUSH_RECORD_PATH = DATA_DIR / "time_log_sent.json"
+
+
+def _push_key(values):
+    """The five tags as one matching key, a renamed major task under its current name."""
+    key = [_key_text(v) for v in values]
+    i = ROLLUP_KEYS.index("major_task")
+    key[i] = MAJOR_TASK_RENAMES.get(key[i], key[i])
+    return tuple(key)
+
+
+def _week_record(data, week):
+    """One week's rows, keyed. A row that doesn't fit is an OSError like any unreadable store:
+    skipped, it would be dropped from the file by the next save."""
+    try:
+        return {_push_key(row.get(k) for k in ROLLUP_KEYS): (
+                    int(row["tracked_min"]),
+                    None if row.get("logged_min") is None else int(row["logged_min"]))
+                for row in data.get(week, [])}
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise OSError(f"{PUSH_RECORD_PATH.name} has a row that can't be read in the week of "
+                      f"{week} ({type(exc).__name__}: {exc})") from exc
+
+
+def load_push_record(week_start):
+    """{five-tag key: (tracked minutes, log minutes) at the last send} for one week. The log
+    figure is None for a row recorded before it was kept. Raises OSError if the file is there
+    but can't be read."""
+    return _week_record(read_json_store(PUSH_RECORD_PATH), str(pd.Timestamp(week_start).date()))
+
+
+def save_push_record(week_start, proposals):
+    """Record each proposal's tracked time as accounted for by the log figure in its `hrs` /
+    `min`. Writes only when something changes; raises OSError if the file can't be read or
+    written."""
+    week = str(pd.Timestamp(week_start).date())
+    data = read_json_store(PUSH_RECORD_PATH)
+    record = _week_record(data, week)
+    updates = {_push_key(p[k] for k in ROLLUP_KEYS): (p["tracked_min"], p["hrs"] * 60 + p["min"])
+               for p in proposals if p["status"] != "duplicate"}
+    if all(record.get(key) == minutes for key, minutes in updates.items()):
+        return
+    record.update(updates)
+    data[week] = [{**dict(zip(ROLLUP_KEYS, key)), "tracked_min": tracked, "logged_min": logged}
+                  for key, (tracked, logged) in record.items()]
+    write_json_store(PUSH_RECORD_PATH, data)
+
+
+def timelog_push_preview(timelog_df, timelog_raw, segments, week_start, sent=None):
     """What pushing this tracker week into track_time.csv would do, row by row.
 
     The week's blocks are folded into one proposed row per
@@ -5197,19 +5273,37 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
     renamed major task ("AI Agent" -> "AI Skills") still matches the tracker's current name;
     writing targets `timelog_raw`, which is the frame that goes back to disk.
 
-    Each returned dict carries the three key fields, `hours` / `hrs` / `min`, `descriptions`
+    `sent` is that week's load_push_record: what each row had been tracked at, and what the
+    log held for it, when last sent.
+
+    Each returned dict carries the five key fields, `hours` (tracked), `hrs` / `min` (what
+    ticking the row would write), `tracked_min`, `sent_min` (None without a record), `days` (hours
+    per weekday, from the same splitter the Breakdown tab uses), `descriptions`
     (what was typed against those blocks), `current_hours` / `current_timesheet` /
     `current_notes` (what the log holds now -- None/"" when nothing matches, so a push can
     offer back the Timesheet flag and the note that are already there instead of resetting
-    them), `row_index` (the raw_df label to overwrite, None for a new row) and `status`:
+    them), `logged_hours` (every matching row summed, duplicates included), `row_index` (the
+    raw_df label to overwrite, None for a new row), `send` (whether the row starts ticked)
+    and `status`:
       "new"       -- nothing in the log for this combination yet
-      "changed"   -- the log has it, with different hours
-      "same"      -- the log already agrees, to the minute
+      "changed"   -- the log has it, and a send would write different hours
+      "same"      -- nothing to write: the log agrees with the tracker, or holds a correction
+                     and nothing has been tracked or removed since the send
+      "removed"   -- sent before, no longer in the log (deleted or retagged there), and
+                     nothing tracked since
       "duplicate" -- the week holds more than one row for this combination, so there is no
                      single row to update. Left for you to merge in the Week editor rather
                      than guessed at.
+    With a record, a row writes the log's figure plus the change in tracked time since the
+    send (never below zero), so a hand correction survives and the row can start ticked. The
+    exception is a log figure that changed since the send and now equals the tracked total:
+    that is the new time typed in by hand, so there is nothing to add. A
+    sent row whose tracked time is all gone is still proposed, lowered by what was sent.
+    Without a record, hours that differ may be a correction as easily as new time, so a
+    "changed" row then offers the tracked figure and starts unticked. A filed "new" row
+    starts ticked; an unfiled one never does.
     A still-running entry is excluded: time that has not stopped yet is not time you can
-    report. Rows the log has and the tracker doesn't are never touched or reported either --
+    report. Rows the log has and the tracker never sent are not touched or reported either --
     time typed straight into the Week editor is just as real as time that went through a
     stopwatch, and the push is not a mirror."""
     week_start = pd.Timestamp(week_start).normalize()
@@ -5221,53 +5315,192 @@ def timelog_push_preview(timelog_df, timelog_raw, segments, week_start):
             key = tuple(_key_text(timelog_df.loc[idx, col]) for col in TRACKER_TO_PARSED.values())
             existing.setdefault(key, []).append(idx)
 
-    proposals = []
+    sent = sent or {}
+    groups = {}
     if len(finished):
-        grouped = finished.groupby([finished[k].map(_key_text) for k in ROLLUP_KEYS], sort=False)
-        for key, rows in grouped:
-            key = tuple(key) if isinstance(key, tuple) else (key,)
-            hours = float(rows["hours"].sum())
-            hrs, mins = split_hm(hours)
-            matches = existing.get(key, [])
-            timesheet, notes = "", ""
-            if len(matches) > 1:
-                status, row_index, current = "duplicate", None, None
-            elif matches:
-                row_index = matches[0]
-                current = pd.to_numeric(timelog_df.loc[row_index, "Hours (exact)"], errors="coerce")
-                current = 0.0 if pd.isna(current) else float(current)
-                status = "same" if split_hm(current) == (hrs, mins) else "changed"
-                # Not _key_text: a blank Timesheet cell round-trips through read_csv as NaN
-                # (a float, not an empty string), and _key_text's own `value or ""` treats
-                # NaN as truthy (bool(float("nan")) is True) and stringifies it to the
-                # literal text "nan" -- which would then get offered back as a real Timesheet
-                # value and, if left unticked, written onto the cell as the word "nan".
-                raw_timesheet = timelog_raw.loc[row_index, "Timesheet updated"]
-                timesheet = "" if pd.isna(raw_timesheet) else str(raw_timesheet).strip()
-                notes = _key_text(timelog_raw.loc[row_index, "Notes"])
-            else:
-                status, row_index, current = "new", None, None
-            descriptions = [d for d in dict.fromkeys(rows["description"].map(_key_text)) if d]
-            fields = dict(zip(ROLLUP_KEYS, key))
-            proposals.append({
-                **fields,
-                "hours": hours, "hrs": hrs, "min": mins,
-                # Which days these hours came off, split by the breakdown's own function.
-                # A row proposed for the time log is only checkable if you can see where it
-                # came from, and "where" for a weekly row means which days.
-                "days": day_row(rows),
-                "descriptions": descriptions, "current_hours": current,
-                "current_timesheet": timesheet, "current_notes": notes,
-                "row_index": row_index, "status": status,
-                # The Week editor holds back a new row with a blank Category or Major task
-                # (apply_week_edits), because every chart that colours by category assumes
-                # neither is ever blank. The push has to respect the same rule, so it marks
-                # such a proposal rather than writing a half-filled row by the back door.
-                # It is a flag, not a refusal: the caller can still send one deliberately.
-                "unfiled": not all(fields[k] for k in ("project", "category", "major_task")),
-            })
-    proposals.sort(key=lambda p: (p["status"] == "same", -p["hours"]))
+        tags = [finished[k].map(_key_text) for k in ROLLUP_KEYS]
+        major = ROLLUP_KEYS.index("major_task")
+        tags[major] = tags[major].replace(MAJOR_TASK_RENAMES)
+        groups = {tuple(key): rows for key, rows in finished.groupby(tags, sort=False)}
+    # Sent before, with no tracked time left: deleted, or filed under other tags since.
+    for key, (minutes, _) in sent.items():
+        if minutes and key not in groups and key in existing:
+            groups[key] = None
+
+    proposals = []
+    for key, rows in groups.items():
+        hours = 0.0 if rows is None else float(rows["hours"].sum())
+        hrs, mins = split_hm(hours)
+        tracked = value = hrs * 60 + mins
+        last, last_logged = sent.get(key, (None, None))
+        matches = existing.get(key, [])
+        timesheet, notes = "", ""
+        row_index, current = None, None
+        if len(matches) > 1:
+            status = "duplicate"
+        elif matches:
+            row_index = matches[0]
+            current = pd.to_numeric(timelog_df.loc[row_index, "Hours (exact)"], errors="coerce")
+            current = 0.0 if pd.isna(current) else float(current)
+            logged_hrs, logged_mins = split_hm(current)
+            logged = logged_hrs * 60 + logged_mins
+            typed_in = logged == tracked and logged != last_logged
+            if last is not None and not typed_in:
+                value = max(0, logged + tracked - last)
+            status = "same" if value == logged else "changed"
+            timesheet = _key_text(timelog_raw.loc[row_index, "Timesheet updated"])
+            notes = _key_text(timelog_raw.loc[row_index, "Notes"])
+        elif last is None:
+            status = "new"
+        elif tracked > last:
+            status, value = "new", tracked - last
+        else:
+            status = "removed"
+        hrs, mins = divmod(value, 60)
+        descriptions = [] if rows is None else [
+            d for d in dict.fromkeys(rows["description"].map(_key_text)) if d]
+        fields = dict(zip(ROLLUP_KEYS, key))
+        unfiled = not all(fields[k] for k in ("project", "category", "major_task"))
+        proposals.append({
+            **fields,
+            "hours": hours, "hrs": hrs, "min": mins,
+            "tracked_min": tracked, "sent_min": last,
+            # Which days these hours came off, split by the breakdown's own function.
+            # A row proposed for the time log is only checkable if you can see where it
+            # came from, and "where" for a weekly row means which days.
+            "days": [0.0] * 7 if rows is None else day_row(rows),
+            "descriptions": descriptions, "current_hours": current,
+            "current_timesheet": timesheet, "current_notes": notes,
+            "logged_hours": float(pd.to_numeric(timelog_df.loc[matches, "Hours (exact)"],
+                                                errors="coerce").sum()) if matches else 0.0,
+            "row_index": row_index, "status": status,
+            # The Week editor holds back a new row with a blank Category or Major task
+            # (apply_week_edits), because every chart that colours by category assumes
+            # neither is ever blank. The push has to respect the same rule, so it marks
+            # such a proposal rather than writing a half-filled row by the back door.
+            # It is a flag, not a refusal: the caller can still send one deliberately.
+            "unfiled": unfiled,
+            "send": not unfiled and (status == "new"
+                                     or (status == "changed" and last is not None)),
+        })
+    proposals.sort(key=lambda p: (p["status"] in ("same", "removed"), -p["hours"]))
     return proposals
+
+
+def agreeing_push_rows(proposals, sent=None):
+    """What to record without a send, given the preview's rows and the `sent` record it used.
+
+    The rows whose log figure accounts for all the tracked time: the two are equal to the
+    minute, or nothing has been tracked since the last send. That is how a correction is noted
+    before more time is tracked on top of it.
+
+    Also the sent rows no longer in the log whose tracked time has dropped since, down to
+    nothing when it was all refiled. Left at the old figure, the record would pass off time
+    tracked later under the same tags as already sent."""
+    rows = [p for p in proposals
+            if p["status"] == "same"
+            and (p["tracked_min"] == p["sent_min"]
+                 or split_hm(p["current_hours"]) == divmod(p["tracked_min"], 60))]
+    rows += [{**p, "hrs": 0, "min": 0} for p in proposals
+             if p["status"] == "removed" and p["tracked_min"] < p["sent_min"]]
+    # The preview proposes every sent row that is still tracked or still logged.
+    proposed = {_push_key(p[k] for k in ROLLUP_KEYS) for p in proposals}
+    rows += [{**dict(zip(ROLLUP_KEYS, key)), "status": "removed", "tracked_min": 0,
+              "hrs": 0, "min": 0}
+             for key, (minutes, _) in (sent or {}).items() if minutes and key not in proposed]
+    return rows
+
+
+def push_status(proposals):
+    """The push panel's one-line summary of `timelog_push_preview`'s rows.
+
+    "To write" counts only the rows that start ticked, so it never promises more than the
+    button does by default. The other outstanding rows are named for what they need.
+    """
+    counts = {"send": 0, "differs": 0, "filing": 0, "dupes": 0}
+    for p in proposals:
+        if p["status"] == "duplicate":
+            counts["dupes"] += 1
+        elif p["status"] in ("same", "removed"):
+            continue
+        elif p["unfiled"]:
+            counts["filing"] += 1
+        else:
+            counts["send" if p["send"] else "differs"] += 1
+    n_send, n_differs, n_filing, n_dupes = counts.values()
+    parts = []
+    if n_send:
+        parts.append(f"{n_send} row(s) to write")
+    if n_differs:
+        parts.append(f"{n_differs} {'differs' if n_differs == 1 else 'differ'} from the log")
+    if n_filing:
+        parts.append(f"{n_filing} {'needs' if n_filing == 1 else 'need'} filing")
+    if n_dupes:
+        parts.append(f"{n_dupes} duplicated in the log")
+    return ", ".join(parts) or "up to date"
+
+
+def unsent_weeks(timelog_df, timelog_raw, entries, today):
+    """Finished weeks holding tracked time the time log does not have, oldest first:
+    [{"week_start", "hours", "status", "duplicates"}], `hours` being what the log is short
+    by, `status` the push panel's own summary of those rows and `duplicates` how many of them a
+    send would skip because the log holds the row twice.
+
+    A row counts when a send (timelog_push_preview, with that week's record) would put more
+    in the log than it holds, so a log rounded up, corrected since its send, or lowered is
+    not backlog. Without a record, a log rounded or corrected down still is. Duplicated rows
+    with a record are short by no more than what was tracked since the send. The week of
+    `today` is left out. An OSError from the record file is the caller's."""
+    stamps = pd.concat([entries["start_dt"], entries["end_dt"]]).dropna()
+    current = week_start_of(today)
+    weeks = []
+    for week_start in sorted({week_start_of(s) for s in stamps}):
+        if week_start >= current:
+            continue
+        proposals = timelog_push_preview(
+            timelog_df, timelog_raw, entry_segments(entries, week_start), week_start,
+            sent=load_push_record(week_start))
+        short, minutes = [], 0
+        for p in proposals:
+            if p["status"] in ("same", "removed"):
+                continue
+            logged_hrs, logged_mins = split_hm(p["logged_hours"])
+            excess = p["hrs"] * 60 + p["min"] - (logged_hrs * 60 + logged_mins)
+            if p["status"] == "duplicate" and p["sent_min"] is not None:
+                excess = min(excess, p["tracked_min"] - p["sent_min"])
+            if excess > 0:
+                short.append(p)
+                minutes += excess
+        if short:
+            weeks.append({"week_start": week_start, "hours": minutes / 60,
+                          "status": push_status(short),
+                          "duplicates": sum(p["status"] == "duplicate" for p in short)})
+    return weeks
+
+
+def accepted_push_rows(proposals, edited):
+    """The ticked rows of the push grid, carrying what was typed into it, ready for
+    apply_timelog_push. `edited` is the frame st.data_editor hands back, row for row in
+    `proposals` order.
+
+    A cleared cell reads as zero / blank / unticked. It has to be tested with pd.isna:
+    clearing a cell in an int or bool column turns it into NaN, which is truthy, so
+    `value or 0` keeps the NaN (int() then raises) and bool() reads it as ticked."""
+    def cell(value, blank):
+        return blank if pd.isna(value) else value
+
+    accepted = []
+    for p, (_, row) in zip(proposals, edited.iterrows()):
+        if not bool(cell(row["Send"], False)):
+            continue
+        # A blank Timesheet stays blank here -- apply_timelog_push only overwrites it when
+        # this is truthy, so an empty string leaves an already-blank cell untouched rather
+        # than stamping "No" onto it (a genuinely new row still defaults to "No" via
+        # new_timelog_row).
+        accepted.append({**p, "hrs": int(cell(row["Hrs"], 0)), "min": int(cell(row["Min"], 0)),
+                         "timesheet": str(cell(row["Timesheet"], "")),
+                         "notes": str(cell(row["Notes"], ""))})
+    return accepted
 
 
 def apply_timelog_push(timelog_raw, proposals, week_start):
@@ -5456,8 +5689,13 @@ def _stored_planner(blocks):
     return out[PLANNER_BLOCK_COLS]
 
 
+def _is_blank_time(value):
+    """None, "" and NaT all mean "no time given". A bare truth test lets NaT through."""
+    return pd.isna(value) or value == ""
+
+
 def add_planner_block(blocks, start, end, **fields):
-    """Append a new block. `end` falsy (None, "", NaT) makes an UNTIMED block -- marked on
+    """Append a new block. `end` blank (None, "", NaT) makes an UNTIMED block -- marked on
     `start`'s own day, with `start` normalized to that day's midnight and `end` left blank;
     otherwise a TIMED block spanning `start`..`end`. `fields` are any of the PLANNER_BLOCK_COLS
     text fields (project, category, major_task, tool, special_project, description,
@@ -5465,7 +5703,7 @@ def add_planner_block(blocks, start, end, **fields):
     row = {col: "" for col in PLANNER_BLOCK_COLS}
     row.update({k: str(v or "").strip() for k, v in fields.items() if k in PLANNER_BLOCK_COLS})
     row["id"] = fields.get("id") or new_planner_id()
-    if end:
+    if not _is_blank_time(end):
         row["all_day"] = False
         row["start"], row["end"] = iso_stamp(start), iso_stamp(end)
     else:
@@ -5495,10 +5733,10 @@ def update_planner_block(blocks, block_id, **fields):
         if key == "all_day":
             out.loc[mask, key] = bool(value)
         elif key in ("start", "end"):
-            out.loc[mask, key] = iso_stamp(value) if value else ""
+            out.loc[mask, key] = "" if _is_blank_time(value) else iso_stamp(value)
         else:
             out.loc[mask, key] = str(value or "").strip()
-    if "end" in fields and fields["end"]:
+    if "end" in fields and not _is_blank_time(fields["end"]):
         out.loc[mask, "all_day"] = False
     return out
 
