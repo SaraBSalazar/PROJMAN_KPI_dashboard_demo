@@ -521,10 +521,12 @@ def build_special_projects():
     # a delivery, at once -- the two are unrelated facts, neither gates the other. Hands-on
     # Workshop shows the other real combination: already finished above AND separately marked
     # Delivered, since "Completed" and Delivered track different things (an internal milestone
-    # vs. who it was handed to).
+    # vs. who it was handed to). Template Library is Delivered but NOT finished, so Gains &
+    # Outputs counts it as delivered and still developing.
     status = {"Request Triage Tool": "Deprecated"}
     why_deprecated = {"Request Triage Tool": "Superseded by Template Library"}
-    delivered_to = {"Request Triage Tool": "Intake Team", "Hands-on Workshop": "New hires (onboarding)"}
+    delivered_to = {"Request Triage Tool": "Intake Team", "Hands-on Workshop": "New hires (onboarding)",
+                    "Template Library": "Reporting Team"}
     df["Status"] = [status.get(p, "") for p in df["Project"]]
     df["Why deprecated"] = [why_deprecated.get(p, "") for p in df["Project"]]
     df["Delivered"] = [p in delivered_to for p in df["Project"]]
@@ -914,7 +916,19 @@ TOOLS = [
      "Internal Tool", f"{YEAR - 1}", "Internal Team", "Internal pipeline tool", "Copied and edited by hand.", ""),
     ("Manual QC Checklist", "Step-by-step quality checks run by hand before delivery.",
      "Internal Tool", f"{YEAR - 1}", "Internal Team", "Internal pipeline tool", "Slow and easy to skip.", ""),
+    # Promoted from the Special Project of the same name (PROMOTED_TOOL below). Project Origin
+    # is blank, as the card's own promote form leaves it.
+    ("Dataset Browser", "Internal explorer for QC'd analysis datasets.",
+     "Tool Dashboard", f"{YEAR}", "Internal Team", "", "Needs ongoing maintenance as formats change.",
+     "Could plug directly into the analysis workflow."),
 ]
+
+PROMOTED_TOOL = "Dataset Browser"  # counts as one development with its Special Project
+
+AVAILABLE_TOOLS = {  # name -> How to get it, for the tools internal users can use today
+    "intake-formatter-agent": "AI Skill: intake-formatter-agent",
+    "Dataset Browser": "Shared team drive, Tools folder",
+}
 
 
 RETIRED_TOOLS = {  # name -> (Status, Why deprecated)
@@ -940,6 +954,11 @@ def build_tools():
     df["Why deprecated"] = ""
     for name, (retired_status, why) in RETIRED_TOOLS.items():
         df.loc[df["Name"] == name, ["Status", "Why deprecated"]] = [retired_status, why]
+    # No "Delivered" column on purpose: without one, load_tools reads Report Builder's
+    # "Delivered" Status above as its delivery tick.
+    df["Available internally"] = df["Name"].isin(AVAILABLE_TOOLS)
+    df["How to get it"] = df["Name"].map(AVAILABLE_TOOLS).fillna("")
+    df["From special project"] = [n if n == PROMOTED_TOOL else "" for n in df["Name"]]
 
     path = DATA_DIR / "tools.xlsx"
     df.to_excel(path, sheet_name="Tools", index=False)
