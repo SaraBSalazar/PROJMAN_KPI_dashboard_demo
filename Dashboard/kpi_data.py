@@ -1196,7 +1196,8 @@ def selectable_weeks(df, period, today, lookahead=2):
 
 
 def default_week(weeks, today):
-    """Current week if it's in `weeks`, else the most recent one on/before today, else the latest available."""
+    """Current week if it's in `weeks`, else the most recent one on/before today, else the first
+    upcoming one: in a year's first days, its current week still belongs to the year before."""
     this_monday = today - pd.Timedelta(today.dayofweek, "D")
     starts = [w[0] for w in weeks]
     if this_monday in starts:
@@ -1204,7 +1205,7 @@ def default_week(weeks, today):
     past = [s for s in starts if s <= this_monday]
     if past:
         return max(past)
-    return max(starts) if starts else None
+    return min(starts) if starts else None
 
 
 def default_month(months, current_label):

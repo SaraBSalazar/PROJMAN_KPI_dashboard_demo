@@ -1015,6 +1015,26 @@ def test_pack_lanes():
 
 # --- gap_weeks: splitting a detected pause into its individual 7-day weeks ---------------
 
+def test_default_week():
+    """The week the Overview opens on, around the start of a year."""
+    results = []
+    log = pd.DataFrame({"Week": [], "_week_sort": pd.to_datetime([])})
+    period = {"start": pd.Timestamp("2027-01-01"), "end": pd.Timestamp("2028-01-01")}
+    for day, expected in (("2027-01-01", "2027-01-04"), ("2027-01-03", "2027-01-04"),
+                          ("2027-01-04", "2027-01-04"), ("2027-01-13", "2027-01-11")):
+        today = pd.Timestamp(day)
+        weeks = kd.selectable_weeks(log, period, today)
+        results.append(check(f"default_week: {day} opens on the week of {expected}",
+                              kd.default_week(weeks, today), pd.Timestamp(expected)))
+    past = [(pd.Timestamp("2025-03-03"), ""), (pd.Timestamp("2025-03-10"), "")]
+    results.append(check("default_week: a closed year opens on its last logged week",
+                          kd.default_week(past, pd.Timestamp("2027-06-01")),
+                          pd.Timestamp("2025-03-10")))
+    results.append(check("default_week: no weeks, no default",
+                          kd.default_week([], pd.Timestamp("2027-06-01")), None))
+    return results
+
+
 def test_gap_weeks():
     results = []
 
@@ -1872,24 +1892,24 @@ def test_calendar_label():
     # Project-only: no description, so no second line regardless of how tall the block is.
     results.append(check(
         "_calendar_label: project alone, no description to add",
-        kc._calendar_label({"project": "DNA_031", "description": ""}, 20, 60, 30),
-        "DNA_031"))
+        kc._calendar_label({"project": "GEN_031", "description": ""}, 20, 60, 30),
+        "GEN_031"))
 
     # Project + description, block drawn tall enough (drawn_minutes >= two_line_minutes):
     # project leads, description joins as a second line.
     results.append(check(
         "_calendar_label: project + description, past the two-line threshold",
-        kc._calendar_label({"project": "DNA_031", "description": "metadata parser"},
+        kc._calendar_label({"project": "GEN_031", "description": "metadata parser"},
                            20, 60, 30),
-        "DNA_031<br>metadata parser"))
+        "GEN_031<br>metadata parser"))
 
     # Same project + description, but the block is too short for a second line -- only the
     # project shows, same as the project-only case.
     results.append(check(
         "_calendar_label: project + description, below the two-line threshold -> one line",
-        kc._calendar_label({"project": "DNA_031", "description": "metadata parser"},
+        kc._calendar_label({"project": "GEN_031", "description": "metadata parser"},
                            20, 10, 30),
-        "DNA_031"))
+        "GEN_031"))
 
     # No project: falls back to the description.
     results.append(check(
@@ -2033,7 +2053,7 @@ def _tiny_segments():
     """A minimal, validly-shaped `entry_segments` output: every TIME_ENTRY_COL plus the
     day/start_min/end_min/hours/running/lane/lanes columns fig_week_calendar reads."""
     rows = [
-        dict(id="e1", start="", end="", project="DNA_031", category="Analysis",
+        dict(id="e1", start="", end="", project="GEN_031", category="Analysis",
              major_task="QC", description="metadata parser",
              notes="", day=0, start_min=9 * 60, end_min=10 * 60, hours=1.0, running=False),
         dict(id="e2", start="", end="", project="ADAorg", category="Admin",
@@ -2256,19 +2276,19 @@ def test_fig_week_calendar():
     # mutation) must not rename its colour GROUP, change its mapped hue, or spawn a stray
     # legend/trace -- only the drawn FACE TEXT should carry "✓ ".
     done_seg = segments.copy()
-    done_seg["_done"] = [True, False]  # e1 (project=DNA_031) marked done, e2 untouched
-    project_colors = {"DNA_031": "#1f5c99", "ADAorg": "#aa5500"}
+    done_seg["_done"] = [True, False]  # e1 (project=GEN_031) marked done, e2 untouched
+    project_colors = {"GEN_031": "#1f5c99", "ADAorg": "#aa5500"}
     fig_done = kc.fig_week_calendar(done_seg, "2026-12-07", color_by="project",
                                     colors=project_colors)
     fig_plain = kc.fig_week_calendar(segments, "2026-12-07", color_by="project",
                                      colors=project_colors)
-    done_trace = next(t for t in fig_done.data if any("DNA_031" in str(x) for x in t.text))
-    plain_trace = next(t for t in fig_plain.data if t.name == "DNA_031")
+    done_trace = next(t for t in fig_done.data if any("GEN_031" in str(x) for x in t.text))
+    plain_trace = next(t for t in fig_plain.data if t.name == "GEN_031")
     results.append(check(
         "fig_week_calendar: marking a block done never renames its colour GROUP",
-        done_trace.name, "DNA_031"))
+        done_trace.name, "GEN_031"))
     results.append(check(
-        "fig_week_calendar: ...nor changes its mapped hue away from colors['DNA_031']",
+        "fig_week_calendar: ...nor changes its mapped hue away from colors['GEN_031']",
         done_trace.marker.color, plain_trace.marker.color))
     results.append(check(
         "fig_week_calendar: ...and that hue is the REAL mapped one, not the muted fallback "
@@ -2279,7 +2299,7 @@ def test_fig_week_calendar():
         len(fig_done.data), len(fig_plain.data)))
     results.append(check(
         "fig_week_calendar: the done mark still shows on the drawn FACE text itself",
-        any("✓ DNA_031" in str(x) for t in fig_done.data for x in t.text), True))
+        any("✓ GEN_031" in str(x) for t in fig_done.data for x in t.text), True))
 
     return results
 
@@ -4136,7 +4156,7 @@ def test_convert_planner_block_to_entry():
             blocks = pd.DataFrame([
                 _planner_row("pb_a", "2026-03-02T09:00:00", "2026-03-02T09:30:00"),
                 _planner_row("pb_convert", "2026-03-02T10:00:00", "2026-03-02T11:30:00",
-                             project="DNA_031", category="Analysis", major_task="QC",
+                             project="GEN_031", category="Analysis", major_task="QC",
                              tool="Plan", special_project="FT Motif Search",
                              description="Clean up the sample sheet", sp_task_id="t_7"),
                 _planner_row("pb_c", "2026-03-02T13:00:00", "2026-03-02T13:30:00"),
@@ -4153,7 +4173,7 @@ def test_convert_planner_block_to_entry():
             live = kd.load_time_entries()
             updated_entries = kd.add_entry(
                 live, "2026-03-02T10:00:00", "2026-03-02T11:30:00", id=new_id,
-                project="DNA_031", category="Analysis", major_task="QC", tool="Plan",
+                project="GEN_031", category="Analysis", major_task="QC", tool="Plan",
                 special_project="FT Motif Search", description="Clean up the sample sheet")
             kd.save_time_entries(updated_entries)
 
@@ -4172,7 +4192,7 @@ def test_convert_planner_block_to_entry():
                 "and are silently dropped, not an error)",
                 (new_row["project"], new_row["category"], new_row["major_task"],
                  new_row["description"]),
-                ("DNA_031", "Analysis", "QC", "Clean up the sample sheet")))
+                ("GEN_031", "Analysis", "QC", "Clean up the sample sheet")))
 
             # Step 2: mark the block done -- by id, not by position, so the OTHER two blocks
             # (and this one's own sp_task_id) are untouched.
@@ -4191,7 +4211,7 @@ def test_convert_planner_block_to_entry():
                 "convert: the converted block's own tags/sp_task_id survive the mark-done "
                 "write unchanged",
                 (by_id["pb_convert"]["project"], by_id["pb_convert"]["sp_task_id"]),
-                ("DNA_031", "t_7")))
+                ("GEN_031", "t_7")))
             results.append(check(
                 "convert: row order/count on the planner is unchanged -- marking done is a "
                 "field update, not a reorder",
@@ -7890,7 +7910,8 @@ def test_saved_grids_do_not_reapply_edits():
             }]).to_excel(writer, sheet_name=f"{label}_CALENDAR", index=False)
             pd.DataFrame({"Grupo": [], "Meeting Outputs": []}).to_excel(
                 writer, sheet_name=f"{label}_CALENDAR_meetings", index=False)
-        period = k.discover_periods()[0]["label"]
+        year_now = k.discover_periods()[0]
+        period = year_now["label"]
 
         def page(name):
             return AppTest.from_file(str(sb.dashboard / "KPI_Report.py"),
@@ -7923,6 +7944,8 @@ def test_saved_grids_do_not_reapply_edits():
                                          "Oldest": "2026-12-20"})))
 
         week = k.week_start_of(today)
+        if week < year_now["start"]:  # a year's first days: that week is the year before's
+            week += pd.Timedelta(7, "D")
         k.save_timelog(pd.DataFrame([
             k.new_timelog_row(week, "STAT_001", "Projects", task, hrs, 0)
             for task, hrs in (("a", 1), ("b", 2), ("zero", 0))]))
@@ -9998,6 +10021,7 @@ def main():
     all_results += test_unsent_weeks()
     all_results += test_push_blank_cells_round_trip()
     all_results += test_pack_lanes()
+    all_results += test_default_week()
     all_results += test_gap_weeks()
     all_results += test_split_and_format_hm()
     all_results += test_strip_lineage_relation()
