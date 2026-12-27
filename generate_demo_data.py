@@ -220,6 +220,8 @@ TIME_LOG_TAGS = [
     ("AI Skills", "Tool/AI name", ["variant-highlighter-skill", "intake-formatter-agent"], 1),
     ("Internal org", "Special project name",
      ["Open Analysis Toolkit", "Dataset Browser", "Template Library"], 3),
+    # Time on retired tools, which the charts move under whatever took over.
+    ("code", "Tool/AI name", ["Sample Sheet Checker", "Plot Scripts Bundle", "Manual QC Checklist"], 3),
 ]
 
 
@@ -904,7 +906,22 @@ TOOLS = [
      "Cuts manual cleanup on recurring requests."),
     ("Report Builder", "Generates the standard PDF report from a project's tracked outputs.",
      "Internal Tool", f"{YEAR}", "Internal Team", "Internal pipeline tool", "", "Could template more report types."),
+    # The three retired ones (RETIRED_TOOLS below), one for each thing that can happen to a
+    # retired tool's hours: taken over by another tool, by a Special Project, or by nothing.
+    ("Sample Sheet Checker", "Checked submitted sample sheets for missing fields.",
+     "Internal Tool", f"{YEAR - 1}", "Internal Team", "Internal pipeline tool", "Only checked, never fixed.", ""),
+    ("Plot Scripts Bundle", "Loose collection of figure scripts shared between projects.",
+     "Internal Tool", f"{YEAR - 1}", "Internal Team", "Internal pipeline tool", "Copied and edited by hand.", ""),
+    ("Manual QC Checklist", "Step-by-step quality checks run by hand before delivery.",
+     "Internal Tool", f"{YEAR - 1}", "Internal Team", "Internal pipeline tool", "Slow and easy to skip.", ""),
 ]
+
+
+RETIRED_TOOLS = {  # name -> (Status, Why deprecated)
+    "Sample Sheet Checker": ("Evolved to other tool", ""),
+    "Plot Scripts Bundle": ("Evolved to other tool", ""),
+    "Manual QC Checklist": ("Deprecated", "Replaced by automated checks"),
+}
 
 
 def build_tools():
@@ -921,6 +938,8 @@ def build_tools():
     df["Status"] = [status.get(n, "") for n in df["Name"]]
     df["Delivered to"] = [delivered_to.get(n, "") for n in df["Name"]]
     df["Why deprecated"] = ""
+    for name, (retired_status, why) in RETIRED_TOOLS.items():
+        df.loc[df["Name"] == name, ["Status", "Why deprecated"]] = [retired_status, why]
 
     path = DATA_DIR / "tools.xlsx"
     df.to_excel(path, sheet_name="Tools", index=False)
@@ -980,7 +999,7 @@ EXPECTED_GAINS_OVERVIEW = [
      "Internal ADA", "Reusable toolkit reaching new research groups; cataloguing & outreach materials.",
      [True, True, False, False, False],
      ["Faster project completion", "New users / projects reached", "Cataloguing & outreach"],
-     "META_012, SEQ_022", "", "Not defined", "Project-specific"),
+     "META_012, SEQ_022, Plot Scripts Bundle", "", "Not defined", "Project-specific"),
     ("Hands-on Workshop", "Special Project", "01 - Reach more research groups", "Completed",
      "Internal ADA", "Hands-on outreach training; builds user capacitation among participants.",
      [True, True, False, False, True],
@@ -1020,7 +1039,7 @@ EXPECTED_GAINS_OVERVIEW = [
      "Internal ADA", "Faster project completion via automated intake formatting; constant internal use.",
      [True, False, False, False, False],
      ["Internal management", "Faster project completion"],
-     "", "", "Constant use", "Constant use"),
+     "Sample Sheet Checker", "", "Constant use", "Constant use"),
 ]
 
 # Value sheet: researched market-equivalent prices for a handful of developments (by name --
@@ -1065,6 +1084,11 @@ def _write_gains_sheet_header(ws, title, note, header_cols, group_row=None):
     ws.append(header_cols)
 
 
+def _project_count(cell):
+    """How many user projects a "Came from" cell names, leaving lineage parents out."""
+    return sum(1 for t in cell.split(",") if t.strip() in FAKE_PROJECT_TAGS)
+
+
 def build_expected_gains():
     sp_names = {p[1] for p in SPECIAL_PROJECTS}
     tool_names = {t[0] for t in TOOLS}
@@ -1078,8 +1102,8 @@ def build_expected_gains():
             # A lineage parent can carry its relation in brackets ("T01 (output)"); the id
             # is what has to be real, so check the token with the relation stripped off.
             bare = tok[:tok.rindex("(")].strip() if tok.endswith(")") and "(" in tok else tok
-            if bare in EXPECTED_GAINS_IDS.values():
-                continue  # a lineage reference to another development's ID, not a project tag
+            if bare in EXPECTED_GAINS_IDS.values() or bare in RETIRED_TOOLS:
+                continue  # a lineage reference to another development, not a project tag
             assert bare in FAKE_PROJECT_TAGS, f"{tok!r} (Came from) isn't a FAKE_PROJECT_TAGS tag"
     for cell in (row[9] for row in EXPECTED_GAINS_OVERVIEW):
         for tok in (t.strip() for t in cell.split(",") if t.strip()):
@@ -1102,10 +1126,7 @@ def build_expected_gains():
     for project, category, goal, status, output_level, gains_text, flags, gains_marked, \
             came_from_cell, served_cell, reuse_level, use_pattern in EXPECTED_GAINS_OVERVIEW:
         dev_id = EXPECTED_GAINS_IDS[project]
-        came_from_n = (None if not came_from_cell else
-                       0 if any(t.strip() in EXPECTED_GAINS_IDS.values()
-                                for t in came_from_cell.split(",")) else
-                       len([t for t in came_from_cell.split(",") if t.strip()]))
+        came_from_n = (None if not came_from_cell else _project_count(came_from_cell))
         served_n = ("Constant use" if use_pattern == "Constant use" else
                     (len([t for t in served_cell.split(",") if t.strip()]) or None))
         ws.append([
@@ -1145,11 +1166,7 @@ def build_expected_gains():
     for row in EXPECTED_GAINS_OVERVIEW:
         project, came_from_cell, served_cell, use_pattern = row[0], row[8], row[9], row[11]
         dev_id = EXPECTED_GAINS_IDS[project]
-        is_lineage_only = bool(came_from_cell) and any(
-            t.strip() in EXPECTED_GAINS_IDS.values() for t in came_from_cell.split(","))
-        came_from_n = (None if not came_from_cell else
-                        0 if is_lineage_only else
-                        len([t for t in came_from_cell.split(",") if t.strip()]))
+        came_from_n = (None if not came_from_cell else _project_count(came_from_cell))
         if use_pattern == "Constant use" and not came_from_cell:
             came_from_n = "n/a"
         served_n = ("Constant use" if use_pattern == "Constant use" else
