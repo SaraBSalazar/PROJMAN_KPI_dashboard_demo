@@ -29,7 +29,7 @@ random.seed(20250101)  # fixed seed -> reproducible demo data across re-runs
 TODAY = date(2027, 1, 15)
 YEAR = TODAY.year - 1  # most recently completed calendar year -> 2026
 # When YEAR moves on, move FIRST_PROJECT_YEAR in Dashboard/kpi_data.py with it: the app sets up
-# every later year itself, and would carry last year's projects into the sample one.
+# every later year itself, and carries projects on from any year after it.
 DATA_DIR = Path(__file__).resolve().parent / "Data"
 DATA_DIR.mkdir(exist_ok=True)
 

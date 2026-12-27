@@ -86,6 +86,9 @@ if not st.session_state.get("readonly", False):
                  f"Data/{name} was already there, so only what it lacked was added.",
                  f"Projects carried over: {', '.join(note['carried']) or 'none'}.",
                  f"Special Projects carried over: {', '.join(note['special']) or 'none'}."]
+        if note["from"] <= kd.LAST_SAMPLE_YEAR:
+            lines[1:] = [f"It starts empty: the sample data stays in {note['from']}, in the period "
+                         "selector."]
         if note["check"]:
             lines.append(f"Check the Closing Day in {note['from']} of: {', '.join(note['check'])}. "
                          "Those with a date before Register Project weren't carried over; those "

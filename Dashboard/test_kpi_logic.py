@@ -7449,6 +7449,7 @@ def test_close_year():
 
     with _Sandbox() as sb:
         k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         periods = [{"label": label, "start": pd.Timestamp(f"{label}-01-01"),
                     "end": pd.Timestamp(f"{int(label) + 1}-01-01")} for label in (new, old)]
         k.discover_periods = lambda: periods
@@ -9330,6 +9331,7 @@ def test_create_current_year():
              "Hours (auto)": 9}
     sent = {"Project tag": "GEN_003", "Register Project": day, "Final Report Sent": day}
     with _sandboxed_kd() as k:
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         old = _write_year(k, 2026, [closed, open_, sent])
         before = old.read_bytes()
         new = k.DATA_DIR / "KPI_2027.xlsx"
@@ -9424,6 +9426,7 @@ def test_create_current_year():
 def test_new_year_carries_special_projects():
     results = []
     with _sandboxed_kd() as k:
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_year(k, 2026, [{"Project tag": "GEN_001"}])
         k.save_goals(pd.DataFrame([
             _rating_row("Open", Years="2026"),
@@ -9495,6 +9498,7 @@ def test_new_year_made_by_hand():
                  {"Project tag": "GEN_002", "Register Project": day, "Grupo": "B", "Hours in Timesheet": 3}]
     sheet = "2027_CALENDAR"
     with _sandboxed_kd() as k:
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_year(k, 2026, last_year)
         k.save_goals(pd.DataFrame([_rating_row("Open", Years="2026"),
                                    _rating_row("Other", Years="2026")]))
@@ -9536,6 +9540,7 @@ def test_new_year_made_by_hand():
                               (None, True, {"2026"}, ["GEN_002"])))
 
     with _sandboxed_kd() as k:  # a sheet with nothing in it, not even headers
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_year(k, 2026, last_year)
         wb = openpyxl.Workbook()
         wb.active.title = sheet
@@ -9555,17 +9560,31 @@ def test_new_year_made_by_hand():
                               (k.FIRST_PROJECT_YEAR,
                                [k.create_current_year(day) for day in ("2025-06-01", "2026-12-31")],
                                stored() == before), ("2026", [None, None], True)))
+
+    with _sandboxed_kd() as k:  # 2027 starts empty; from then on projects are carried as usual
+        _write_year(k, 2026, last_year)
+        k.save_goals(pd.DataFrame([_rating_row("Open", Years="2026")]))
+        stored = {f.name: f.read_bytes() for f in k.DATA_DIR.iterdir()}
         made = k.create_current_year("2027-01-01")
-        results.append(check("sample years: the first set-up is 2027's, and only reads 2026's sheet",
-                              (made["label"], made["from"], made["carried"],
-                               [stored()[f"KPI_{y}.xlsx"] == before[f"KPI_{y}.xlsx"]
-                                for y in (2025, 2026)]), ("2027", "2026", [], [True, True])))
+        results.append(check("sample years: 2027 gets the headers and nothing else, the sample is untouched",
+                              (made["created"], made["carried"], made["special"], made["check"],
+                               len(k.load_projects(made["file"], sheet)),
+                               [c.value for c in openpyxl.load_workbook(made["file"])[sheet][1]] == _YEAR_COLS,
+                               all((k.DATA_DIR / n).read_bytes() == b for n, b in stored.items())),
+                              (True, [], [], [], 0, True, True)))
+        k.append_project_row(made["file"], sheet, {"Project tag": "GEN_050", "Register Project": day})
+        k.save_goals(pd.concat([k.load_goals()[k.GOALS_EDIT_COLS],
+                                pd.DataFrame([_rating_row("Mine", Years="2027")])]))
+        made = k.create_current_year("2028-01-01")
+        results.append(check("sample years: 2027's own projects are carried into 2028",
+                              (made["carried"], made["special"]), (["GEN_050"], ["Mine"])))
     return results
 
 
 def test_new_year_closing_day_typos():
     day = datetime(2026, 11, 2)
     with _sandboxed_kd() as k:
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_year(k, 2026, [
             {"Project tag": "CLOSED", "Register Project": day, "Closing Day": datetime(2027, 1, 5)},
             {"Project tag": "TYPO", "Register Project": day, "Closing Day": datetime(2026, 1, 5)},
@@ -9581,9 +9600,11 @@ def test_new_year_two_servers():
     import subprocess
     import time
     child = ("import sys, time, kpi_data as kd\n"
+             "kd.LAST_SAMPLE_YEAR = '2000'\n"
              "while time.time() < float(sys.argv[1]): time.sleep(0.0005)\n"
              "print(bool(kd.create_current_year('2027-01-01')))\n")
     with _sandboxed_kd() as k:
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_year(k, 2026, [{"Project tag": "GEN_001"}])
         k.save_goals(pd.DataFrame([_rating_row("Open", Years="2026")]))
         start = str(time.time() + 4)
@@ -9877,6 +9898,7 @@ def test_reporting_year_pages():
     from streamlit.testing.v1 import AppTest
     with _Sandbox() as sb:
         k, _ = sb.imports("kpi_data", "kpi_cache")
+        k.LAST_SAMPLE_YEAR = "2000"  # these projects stand for real ones
         _write_empty_timelog(k)
         k.save_tools(pd.DataFrame([_tool_row(k, "Alpha")]))
         k.save_goals(pd.DataFrame([_rating_row("Alpha")]))

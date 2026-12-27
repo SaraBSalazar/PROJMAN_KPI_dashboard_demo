@@ -541,6 +541,7 @@ def create_current_year(today=None):
     kept, and only gets the rows it lacks. Either way last year's projects with no Closing Day
     are carried over with the two hours columns blank, and its unfinished Special Projects join
     the new year. The old workbook is only read. A project taken off the new year stays off.
+    Nothing is carried out of a sample year (LAST_SAMPLE_YEAR).
 
     Returns {"file", "label", "on", "from", "created", "carried", "special", "check"}, or None
     when there is nothing to do. "check" names the projects whose Closing Day has something in
@@ -598,6 +599,9 @@ def _create_year(today):
 
     projects = load_projects(source["file"], source["sheet"])
     still_open = projects.loc[projects["Closing Day"].isna(), "Project tag"]
+    from_sample = source["label"] <= LAST_SAMPLE_YEAR
+    if from_sample:
+        still_open = still_open.iloc[:0]
     closing_col = old_headers.index("Closing Day") + 1
     carried, check, new_row = [], [], 2
     for index, tag in still_open.items():
@@ -626,8 +630,8 @@ def _create_year(today):
             return None  # made by hand a moment ago: the next call fills it
         raise FileExistsError(f"{target.name} is already there, without a {ws.title} sheet")
     goals, special = _special_projects_moving_on(source["label"], label)
-    if by_hand and source["label"] in load_closed_years():
-        goals, special = None, []  # what carries on was picked when that year was closed
+    if from_sample or (by_hand and source["label"] in load_closed_years()):
+        goals, special = None, []  # for a closed year, what carries on was picked when closing it
 
     done = {"on": pd.Timestamp(today or pd.Timestamp.now()).date().isoformat(),
             "from": source["label"], "created": not by_hand, "carried": carried,
@@ -1629,6 +1633,8 @@ def _spread_bubbles(goals_df):
 # "; " between two. A project with none gets this one: the sample projects' year. Years up to
 # this one are never set up by the app (year_is_set_up).
 FIRST_PROJECT_YEAR = "2026"
+# The invented projects end with this year: none is carried on, so the next year starts empty.
+LAST_SAMPLE_YEAR = FIRST_PROJECT_YEAR
 _YEAR_RE = re.compile(r"^(\d{4})(?:\.0)?$")
 
 

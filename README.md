@@ -264,11 +264,13 @@ or not they are also tools: only finished and retired ones stay where they are. 
 made that workbook by hand, it is kept and only gets the projects it lacks. This happens once
 per year, so a project you take off the new year stays off; `Data/year_rollovers.json` records
 what was carried. The old workbook isn't changed, an existing file is never overwritten, and a
-read-only link or the snapshot export creates nothing. 2026 and earlier, the sample years, are
-never set up this way (`FIRST_PROJECT_YEAR` in `kpi_data.py`).
+read-only link or the snapshot export creates nothing.
 
-Pages open on the current year, so on the sample data a new year starts out nearly empty: pick
-2026 in the period selector to see the sample activity. There is no limit on the number of
+**The sample data ends with 2026.** 2027 is created empty, for your own projects: nothing is
+carried out of a sample year (`LAST_SAMPLE_YEAR` in `kpi_data.py`), and 2026 and earlier are never
+set up or filled in. From 2027 on, projects are carried from year to year as described above.
+
+Pages open on the current year: pick 2026 in the period selector to see the sample activity. There is no limit on the number of
 projects in a year. A project's bars and size band use its hours from every year; a year's own
 totals count that year only. A project is matched across years by its tag, whatever its
 capitals.

@@ -703,8 +703,9 @@ def render_close_year(goals_df, year):
         carry, already, offered = [], 0, 0
         rows = kd.goals_for_year(goals_df, year)
         # Once the year's unfinished projects have moved on (kd.create_current_year), one that
-        # isn't in the new year was taken off it, so closing must not put it back by default.
-        moved_on = any(new_year in kd.goal_years(years) for years in rows["Years"])
+        # isn't in the new year was taken off it, so closing must not put it back by default. Nor
+        # do sample projects move on unless ticked.
+        moved_on = year <= kd.LAST_SAMPLE_YEAR or any(new_year in kd.goal_years(years) for years in rows["Years"])
         for _, row in rows.iterrows():
             name = row["Project"]
             state = kd.carry_state(row, new_year)
