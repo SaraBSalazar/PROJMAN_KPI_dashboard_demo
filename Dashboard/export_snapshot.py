@@ -124,6 +124,7 @@ tr:last-child td { border-bottom: none; }
 td.num { font-family: "IBM Plex Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; text-align: right; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 16px; margin: 14px 0 26px; }
 .cards.single { grid-template-columns: minmax(320px, 620px); }
+.cards.wide { grid-template-columns: minmax(0, 1fr); }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 18px 20px; }
 .card h4 { margin: 0 0 2px; font-size: 15.5px; font-weight: 600; }
 .card .meta { font-size: 12.5px; color: var(--ink-3); margin-bottom: 8px; }
@@ -770,7 +771,55 @@ def special_panel():
     return panel("special", "".join(body))
 
 
-def tools_panel(tl_palette):
+def tool_card(row, successors=()):
+    """One tool as a static card: the same fields, in the same order, as
+    pages/3_Tools.py's render_tool_card()."""
+    def clean(value):
+        v = str(value).strip()
+        return "" if v in ("nan", "None") else v
+
+    status = clean(row["Status"])
+    retired = status in kd.TOOL_STATUS_OPTIONS[1:]
+    bits = []
+    if status == "Deprecated":
+        reason = clean(row["Why deprecated"])
+        bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
+    elif status == "Evolved to other tool":
+        bits.append("🌱 Evolved to " + (", ".join(successors) or "other tool"))
+    if bool(row.get("Delivered", False)):
+        delivered_to = clean(row["Delivered to"])
+        bits.append(f"📦 Delivered to {delivered_to}" if delivered_to else "📦 Delivered")
+    if not retired and not bool(row.get("Active", True)):
+        bits.append("⏸️ Not active in ADA use")
+    status_html = f'<div class="meta">{esc(" · ".join(bits))}</div>' if bits else ""
+
+    meta = " · ".join(p for p in (
+        clean(row["Type of tool"]),
+        f"built in {clean(row['Built in'])}" if clean(row["Built in"]) else "",
+        f"use: {clean(row['Use'])}" if clean(row["Use"]) else "",
+        f"origin: {clean(row['Project Origin'])}" if clean(row["Project Origin"]) else "",
+    ) if p)
+    desc_items = "".join(f"<li>{esc(p.strip())}</li>"
+                         for p in clean(row["Description"]).split(";") if p.strip())
+    limitations, future = clean(row["Limitations"]), clean(row["Future gain"])
+    lim = f'<p class="minus">− {esc(limitations)}</p>' if limitations else ""
+    gain = f'<p class="gain">→ {esc(future)}</p>' if future else ""
+
+    steps_html = ""
+    steps = kd.parse_tool_steps(row["Steps"])
+    if steps:
+        head = "".join(f"<th>{esc(c)}</th>" for c in kd.TOOL_STEPS_COLUMNS)
+        rows = "".join(
+            "<tr>" + "".join(f"<td>{esc(v)}</td>" for v in step) + "</tr>"
+            for step in pd.DataFrame(steps, columns=kd.TOOL_STEPS_COLUMNS).itertuples(index=False))
+        steps_html = (f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
+                      f"<tbody>{rows}</tbody></table></div>")
+
+    return (f'<div class="card"><h4>{esc(clean(row["Name"]))}</h4>{status_html}'
+            f'<div class="meta">{esc(meta)}</div><ul>{desc_items}</ul>{lim}{gain}{steps_html}</div>')
+
+
+def tools_panel(tl_palette, df):
     try:
         tools_df = kd.load_tools()
     except (FileNotFoundError, PermissionError):
@@ -785,15 +834,31 @@ def tools_panel(tl_palette):
     # (3_Tools.py).
     is_retired = tools_df["Status"].astype(str).str.strip().isin(kd.TOOL_STATUS_OPTIONS[1:])
     active_tools = tools_df[~is_retired]
-    deprecated_tools = tools_df[is_retired]
+    retired_tools = tools_df[is_retired]
 
-    n_ai = int(active_tools["Type of tool"].astype(str).str.contains("AI Skill", case=False, na=False).sum())
+    # Same rule as the live page (3_Tools.py, n_ai_skills): "Tool-AI" counts as an AI Skill.
+    n_ai = int(active_tools["Type of tool"].astype(str).str.contains(r"AI Skill|Tool-AI", case=False, na=False).sum())
+    types = active_tools["Type of tool"].astype(str).str.strip().replace("nan", "")
+    built_vals = active_tools["Built in"].astype(str).str.strip().replace("nan", "")
+    latest_period = max((v for v in built_vals if v), default="")
     body.append(tiles(
-        tile("Tools built", len(active_tools)),
+        tile("Tools built", len(active_tools),
+             f"{len(retired_tools)} retired" if len(retired_tools) else ""),
         tile("AI Skills", n_ai),
-        tile("Tool types", int(active_tools["Type of tool"].astype(str).str.strip()
-                               .replace("", pd.NA).nunique(dropna=True))),
+        tile("Tool types", int(types.replace("", pd.NA).nunique(dropna=True))),
+        tile(f"Built in {latest_period}" if latest_period else "Built this period",
+             int((built_vals == latest_period).sum()) if latest_period else 0),
     ))
+    body.append(note("Hours actually spent on each tool/AI Skill, from the personal time log's "
+                     "Tool/AI name tag. Hover a bar to see which project(s) that time was logged "
+                     "under, or which retired tools it came from."))
+    try:
+        gains = kd.load_expected_gains(kd.load_goals(), tools_df,
+                                       kd.build_project_lookup(kd.discover_periods()))
+    except (FileNotFoundError, PermissionError):
+        gains = None
+    retired_lineage = kd.retired_tool_lineage(tools_df, gains)
+    body.append(fig(lambda d: kc.fig_hours_by_tool(df, retired_lineage)))
     body.append('<div class="grid-2">'
                 + fig(lambda d: kc.fig_tools_counts(active_tools["Type of tool"], "By type of tool",
                                                     tl_palette(d)[0], names=active_tools["Name"]))
@@ -802,43 +867,17 @@ def tools_panel(tl_palette):
                 + "</div>")
     body.append(fig(lambda d: kc.fig_tools_counts(active_tools["Project Origin"], "By project origin",
                                                   tl_palette(d)[1], names=active_tools["Name"])))
-    cards = []
-    for _, row in active_tools.iterrows():
-        meta = " · ".join(p for p in (
-            esc(row["Type of tool"]),
-            f"built in {esc(row['Built in'])}" if esc(row["Built in"]) else "",
-            f"use: {esc(row['Use'])}" if esc(row["Use"]) else "",
-            f"origin: {esc(row['Project Origin'])}" if esc(row["Project Origin"]) else "",
-        ) if p)
-        desc_items = "".join(f"<li>{esc(p.strip())}</li>"
-                             for p in str(row.get("Description") or "").split(";") if p.strip())
-        lim = f'<p class="minus">− {esc(row["Limitations"])}</p>' if esc(row["Limitations"]) else ""
-        gain = f'<p class="gain">→ {esc(row["Future gain"])}</p>' if esc(row["Future gain"]) else ""
-        cards.append(f'<div class="card"><h4>{esc(row["Name"])}</h4><div class="meta">{meta}</div>'
-                     f"<ul>{desc_items}</ul>{lim}{gain}</div>")
-    body.append(f'<div class="cards">{"".join(cards)}</div>')
+    body.append(f'<div class="cards wide">{"".join(tool_card(r) for _, r in active_tools.iterrows())}</div>')
 
-    if len(deprecated_tools):
-        body.append(note(f"<strong>Retired ({len(deprecated_tools)})</strong> — no longer the thing "
-                         "to reach for, for whatever reason, kept here for the record rather "
-                         "than deleted."))
-        dep_cards = []
-        for _, row in deprecated_tools.iterrows():
-            status_text = str(row["Status"]).strip()
-            label = "🌱 Evolved to other tool" if status_text == "Evolved to other tool" else "🗃️ Deprecated"
-            reason = esc(row["Why deprecated"]) if status_text == "Deprecated" else ""
-            reason_html = f'<p class="meta">{label} — {reason}</p>' if reason else f'<p class="meta">{label}</p>'
-            meta = " · ".join(p for p in (
-                esc(row["Type of tool"]),
-                f"built in {esc(row['Built in'])}" if esc(row["Built in"]) else "",
-                f"use: {esc(row['Use'])}" if esc(row["Use"]) else "",
-                f"origin: {esc(row['Project Origin'])}" if esc(row["Project Origin"]) else "",
-            ) if p)
-            desc_items = "".join(f"<li>{esc(p.strip())}</li>"
-                                 for p in str(row.get("Description") or "").split(";") if p.strip())
-            dep_cards.append(f'<div class="card"><h4>{esc(row["Name"])}</h4>{reason_html}'
-                             f'<div class="meta">{meta}</div><ul>{desc_items}</ul></div>')
-        body.append(f'<div class="cards" style="opacity:0.55">{"".join(dep_cards)}</div>')
+    # Collapsed and faded, like the live page's Retired expander.
+    if len(retired_tools):
+        dep_cards = "".join(
+            tool_card(r, kd.evolved_successors(gains, str(r["Name"]).strip()) if gains else ())
+            for _, r in retired_tools.iterrows())
+        body.append(f"<details><summary>🗃️ Retired ({len(retired_tools)})</summary>"
+                    + note("No longer the thing to reach for, for whatever reason — kept here "
+                           "for the record rather than deleted.")
+                    + f'<div class="cards wide" style="opacity:0.55">{dep_cards}</div></details>')
     return panel("tools", "".join(body))
 
 
@@ -1011,7 +1050,7 @@ def build():
         panels.extend(period_panels(pkey, period, df, raw_df, category_order, cat_colors,
                                     task_category, today, all_pubs, all_outputs))
     panels.append(special_panel())
-    panels.append(tools_panel(tl_palette))
+    panels.append(tools_panel(tl_palette, df))
     panels.append(gains_panel())
 
     tab_buttons = "".join(

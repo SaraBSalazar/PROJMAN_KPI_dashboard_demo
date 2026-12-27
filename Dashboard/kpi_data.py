@@ -8,7 +8,9 @@ functions directly, which is what makes "edit a file and rerun" still work: any 
 the file's mtime, which changes the cache key, which transparently reloads.
 """
 
+import difflib
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -144,6 +146,10 @@ ADA_PERSONAL_COLOR_DARK = TL_PALETTE_DARK[1]
 
 # Historical major-task values renamed on load; saving a row afterwards migrates the file.
 MAJOR_TASK_RENAMES = {"AI Agent": "AI Skills", "Study": "Plan/Study"}
+
+# Major tasks offered in the dropdowns before any row uses them. "Maintenance" is what the
+# hours-by-tool / special-project charts split on (kc._hours_by_tag).
+SEED_MAJOR_TASKS = ("Maintenance",)
 
 # A task that should read as one consistent color on the merged by-month/by-task charts
 # even though its real rows legitimately span categories -- see _task_category_priority's
@@ -1226,6 +1232,26 @@ def name_taken(name, others):
     return _norm_name(name) in {_norm_name(o) for o in others}
 
 
+def similar_names(names, retired=(), threshold=0.85):
+    """Pairs of `names` that look like one thing entered twice: equal once case, spaces and
+    punctuation are ignored, a known alias of each other, or nearly the same spelling. A near
+    spelling doesn't count when the numbers differ (a "v2", another year) or when either name
+    is in `retired`, since a successor is often named after what it replaced."""
+    retired = {_norm_name(n) for n in retired}
+    entries = [(n, re.sub(r"[\W_]+", "", _norm_name(n))) for n in map(_clean_text, names) if n]
+
+    def near(a, key_a, b, key_b):
+        if {_norm_name(a), _norm_name(b)} & retired or re.findall(r"\d+", a) != re.findall(r"\d+", b):
+            return False
+        return difflib.SequenceMatcher(None, key_a, key_b).ratio() >= threshold
+
+    return [
+        (a, b) for (a, key_a), (b, key_b) in itertools.combinations(entries, 2)
+        if _name_variants(a) & _name_variants(b)
+        or (key_a and key_b and (key_a == key_b or near(a, key_a, b, key_b)))
+    ]
+
+
 def grid_name_problem(orig_names, edited_names, renames):
     """Why a bulk grid's names can't be saved, as a message, or None if they can.
 
@@ -1480,9 +1506,65 @@ def save_tools(edited_df):
     out.to_excel(TOOLS_PATH, sheet_name="Tools", index=False)
 
 
+def evolved_successors(data, name):
+    """Names of the developments `name` evolved into, from load_expected_gains' Reuse lineage.
+    An "(output)" edge does not count: that parent is still alive."""
+    wanted = _name_variants(name)
+    names_by_id = dict(zip(data["developments"]["ID"], data["developments"]["Project"]))
+    found = [
+        str(names_by_id.get(dev_id, dev_id))
+        for dev_id, relations in zip(data["reuse"]["ID"], data["reuse"]["came_from_relations"])
+        for parent, relation in relations.items()
+        # A parent is recorded either by name or by its workbook ID ("T06").
+        if relation == LINEAGE_EVOLVED and _norm_name(names_by_id.get(parent, parent)) in wanted
+    ]
+    return list(dict.fromkeys(found))
+
+
+def retired_tool_lineage(tools_df, data=None):
+    """{retired tool name: {"status", "tool", "project"}} for the two hours charts, which count
+    a retired tool's time under whatever took over. "tool" is the active tool it evolved into
+    and "project" the Special Project, each None when there is none. `data` is
+    load_expected_gains' result; without it (workbook locked) nothing has a successor. A
+    successor that is itself retired is followed on to its own. A retired tool sharing its name
+    with an active one is left out: the log can't tell them apart, so the active one keeps the
+    time."""
+    names = tools_df["Name"].astype(str).str.strip()
+    statuses = tools_df["Status"].astype(str).str.strip()
+
+    def match(name, pool):
+        wanted = _name_variants(name)
+        return next((p for p in pool if wanted & _name_variants(p)), None)
+
+    active = [n for n, s in zip(names, statuses) if n and s not in TOOL_STATUS_OPTIONS[1:]]
+    retired = {n: s for n, s in zip(names, statuses)
+               if n and s in TOOL_STATUS_OPTIONS[1:] and not match(n, active)}
+    projects = []
+    if data:
+        developments = data["developments"]
+        projects = developments.loc[developments["Category"] == "Special Project",
+                                    "Project"].astype(str).tolist()
+
+    lineage = {}
+    for name, status in retired.items():
+        entry = {"status": status, "tool": None, "project": None}
+        queue, seen = [name], {name}
+        while queue and data:
+            for successor in evolved_successors(data, queue.pop(0)):
+                entry["tool"] = entry["tool"] or match(successor, active)
+                entry["project"] = entry["project"] or match(successor, projects)
+                onward = match(successor, retired)
+                if onward and onward not in seen:
+                    seen.add(onward)
+                    queue.append(onward)
+        lineage[name] = entry
+    return lineage
+
+
 def parse_tool_steps(text):
     """A tool's "Steps" cell -> a list of [Step, How, AI involved?] rows for display, padding
-    short rows and ignoring blank lines. See TOOL_STEPS_COLUMNS for the delimiter rules."""
+    short rows and ignoring blank lines. A heading line pasted along with the table is dropped,
+    since the display supplies its own. See TOOL_STEPS_COLUMNS for the delimiter rules."""
     text = "" if text is None else str(text).strip()
     if not text or text.lower() == "nan":
         return []
@@ -1495,6 +1577,8 @@ def parse_tool_steps(text):
         cells = [c.strip() for c in line.split(delim)]
         cells = (cells + ["", "", ""])[:3]
         rows.append(cells)
+    if rows and rows[0][0].lower() == "step" and rows[0][2].lower().startswith("ai"):
+        rows = rows[1:]
     return rows
 
 
@@ -2237,7 +2321,8 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         goals_status_by_name = {_norm_name(p): _norm_name(s) for p, s in zip(goals_df["Project"], goals_df["Status"])}
     # "Delivered to" lookups, kept separate from the Status dicts above: who a tool/Special
     # Project was handed off to is an independent, always-editable fact (see TOOL_STATUS_OPTIONS'
-    # own comment) -- a parent can be "Delivered to X" regardless of what its Status says.
+    # own comment) -- a parent can be "Delivered to X" regardless of what its Status says, but
+    # only once its Delivered box is ticked.
     tools_delivered_to_by_name = None
     if tools_df is not None and "Delivered to" in tools_df.columns:
         tools_delivered_to_by_name = {
@@ -2369,8 +2454,9 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
             else:
                 retirement = None
             delivered_to = (delivered_by_name or {}).get(match, "") if delivered_by_name else ""
-            delivered = f"Delivered to {delivered_to}" if delivered_to else None
-            live_state = "Delivered" if (is_delivered_by_name or {}).get(match, False) else None
+            is_delivered = (is_delivered_by_name or {}).get(match, False)
+            delivered = f"Delivered to {delivered_to}" if delivered_to and is_delivered else None
+            live_state = "Delivered" if is_delivered else None
             return retirement, delivered, live_state
         return None, None, None
 
@@ -5573,7 +5659,7 @@ def tag_options(timelog_df, custom_tags, tools_df=None, goals_df=None, category_
     return {
         "projects": sorted(projects | set(custom_tags.get("projects", []))),
         "categories": ordered_categories,
-        "major_tasks": sorted(major_tasks | set(custom_tags.get("major_tasks", []))),
+        "major_tasks": sorted(major_tasks | set(custom_tags.get("major_tasks", [])) | set(SEED_MAJOR_TASKS)),
         "tools": sorted(tools | set(custom_tags.get("tools", []))),
         "special_projects": sorted(specials | set(custom_tags.get("special_projects", []))),
     }

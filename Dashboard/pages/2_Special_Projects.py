@@ -4,6 +4,7 @@ Click a bubble to open its project card plus a per-project completion checklist 
 ../Data/Special_Projects_Tasks.xlsx -- one sheet per project -- on every edit)."""
 
 import datetime as dt
+import hashlib
 import json
 from functools import partial
 
@@ -94,7 +95,7 @@ def render_card(row, tasks=(), collab_lookup=None):
         st.success(msg, icon="✅")
 
     # Status is a separate axis from "finished" above -- see render_goal_editor's own comment
-    # for the full reasoning. "Delivered to" shows independently of Status, same rule as the
+    # for the full reasoning. The delivery line shows independently of Status, same rule as the
     # Tools page's card: a project can be handed off externally regardless of what Status says.
     status = _clean(row.get("Status"))
     status_bits = []
@@ -103,11 +104,9 @@ def render_card(row, tasks=(), collab_lookup=None):
         status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
     elif status == "Evolved to other tool":
         status_bits.append("🌱 Evolved to other tool")
-    delivered_to = _clean(row.get("Delivered to"))
-    if delivered_to:
-        status_bits.append(f"📦 Delivered to {delivered_to}")
-    elif bool(row.get("Delivered", False)):
-        status_bits.append("📦 Delivered")
+    if bool(row.get("Delivered", False)):
+        delivered_to = _clean(row.get("Delivered to"))
+        status_bits.append(f"📦 Delivered to {delivered_to}" if delivered_to else "📦 Delivered")
     # "Active" is independent of Status/Delivered (see kd.TOOL_STATUS_OPTIONS' own comment) --
     # only worth a caption when it's the exception (not active), same as the retirement tag/
     # Delivered only ever show up here when true.
@@ -567,6 +566,11 @@ def render_goal_editor(goals_df, row, project_names):
     field_options = sorted({str(f).strip() for f in goals_df["Field"] if str(f).strip() and str(f) != "nan"})
     current_field = str(row.get("Field") or "").strip()
 
+    # Keys carry the row's content: a keyed widget ignores value=/index= once it has state,
+    # so a row changed elsewhere (the grid, Excel) must get new widgets, or saving writes the
+    # old values back.
+    content = hashlib.md5(repr([row.get(c) for c in kd.GOALS_EDIT_COLS]).encode()).hexdigest()[:8]
+    key = f"{old_name}_{content}"
     toggle_key = f"edit_goal_toggle_{old_name}"
     # A successful save below wants to close this panel, but by the time that code runs the
     # toggle has ALREADY been instantiated once THIS run (right below) -- a plain
@@ -590,201 +594,203 @@ def render_goal_editor(goals_df, row, project_names):
     if not st.toggle("✏️ Edit this project", key=toggle_key):
         return
 
-    with st.container(border=True):
-        with st.form(f"edit_goal_{old_name}"):
-            new_name = st.text_input("Project name", value=old_name, key=f"gname_{old_name}")
+    with st.form(f"edit_goal_{key}"):
+        new_name = st.text_input("Project name", value=old_name, key=f"gname_{key}")
 
-            type_col, field_col = st.columns(2)
-            type_choices = type_options if current_type in type_options else [current_type] + type_options
-            picked_type = type_col.selectbox(
-                "Type", type_choices,
-                index=type_choices.index(current_type) if current_type in type_choices else None,
-                key=f"gtype_{old_name}", accept_new_options=True,
-                placeholder="pick one, or type a new type",
-                help="Same idea as Tools & AI Skills' own Type of tool -- grows from whatever "
-                     "gets typed here, no fixed list.",
-            )
-            field_choices = field_options if current_field in field_options else [current_field] + field_options
-            picked_field = field_col.selectbox(
-                "Field", field_choices,
-                index=field_choices.index(current_field) if current_field in field_choices else None,
-                key=f"gfield_{old_name}", accept_new_options=True,
-                placeholder="e.g. Multiomics, Outreach, Project Management",
-                help="Domain tag for this project -- grows from whatever gets typed here, no "
-                     "fixed list. Also groups and colours the bubble chart above when that is "
-                     "set to colour by Field.",
+        type_col, field_col = st.columns(2)
+        type_choices = type_options if current_type in type_options else [current_type] + type_options
+        picked_type = type_col.selectbox(
+            "Type", type_choices,
+            index=type_choices.index(current_type) if current_type in type_choices else None,
+            key=f"gtype_{key}", accept_new_options=True,
+            placeholder="pick one, or type a new type",
+            help="Same idea as Tools & AI Skills' own Type of tool -- grows from whatever "
+                 "gets typed here, no fixed list.",
+        )
+        field_choices = field_options if current_field in field_options else [current_field] + field_options
+        picked_field = field_col.selectbox(
+            "Field", field_choices,
+            index=field_choices.index(current_field) if current_field in field_choices else None,
+            key=f"gfield_{key}", accept_new_options=True,
+            placeholder="e.g. Multiomics, Outreach, Project Management",
+            help="Domain tag for this project -- grows from whatever gets typed here, no "
+                 "fixed list. Also groups and colours the bubble chart above when that is "
+                 "set to colour by Field.",
+        )
+
+        def _text(label, col, height=None):
+            value = "" if pd.isna(row.get(col)) else str(row.get(col) or "")
+            widget_key = f"g{col}_{key}".replace(" ", "")
+            if height:
+                return st.text_area(label, value=value, key=widget_key, height=height)
+            return st.text_input(label, value=value, key=widget_key)
+
+        description = _text("Description (use ';' to split into bullet points)", "Description", height=90)
+        advantages = _text("Advantages", "Advantages")
+        limitations = _text("Limitations", "Limitations")
+        future_gain = _text("Future gain", "Future gain")
+
+        st.caption("Mark the project finished once it is delivered — its bubble then wears "
+                   "a green ring and a ✓ on the goals chart.")
+        fin_col, when_col = st.columns([1, 1])
+        finished = fin_col.checkbox(
+            "✅ Project finished", value=bool(row.get("_finished")), key=f"gfin_{key}",
+        )
+        completed_on = _clearable_date(
+            when_col, "Finished on", row.get("_completed"), f"gfindate_{key}",
+            format="DD/MM/YYYY",
+            help="Only used when the box on the left is ticked -- defaults to today if "
+                 "left blank.",
+        )
+
+        # Status is a SEPARATE axis from "finished"/Completed above, same shape as the
+        # Tools page's own Status: a pure retirement tag -- "Deprecated" (superseded, no
+        # longer the thing to reach for, for whatever reason) or "Evolved to other tool"
+        # (retired specifically because something else took over -- which tool, still lives
+        # on the Reuse sheet's own lineage via the new project's "Grew out of", not here).
+        # Delivered is its own independent flag below, handed off to someone outside this
+        # workflow -- who, goes under "Delivered to", which stays editable no matter what
+        # Status says. "Finished"/Completed is what the Gains page actually reads as this
+        # project's own Delivered state (kd._decide_state) -- Status here never feeds that
+        # call. The axes are all independent and every combination is real: a project can
+        # be Deprecated without ever finishing (abandoned/superseded mid-way), finished and
+        # only later marked Deprecated (its result superseded after the fact), or finished
+        # with no Status set at all -- nothing here gates or clears the other. The field's
+        # own label below reads "Retirement status", not the bare column name "Status" --
+        # "Status" alone undersold that it also covers "Evolved to other tool", not just
+        # outright deprecation; the explanation that used to sit in a caption above this
+        # selectbox now lives in the selectbox's own help= tooltip instead.
+        current_status = _clean(row.get("Status"))
+        status = st.selectbox(
+            "Retirement status", kd.TOOL_STATUS_OPTIONS,
+            index=kd.TOOL_STATUS_OPTIONS.index(current_status) if current_status in kd.TOOL_STATUS_OPTIONS else 0,
+            key=f"gstatus_{key}", format_func=lambda s: s or "(none)",
+            help="Separate from \"finished\" above, and a pure retirement tag -- Deprecated "
+                 "= superseded, not the thing to reach for anymore; Evolved to other tool = "
+                 "retired because something else took over (which tool, is recorded on the "
+                 "NEW project/tool's own Reuse & lineage entry, not here). Delivered, below, "
+                 "is independent of this tag entirely -- a project can be handed off "
+                 "externally and *separately* retired internally, or neither, or both. A "
+                 "project can be Deprecated without ever finishing, or finished and only "
+                 "later marked Deprecated.",
+        )
+        why_deprecated = st.text_input(
+            "Why deprecated", value=_clean(row.get("Why deprecated")), key=f"gwhy_{key}",
+            placeholder="e.g. superseded by X, or no longer needed",
+            disabled=status != "Deprecated",
+        )
+        delivered = st.checkbox(
+            "Delivered", value=bool(row.get("Delivered", False)), key=f"gdelivered_{key}",
+            help="Handed off to someone outside this workflow -- independent of Status "
+                 "above: a project can be Delivered externally and *separately* retired "
+                 "internally (Deprecated or Evolved to other tool), or neither, or both.",
+        )
+        delivered_to = st.text_input(
+            "Delivered to", value=_clean(row.get("Delivered to")), key=f"gdelto_{key}",
+            placeholder="who/what group or person it was handed off to",
+            help="Saved either way; shown as delivered only once Delivered is ticked.",
+        )
+        active = st.checkbox(
+            "Active in ADA use", value=bool(row.get("Active", True)), key=f"gactive_{key}",
+            help="Independent of Status above -- a project can be Delivered externally AND "
+                 "still the thing ADA itself keeps reaching for, at the same time.",
+        )
+        current_last_updated = _clean(row.get("Last Updated"))
+        last_updated_value = None
+        if current_last_updated:
+            try:
+                last_updated_value = dt.date.fromisoformat(current_last_updated)
+            except ValueError:
+                last_updated_value = None
+        last_updated = _clearable_date(
+            st, "Last Updated", last_updated_value, f"glastupdated_{key}",
+            format="DD/MM/YYYY",
+        )
+
+        st.caption("Star ratings — Development and Impact place the bubble, Visibility sizes it.")
+        s1, s2, s3, s4 = st.columns(4)
+        stars = {}
+        for col, container in zip(["Development", "Impact", "Maintenance", "Visibility"], (s1, s2, s3, s4)):
+            current = pd.to_numeric(row.get(col), errors="coerce")
+            stars[col] = container.slider(
+                col, 1, 5, int(current) if pd.notna(current) else 1, key=f"gstar{col}_{key}",
             )
 
-            def _text(label, col, height=None):
-                value = "" if pd.isna(row.get(col)) else str(row.get(col) or "")
-                key = f"g{col}_{old_name}".replace(" ", "")
-                if height:
-                    return st.text_area(label, value=value, key=key, height=height)
-                return st.text_input(label, value=value, key=key)
-
-            description = _text("Description (use ';' to split into bullet points)", "Description", height=90)
-            advantages = _text("Advantages", "Advantages")
-            limitations = _text("Limitations", "Limitations")
-            future_gain = _text("Future gain", "Future gain")
-
-            st.caption("Mark the project finished once it is delivered — its bubble then wears "
-                       "a green ring and a ✓ on the goals chart.")
-            fin_col, when_col = st.columns([1, 1])
-            finished = fin_col.checkbox(
-                "✅ Project finished", value=bool(row.get("_finished")), key=f"gfin_{old_name}",
-            )
-            completed_on = _clearable_date(
-                when_col, "Finished on", row.get("_completed"), f"gfindate_{old_name}",
-                format="DD/MM/YYYY",
-                help="Only used when the box on the left is ticked -- defaults to today if "
-                     "left blank.",
-            )
-
-            # Status is a SEPARATE axis from "finished"/Completed above, same shape as the
-            # Tools page's own Status: a pure retirement tag -- "Deprecated" (superseded, no
-            # longer the thing to reach for, for whatever reason) or "Evolved to other tool"
-            # (retired specifically because something else took over -- which tool, still lives
-            # on the Reuse sheet's own lineage via the new project's "Grew out of", not here).
-            # Delivered is its own independent flag below, handed off to someone outside this
-            # workflow -- who, goes under "Delivered to", which stays editable no matter what
-            # Status says. "Finished"/Completed is what the Gains page actually reads as this
-            # project's own Delivered state (kd._decide_state) -- Status here never feeds that
-            # call. The axes are all independent and every combination is real: a project can
-            # be Deprecated without ever finishing (abandoned/superseded mid-way), finished and
-            # only later marked Deprecated (its result superseded after the fact), or finished
-            # with no Status set at all -- nothing here gates or clears the other. The field's
-            # own label below reads "Retirement status", not the bare column name "Status" --
-            # "Status" alone undersold that it also covers "Evolved to other tool", not just
-            # outright deprecation; the explanation that used to sit in a caption above this
-            # selectbox now lives in the selectbox's own help= tooltip instead.
-            current_status = _clean(row.get("Status"))
-            status = st.selectbox(
-                "Retirement status", kd.TOOL_STATUS_OPTIONS,
-                index=kd.TOOL_STATUS_OPTIONS.index(current_status) if current_status in kd.TOOL_STATUS_OPTIONS else 0,
-                key=f"gstatus_{old_name}", format_func=lambda s: s or "(none)",
-                help="Separate from \"finished\" above, and a pure retirement tag -- Deprecated "
-                     "= superseded, not the thing to reach for anymore; Evolved to other tool = "
-                     "retired because something else took over (which tool, is recorded on the "
-                     "NEW project/tool's own Reuse & lineage entry, not here). Delivered, below, "
-                     "is independent of this tag entirely -- a project can be handed off "
-                     "externally and *separately* retired internally, or neither, or both. A "
-                     "project can be Deprecated without ever finishing, or finished and only "
-                     "later marked Deprecated.",
-            )
-            why_deprecated = st.text_input(
-                "Why deprecated", value=_clean(row.get("Why deprecated")), key=f"gwhy_{old_name}",
-                placeholder="e.g. superseded by X, or no longer needed",
-                disabled=status != "Deprecated",
-            )
-            delivered = st.checkbox(
-                "Delivered", value=bool(row.get("Delivered", False)), key=f"gdelivered_{old_name}",
-                help="Handed off to someone outside this workflow -- independent of Status "
-                     "above: a project can be Delivered externally and *separately* retired "
-                     "internally (Deprecated or Evolved to other tool), or neither, or both.",
-            )
-            delivered_to = st.text_input(
-                "Delivered to", value=_clean(row.get("Delivered to")), key=f"gdelto_{old_name}",
-                placeholder="who/what group or person it was handed off to",
-            )
-            active = st.checkbox(
-                "Active in ADA use", value=bool(row.get("Active", True)), key=f"gactive_{old_name}",
-                help="Independent of Status above -- a project can be Delivered externally AND "
-                     "still the thing ADA itself keeps reaching for, at the same time.",
-            )
-            current_last_updated = _clean(row.get("Last Updated"))
-            last_updated_value = None
-            if current_last_updated:
-                try:
-                    last_updated_value = dt.date.fromisoformat(current_last_updated)
-                except ValueError:
-                    last_updated_value = None
-            last_updated = _clearable_date(
-                st, "Last Updated", last_updated_value, f"glastupdated_{old_name}",
-                format="DD/MM/YYYY",
-            )
-
-            st.caption("Star ratings — Development and Impact place the bubble, Visibility sizes it.")
-            s1, s2, s3, s4 = st.columns(4)
-            stars = {}
-            for col, container in zip(["Development", "Impact", "Maintenance", "Visibility"], (s1, s2, s3, s4)):
-                current = pd.to_numeric(row.get(col), errors="coerce")
-                stars[col] = container.slider(
-                    col, 1, 5, int(current) if pd.notna(current) else 1, key=f"gstar{col}_{old_name}",
+        if st.form_submit_button("💾 Save project"):
+            clean_name = new_name.strip()
+            others = [n for n in project_names if n != old_name]
+            if not clean_name:
+                st.error("Project name can't be empty.")
+            elif clean_name != old_name and kd.name_taken(clean_name, others):
+                st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
+            elif clean_name != old_name and not TASKS_READABLE:
+                st.error(RENAME_BLOCKED)
+            elif kge.grid_has_unsaved_edits("goals_editor"):
+                st.error(kge.UNSAVED_GRID_MSG)
+            else:
+                edited = goals_df[kd.GOALS_EDIT_COLS].copy()
+                mask = edited["Project"].astype(str).str.strip() == old_name
+                edited.loc[mask, "Project"] = clean_name
+                edited.loc[mask, "Type"] = (picked_type or "").strip()
+                edited.loc[mask, "Field"] = (picked_field or "").strip()
+                edited.loc[mask, "Description"] = description
+                edited.loc[mask, "Advantages"] = advantages
+                edited.loc[mask, "Limitations"] = limitations
+                edited.loc[mask, "Future gain"] = future_gain
+                # completed_on can now be None (the date is clearable) -- if the box is
+                # ticked but the date was left blank, default to today rather than silently
+                # writing a blank Completed, which `_finished` on the next load would read
+                # right back as "not finished" even though the checkbox says otherwise.
+                edited.loc[mask, "Completed"] = (
+                    (completed_on or dt.date.today()).isoformat() if finished
+                    else kd.unreadable_goal_date(row.get("Completed"))
                 )
-
-            if st.form_submit_button("💾 Save project"):
-                clean_name = new_name.strip()
-                others = [n for n in project_names if n != old_name]
-                if not clean_name:
-                    st.error("Project name can't be empty.")
-                elif clean_name != old_name and kd.name_taken(clean_name, others):
-                    st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
-                elif clean_name != old_name and not TASKS_READABLE:
-                    st.error(RENAME_BLOCKED)
+                edited.loc[mask, "Status"] = status
+                edited.loc[mask, "Why deprecated"] = why_deprecated if status == "Deprecated" else ""
+                edited.loc[mask, "Delivered"] = delivered
+                edited.loc[mask, "Delivered to"] = delivered_to
+                edited.loc[mask, "Active"] = active
+                edited.loc[mask, "Last Updated"] = (
+                    last_updated.isoformat() if last_updated
+                    else kd.unreadable_goal_date(row.get("Last Updated"))
+                )
+                for col, value in stars.items():
+                    edited.loc[mask, col] = value
+                try:
+                    kd.save_goals(edited)
+                except PermissionError:
+                    st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel "
+                             "(or locked by OneDrive). Close it and save again.")
                 else:
-                    edited = goals_df[kd.GOALS_EDIT_COLS].copy()
-                    mask = edited["Project"].astype(str).str.strip() == old_name
-                    edited.loc[mask, "Project"] = clean_name
-                    edited.loc[mask, "Type"] = (picked_type or "").strip()
-                    edited.loc[mask, "Field"] = (picked_field or "").strip()
-                    edited.loc[mask, "Description"] = description
-                    edited.loc[mask, "Advantages"] = advantages
-                    edited.loc[mask, "Limitations"] = limitations
-                    edited.loc[mask, "Future gain"] = future_gain
-                    # completed_on can now be None (the date is clearable) -- if the box is
-                    # ticked but the date was left blank, default to today rather than silently
-                    # writing a blank Completed, which `_finished` on the next load would read
-                    # right back as "not finished" even though the checkbox says otherwise.
-                    edited.loc[mask, "Completed"] = (
-                        (completed_on or dt.date.today()).isoformat() if finished
-                        else kd.unreadable_goal_date(row.get("Completed"))
-                    )
-                    edited.loc[mask, "Status"] = status
-                    edited.loc[mask, "Why deprecated"] = why_deprecated if status == "Deprecated" else ""
-                    edited.loc[mask, "Delivered"] = delivered
-                    edited.loc[mask, "Delivered to"] = delivered_to
-                    edited.loc[mask, "Active"] = active
-                    edited.loc[mask, "Last Updated"] = (
-                        last_updated.isoformat() if last_updated
-                        else kd.unreadable_goal_date(row.get("Last Updated"))
-                    )
-                    for col, value in stars.items():
-                        edited.loc[mask, col] = value
-                    try:
-                        kd.save_goals(edited)
-                    except PermissionError:
-                        st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel "
-                                 "(or locked by OneDrive). Close it and save again.")
-                    else:
-                        if clean_name != old_name:
-                            problems = [_move_checklist(old_name, clean_name)]
-                            try:
-                                kge.rename_development(old_name, clean_name)
-                            except PermissionError:
-                                problems.append(
-                                    f"Ratings saved, but couldn't rename \"{old_name}\" to "
-                                    f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
-                                    "locked by OneDrive). Close it, then change the name by hand in "
-                                    "the Project column of its Overview sheet."
-                                )
-                            if any(problems):
-                                st.session_state["gains_rename_warning"] = "\n\n".join(
-                                    p for p in problems if p)
-                            st.session_state["_renamed_to"] = clean_name
-                        # The ratings grid below caches its own edits against the old values.
-                        st.session_state.pop("goals_editor", None)
-                        # Close the panel so a successful save is unambiguous. This can't assign
-                        # toggle_key directly here (it already rendered True earlier THIS run --
-                        # the only way this code path is reached -- and Streamlit raises
-                        # StreamlitWidgetAlreadyInstantiatedError on that), and `.pop()` avoids
-                        # the crash but leaves the toggle's own visual switch stuck "on" (see the
-                        # comment above the toggle for how that was confirmed in a real browser).
-                        # So a plain flag is set instead, and consumed -- as a real assignment,
-                        # before the toggle's own next instantiation -- at the top of this
-                        # function on the very next run this rerun produces.
-                        st.session_state[f"_close_{toggle_key}"] = True
-                        st.success("Saved. Reloading...")
-                        st.rerun()
+                    if clean_name != old_name:
+                        problems = [_move_checklist(old_name, clean_name)]
+                        try:
+                            kge.rename_development(old_name, clean_name)
+                        except PermissionError:
+                            problems.append(
+                                f"Ratings saved, but couldn't rename \"{old_name}\" to "
+                                f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
+                                "locked by OneDrive). Close it, then change the name by hand in "
+                                "the Project column of its Overview sheet."
+                            )
+                        if any(problems):
+                            st.session_state["gains_rename_warning"] = "\n\n".join(
+                                p for p in problems if p)
+                        st.session_state["_renamed_to"] = clean_name
+                    # The ratings grid below caches its own edits against the old values.
+                    st.session_state.pop("goals_editor", None)
+                    # Close the panel so a successful save is unambiguous. This can't assign
+                    # toggle_key directly here (it already rendered True earlier THIS run --
+                    # the only way this code path is reached -- and Streamlit raises
+                    # StreamlitWidgetAlreadyInstantiatedError on that), and `.pop()` avoids
+                    # the crash but leaves the toggle's own visual switch stuck "on" (see the
+                    # comment above the toggle for how that was confirmed in a real browser).
+                    # So a plain flag is set instead, and consumed -- as a real assignment,
+                    # before the toggle's own next instantiation -- at the top of this
+                    # function on the very next run this rerun produces.
+                    st.session_state[f"_close_{toggle_key}"] = True
+                    st.success("Saved. Reloading...")
+                    st.rerun()
 
 
 # The 0.82rem shrink that used to live here was compensating for the tasks panel sitting in a
@@ -1038,22 +1044,20 @@ else:
 
     row = goals_df.loc[goals_df["Project"].astype(str).str.strip() == selected_name].iloc[0]
 
-    # Full width, stacked -- the card display, then its edit forms, then the checklist and its
-    # own per-project predicted timeline last, after Reuse & lineage. The edit forms are full
-    # width too now, same as everything else here -- reverses the earlier width=760 cap from a
-    # previous round (explicitly asked for this time, not an oversight).
+    # Full width, stacked -- the card, with its edit forms inside it as on the Tools page, then
+    # the checklist and its own per-project predicted timeline.
     with st.container(key="sp_project_card", border=True):
         render_card(row, sched_tasks.get(selected_name, []), _collab_lookup)
+        if not READONLY:
+            render_goal_editor(goals_df, row, project_names)
+            # Same control as every Tool card: one development's Reuse row, which is also the
+            # one cell the Gains page's lineage tree is drawn from.
+            kge.render_reuse_editor(selected_name, "sp", READONLY)
     # One-shot: only fires on a NEW chart click (see _sync_chart_click), never on a rerun from
     # something else on the page, such as typing in the edit form below or a project-tasks edit.
     scroll_token = st.session_state.pop("sp_scroll_pending", None)
     if scroll_token:
         _scroll_to_project_card(scroll_token)
-    if not READONLY:
-        render_goal_editor(goals_df, row, project_names)
-        # Same control as every Tool card: one development's Reuse row, which is also the
-        # one cell the Gains page's lineage tree is drawn from.
-        kge.render_reuse_editor(selected_name, "sp", READONLY)
 
     if TASKS_READABLE:
         with st.container(key="tasks-panel", border=True):
@@ -1076,7 +1080,9 @@ else:
     # Collapsed by default: the editable grid is the heaviest thing on the page to draw, and
     # day-to-day editing now happens in the per-project pencil above.
     if st.toggle("Show the full ratings table (add or bulk-edit projects here)",
-                 key="show_ratings_table", persist_state="session"):
+                 key="show_ratings_table", persist_state="session",
+                 on_change=kge.guard_grid_toggle, args=("show_ratings_table", "goals_editor")):
+        kge.render_grid_hide_blocked("show_ratings_table")
         if READONLY:
             st.dataframe(edit_df, width="stretch", hide_index=True)
         else:
@@ -1131,7 +1137,12 @@ else:
                     orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
                     if pos in orig_names.index and orig_names.loc[pos]
                 ]
-                name_problem = kd.grid_name_problem(orig_names, edited["Project"], renames)
+                # save_goals drops nameless rows, so a name blanked to spaces would delete the
+                # project without the deleted-project notice.
+                blank = edited["Project"].fillna("").astype(str).str.strip().isin(["", "nan", "None"])
+                name_problem = ("Not saved: a row has an empty project name. Give it a name, or delete "
+                                "the row, then save again." if blank.any()
+                                else kd.grid_name_problem(orig_names, edited["Project"], renames))
                 if not name_problem and renames and not TASKS_READABLE:
                     name_problem = RENAME_BLOCKED
                 if name_problem:
@@ -1176,14 +1187,25 @@ else:
                         st.rerun()
 
     st.subheader("Hours by special project", anchor="hours-by-special-project")
-    st.caption("Hours actually spent on each special project, from the personal time log's "
-               "Special project name tag. Hover a bar to see which project(s) that time was logged under.")
-    timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
-    st.plotly_chart(
-        kc.fig_hours_by_special_project(timelog_df), width="stretch",
-        alt="Bar chart of hours actually tracked against each special project, split into "
-            "Maintenance and non-Maintenance time, ordered by total hours spent.",
-    )
+    try:
+        timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
+    except (FileNotFoundError, PermissionError):
+        st.warning("Couldn't read track_time.csv (missing, open in Excel, or locked by OneDrive), "
+                   "so this chart is hidden. Refresh this page once it's closed.", icon="⚠️")
+    else:
+        st.caption("Hours actually spent on each special project, from the personal time log's "
+                   "Special project name tag. Hover a bar to see which project(s) that time was "
+                   "logged under, or which retired tools it came from.")
+        try:
+            retired_tools = kd.retired_tool_lineage(kcache.load_tools(), kcache.load_expected_gains())
+        except (FileNotFoundError, PermissionError):
+            retired_tools = None
+        st.plotly_chart(
+            kc.fig_hours_by_special_project(timelog_df, retired_tools), width="stretch",
+            alt="Bar chart of hours actually tracked against each special project, with any "
+                "Maintenance time as its own bar beside build time and time from a retired tool "
+                "stacked under the project it evolved into, ordered by total hours.",
+        )
 
     st.subheader("By type, field & collaboration", anchor="by-type-and-field")
     st.caption("Hover a bar to see which projects make up each slice.")

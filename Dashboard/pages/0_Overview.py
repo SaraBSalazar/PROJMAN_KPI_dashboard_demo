@@ -255,7 +255,8 @@ with tab_week:
             project_options = sorted(_tag_values(df["Project"]) | set(custom_tags["projects"]))
             category_options = [c for c in CATEGORY_ORDER if c in _tag_values(df["Category"])]
             category_options += sorted(set(custom_tags["categories"]) - set(category_options))
-            task_options = sorted(_tag_values(df["Major task name (chart)"]) | set(custom_tags["major_tasks"]))
+            task_options = sorted(_tag_values(df["Major task name (chart)"]) | set(custom_tags["major_tasks"])
+                                  | set(kd.SEED_MAJOR_TASKS))
             tool_options = sorted(
                 (_tag_values(df["Tool/AI name"]) | set(custom_tags["tools"])
                  | set(tools_df["Name"].dropna().astype(str).str.strip())) - {""}

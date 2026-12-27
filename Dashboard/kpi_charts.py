@@ -659,92 +659,211 @@ def fig_hours_by_project(projects, df_period=None):
     return fig
 
 
-def _hours_by_tag(df, tag_col, title, empty_text, split_maintenance=False):
+def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), subtitle=None):
     """Shared by fig_hours_by_tool and fig_hours_by_special_project: hours summed from the
-    time log's `tag_col` tag (Tool/AI name or Special project name), one bar per tag value,
-    descending -- same shape as fig_hours_by_project. Hover names which logged Project
-    tag(s) that time came from.
+    time log's `tag_col` tag (Tool/AI name or Special project name), one slot per tag value,
+    descending. Hover names which logged Project tag(s) that time came from.
 
-    `split_maintenance=True` (fig_hours_by_special_project only) additionally splits each
-    bar into a Maintenance / Non-Maintenance stack, based on the time log's own `Category`
-    column -- no new field needed. Tag order (x-axis) is always by TOTAL hours descending,
-    unaffected by the split."""
+    Each slot holds a Build / development bar with a Maintenance bar BESIDE it, split on the
+    time log's 'Major task name (chart)' column; a log with no Maintenance time draws one
+    centred bar per tag. Each is its own `offsetgroup`, so a trace given the same offsetgroup
+    stacks inside that bar.
+
+    `inherited` is {slot: [(retired tool, hours to add, hours already on this chart)]}, drawn
+    as one segment UNDER that slot's build bar. A slot named in `rollups` has no tag of its own
+    and goes last. Tag order (x-axis) is otherwise by TOTAL hours descending, inherited time
+    included, unaffected by the split."""
+    inherited = inherited or {}
     tags = df[tag_col] if tag_col in df.columns else pd.Series("", index=df.index)
     tagged = df[tags != ""]
     tags = tags[tags != ""]
 
-    hours = tagged.groupby(tags)["Hours (exact)"].sum().sort_values(ascending=False)
-    source_projects = tagged.groupby(tags)["Project"].apply(
-        lambda s: sorted({p for p in s.astype(str).str.strip() if p})
-    )
+    own = tagged.groupby(tags)["Hours (exact)"].sum()
+    added = pd.Series({slot: sum(h for _, h, _ in parts) for slot, parts in inherited.items()},
+                      dtype=float)
+    hours = own.add(added, fill_value=0.0).sort_values(ascending=False)
+    order = ([n for n in hours.index if n not in rollups] + [n for n in rollups if n in hours.index])
+    hours = hours.reindex(order)
+    added = added.reindex(order, fill_value=0.0)
 
     fig = go.Figure()
     if len(hours):
         palette = TL_PALETTE_DARK if _DARK else TL_PALETTE
-        if split_maintenance:
-            is_maint = tagged["Category"] == "Maintenance" if "Category" in tagged.columns else pd.Series(False, index=tagged.index)
-            for is_maint_segment, label, color in (
-                (False, "Non-Maintenance", palette[0]),
-                (True, "Maintenance", palette[1 % len(palette)]),
-            ):
-                seg = tagged[is_maint == is_maint_segment]
-                seg_tags = tags.loc[seg.index]
-                seg_hours = seg.groupby(seg_tags)["Hours (exact)"].sum().reindex(hours.index, fill_value=0.0)
-                seg_source = seg.groupby(seg_tags)["Project"].apply(
-                    lambda s: sorted({p for p in s.astype(str).str.strip() if p})
-                ).reindex(hours.index, fill_value=[])
-                fig.add_trace(go.Bar(
-                    x=hours.index, y=seg_hours.values, name=label,
-                    marker_color=color, marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
-                    text=[format_hm(v) if v > 0 else "" for v in seg_hours.values], textposition="inside",
-                    textfont=dict(color=TL_SURFACE, size=10), cliponaxis=False,
-                    hovertext=[
-                        f"<b>{name}</b> — {label} ({format_hm(h)})<br>Project: "
-                        + (", ".join(seg_source.get(name, []) or []) or "—")
-                        for name, h in seg_hours.items()
-                    ],
-                    hoverinfo="text",
-                ))
-            fig.update_layout(showlegend=True)
-        else:
+        major_col = "Major task name (chart)"
+        is_maint = (tagged[major_col] == "Maintenance" if major_col in tagged.columns
+                    else pd.Series(False, index=tagged.index))
+        paired = is_maint.any()
+
+        def label_for(h):
+            # "9h57", not "9h57min", on a paired chart: the full form is wider than a
+            # half-width bar and runs into the taller bar beside it.
+            return format_hm(h).removesuffix("min") if paired else format_hm(h)
+
+        segments = [(False, "Build / development", palette[0])]
+        if paired:
+            segments.append((True, "Maintenance", palette[1 % len(palette)]))
+        seg_hours_by_flag, seg_sources = {}, {}
+        for flag, _, _ in segments:
+            seg = tagged[is_maint == flag]
+            seg_tags = tags.loc[seg.index]
+            seg_hours_by_flag[flag] = seg.groupby(seg_tags)["Hours (exact)"].sum().reindex(
+                hours.index, fill_value=0.0)
+            seg_sources[flag] = seg.groupby(seg_tags)["Project"].apply(
+                lambda s: sorted({p for p in s.astype(str).str.strip() if p})
+            ).reindex(hours.index, fill_value=[])
+        build = seg_hours_by_flag[False]
+        maint = seg_hours_by_flag.get(True, build * 0)
+        stacked = (added > 0) & (build > 0)
+        tallest = max((added + build).max(), maint.max())
+        # A segment thinner than its own label keeps the number in its tooltip only.
+        fits_inside = tallest * 0.06
+
+        def bar(values, text, position, hover, name, color, offsetgroup, **kwargs):
             fig.add_trace(go.Bar(
-                x=hours.index, y=hours.values,
-                # Same themed read as "Hours by project" above -- not a frozen hex literal.
-                marker_color=palette[0],
-                marker_line=dict(color=TL_SURFACE, width=1), width=0.6,
-                text=[format_hm(v) for v in hours.values], textposition="outside",
-                textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
-                hovertext=[
-                    f"<b>{name}</b> ({format_hm(h)})<br>Project: "
-                    + (", ".join(source_projects[name]) or "—")
-                    for name, h in hours.items()
-                ],
-                hoverinfo="text",
+                x=hours.index, y=values, name=name, offsetgroup=offsetgroup,
+                marker_color=color, marker_line=dict(color=TL_SURFACE, width=1),
+                text=text, textposition=position,
+                textfont=dict(color=TL_INK_SECONDARY, size=11),
+                insidetextfont=dict(color="#ffffff", size=11), insidetextanchor="middle",
+                cliponaxis=False,
+                # Without these Plotly shrinks a label to the half-width bar, down to unreadable.
+                textangle=0, constraintext="none",
+                hovertext=hover, hoverinfo="text", **kwargs,
             ))
-        fig.update_yaxes(range=[0, hours.max() * 1.15])
+
+        # First, so it is the bottom of the stack; ranked last in the legend.
+        if added.any():
+            def inherited_hover(slot):
+                parts = inherited.get(slot, [])
+                head = f"<b>{slot}</b> — from retired tools ({format_hm(added[slot])})"
+                return _capped_list_hover(head, [
+                    f"{tool} — {format_hm(h)}"
+                    + (f" (another {format_hm(already)} already counted on this chart)" if already else "")
+                    for tool, h, already in parts])
+
+            bar(added.values,
+                [label_for(v) if v > 0 and (not stacked[n] or v >= fits_inside) else ""
+                 for n, v in added.items()],
+                ["inside" if stacked[n] else "outside" for n in hours.index],
+                [inherited_hover(n) for n in hours.index],
+                "From retired tools", palette[3], "Build / development", legendrank=1001)
+
+        for flag, label, color in segments:
+            seg_hours = seg_hours_by_flag[flag]
+            inside = [flag is False and stacked[n] for n in hours.index]
+            bar(seg_hours.values,
+                [label_for(v) if v > 0 and (not i or v >= fits_inside) else ""
+                 for v, i in zip(seg_hours.values, inside)],
+                ["inside" if i else "outside" for i in inside],
+                [f"<b>{name}</b> — {label} ({format_hm(h)})<br>Project: "
+                 + (", ".join(seg_sources[flag].get(name, []) or []) or "—")
+                 for name, h in seg_hours.items()],
+                label, color, label)
+        fig.update_layout(showlegend=len(fig.data) > 1, legend_traceorder="normal")
+
+        # A slot with more than one segment also gets its sum above it, clear of the taller
+        # bar's own label; a side-by-side pair gets a line spanning both under the sum.
+        totals = 0
+        for at, name in enumerate(hours.index):
+            is_pair = maint[name] > 0 and hours[name] - maint[name] > 0
+            if not (is_pair or stacked[name]):
+                continue
+            totals += 1
+            top = max(maint[name], hours[name] - maint[name])
+            if is_pair:
+                # A category axis takes a tag's position as a number; half of 1 - bargap either
+                # side of it is the pair's own width. The height is in pixels above the bar.
+                fig.add_shape(
+                    type="line", x0=at - 0.375, x1=at + 0.375, ysizemode="pixel", yanchor=top,
+                    y0=21, y1=21, line=dict(color=TL_INK_SECONDARY, width=1),
+                )
+            fig.add_annotation(
+                # On a paired chart a lone stacked bar fills only the left half of its slot.
+                x=at - 0.1875 if paired and not is_pair else name, y=top, yanchor="bottom", yshift=22 if is_pair else 2, showarrow=False,
+                text=f"<b>{format_hm(hours[name])}</b>",
+                font=dict(color=TL_INK_PRIMARY, size=11),
+            )
+        fig.update_yaxes(range=[0, tallest * (1.3 if totals else 1.15)])
     else:
         _empty(fig, empty_text)
     fig.update_xaxes(showgrid=False)
     fig.update_yaxes(title_text="Hours logged", showgrid=True, gridcolor=TL_GRID)
     fig.update_layout(
-        **base_layout(title, width=900, height=450, bgcolor=TL_SURFACE, font_color=TL_INK_PRIMARY),
+        **base_layout(title, width=900, height=450, bgcolor=TL_SURFACE, font_color=TL_INK_PRIMARY,
+                      subtitle=subtitle),
         barmode="stack",
+        # A pair needs more of the slot than a lone bar, or its two labels run into each other.
+        bargap=0.25 if len({t.offsetgroup for t in fig.data}) > 1 else 0.4,
     )
     return fig
 
 
-def fig_hours_by_tool(df):
-    """Hours spent building each tool/AI Skill, read from the time log's 'Tool/AI name' tag
-    -- same shape as 'Hours by project', just grouped by tool instead of project."""
-    return _hours_by_tag(df, "Tool/AI name", "Hours by tool / AI Skill", "No tool/AI time logged yet")
+def _retired_time(df, retired):
+    """-> [(retired tool, its {"status", "tool", "project"}, the time-log rows tagged with it)]
+    for every retired tool (kd.retired_tool_lineage) that has time logged."""
+    if not retired or "Tool/AI name" not in df.columns:
+        return []
+    tags = df["Tool/AI name"].astype(str).str.strip().str.lower()
+    # Each row goes to one tool only: two names that differ just in case claim the same rows.
+    unclaimed = pd.Series(True, index=df.index)
+    found = []
+    for name, info in retired.items():
+        mine = unclaimed & tags.isin(_name_variants(name))
+        unclaimed &= ~mine
+        if df.loc[mine, "Hours (exact)"].sum() > 0:
+            found.append((name, info, df[mine]))
+    return found
 
 
-def fig_hours_by_special_project(df):
-    """Hours spent on each special project, read from the time log's 'Special project
-    name' tag -- same shape as 'Hours by project', just grouped by special project.
-    Each bar is split Maintenance / Non-Maintenance (time log 'Category' column)."""
-    return _hours_by_tag(df, "Special project name", "Hours by special project",
-                          "No special-project time logged yet", split_maintenance=True)
+def _slot_for(name, tags):
+    """The tag already on the chart that means `name`, or `name` itself."""
+    wanted = _name_variants(name)
+    return next((t for t in tags.unique() if t and wanted & _name_variants(t)), name)
+
+
+def fig_hours_by_tool(df, retired=None):
+    """Hours spent on each tool/AI Skill, from the time log's 'Tool/AI name' tag, with
+    Maintenance time beside build time.
+
+    `retired` (kd.retired_tool_lineage) takes each retired tool's own bar away: its time goes
+    under the active tool it evolved into, or failing that into an "Evolved" or "Deprecated"
+    bar, by its retirement tag."""
+    inherited, rollups, elsewhere = {}, ["Evolved", "Deprecated"], False
+    for name, info, rows in _retired_time(df, retired):
+        slot = (_slot_for(info["tool"], df["Tool/AI name"]) if info["tool"]
+                else "Evolved" if info["status"] == "Evolved to other tool" else "Deprecated")
+        inherited.setdefault(slot, []).append((name, rows["Hours (exact)"].sum(), 0.0))
+        df = df.drop(rows.index)
+        elsewhere = elsewhere or bool(info["project"])
+    return _hours_by_tag(
+        df, "Tool/AI name", "Hours by tool / AI Skill", "No tool/AI time logged yet",
+        inherited, rollups,
+        "Some retired-tool time also shows on Hours by special project: don't add the two"
+        if elsewhere else None)
+
+
+def fig_hours_by_special_project(df, retired=None):
+    """Hours spent on each special project, from the time log's 'Special project name' tag,
+    with Maintenance time beside build time.
+
+    `retired` (kd.retired_tool_lineage) adds a retired tool's time under the project it evolved
+    into. Only its rows with no special project of their own: the rest are already here."""
+    inherited = {}
+    if "Special project name" in df.columns:
+        for name, info, rows in _retired_time(df, retired):
+            if not info["project"]:
+                continue
+            on_chart = rows["Special project name"] != ""
+            extra = rows.loc[~on_chart, "Hours (exact)"].sum()
+            if extra > 0:
+                slot = _slot_for(info["project"], df["Special project name"])
+                inherited.setdefault(slot, []).append(
+                    (name, extra, rows.loc[on_chart, "Hours (exact)"].sum()))
+    return _hours_by_tag(
+        df, "Special project name", "Hours by special project", "No special-project time logged yet",
+        inherited,
+        subtitle="Time from retired tools is also counted on Hours by tool: don't add the two"
+        if inherited else None)
 
 
 def _project_bullets(projects, mask, empty_text="(none)"):
@@ -2212,14 +2331,16 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     if any(r["late"] for r in rows):
         fig.add_trace(go.Scatter(
             x=[None], y=[None], mode="markers", name="Late task", legend="legend2",
-            marker=dict(symbol="square", size=12, color=TL_CRITICAL), hoverinfo="skip",
+            # The surface edge is the status swatches' own, so all of them draw the same size.
+            marker=dict(symbol="square", size=12, color=TL_CRITICAL,
+                        line=dict(color=TL_SURFACE, width=2)),
+            hoverinfo="skip",
         ))
-        # xref="container" puts it over the project names, clear of the "today" label, and
-        # y=1.0 keeps it under the title (at the status legend's 1.04 it covered it). The font
-        # is spelled out because Streamlit's theme does not style legend2.
+        # Bottom of the margin the status legend is in, so it can't be read as more of that
+        # list. The font is spelled out because Streamlit's theme does not style legend2.
         fig.update_layout(legend2=dict(
-            orientation="h", xref="container", x=0.01, xanchor="left", y=1.0, yanchor="bottom",
-            font=dict(size=12), itemclick=False, itemdoubleclick=False,
+            x=1.02, y=0, xanchor="left", yanchor="bottom",
+            font=dict(size=12), itemsizing="constant", itemclick=False, itemdoubleclick=False,
             bordercolor=TL_BASELINE, borderwidth=1))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
@@ -2242,6 +2363,9 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     months = (axis_end.year - axis_start.year) * 12 + axis_end.month - axis_start.month + 1
     dtick = "M1" if months <= 26 else "M2" if months <= 48 else "M3"
     fig.update_xaxes(
+        # Stops short of the plot's edge: the last bar's done/total label hangs past the axis
+        # end, and the legends beside the plot would paint over it.
+        domain=[0, 0.96],
         type="date",  # REQUIRED: the bars carry numeric durations in `x` (the dates live in
         # `base`), so plotly.js would autotype this axis as linear, fail to parse the date
         # bases, and draw every bar from the origin. px.timeline forces this for the same reason.
@@ -2258,8 +2382,10 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
         # instead of in its own month. It is also what lets each project's solid progress fill
         # draw on top of its own pale track.
         barmode="overlay", bargap=0.35,
-        margin=dict(l=10, r=60, t=80, b=70),  # room for the angled month labels
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
+        # r: the legends, beside the plot. b: the angled month labels.
+        margin=dict(l=10, r=150, t=80, b=70),
+        legend=dict(font=dict(size=12), itemsizing="constant",
+                    x=1.02, y=1, xanchor="left", yanchor="top"),
     )
     return fig
 

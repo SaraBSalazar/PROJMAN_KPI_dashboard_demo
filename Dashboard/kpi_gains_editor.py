@@ -221,7 +221,9 @@ def _live_facts(name, tools_df, goals_df):
             continue
         for _, row in df.iterrows():
             if kd._name_variants(row[name_col]) & wanted:
-                return bool(row.get("Delivered", False)), _clean(row.get("Delivered to"))
+                delivered = bool(row.get("Delivered", False))
+                # An unticked row's "Delivered to" is only a planned recipient.
+                return delivered, _clean(row.get("Delivered to")) if delivered else ""
     return False, ""
 
 
@@ -262,7 +264,7 @@ def _parent_carryover(parent_tokens, overview, reuse_sheet, tools_df, goals_df):
             name = token  # untracked: the live tracker is the only thing that knows it
         names.append(name)
         parent_delivered, parent_delivered_to = _live_facts(name, tools_df, goals_df)
-        delivered = delivered or parent_delivered or bool(parent_delivered_to)
+        delivered = delivered or parent_delivered
         delivered_to = delivered_to or parent_delivered_to
     return {
         "projects": list(dict.fromkeys(projects)),
@@ -271,6 +273,41 @@ def _parent_carryover(parent_tokens, overview, reuse_sheet, tools_df, goals_df):
         "delivered_to": delivered_to,
         "names": list(dict.fromkeys(names)),
     }
+
+
+# --- Unsaved edits in a page's bulk grid ----------------------------------------------------
+# The Tools and Special Projects pages each have one bulk grid (`grid_key` is its key, or the
+# prefix of it) behind a toggle. Hiding the grid, or any other save that rewrites its file,
+# drops the edits waiting in it.
+
+UNSAVED_GRID_MSG = ("Not saved: the full table further down the page has unsaved changes, and "
+                    "saving here would lose them. Save or discard those first, then save again.")
+
+
+def grid_has_unsaved_edits(grid_key):
+    return any(
+        state.get("edited_rows") or state.get("deleted_rows") or any(state.get("added_rows") or [])
+        for state in (st.session_state[k] for k in st.session_state if str(k).startswith(grid_key))
+    )
+
+
+def guard_grid_toggle(toggle_key, grid_key):
+    """The grid toggle's on_change: switches it back on while the grid holds unsaved edits."""
+    if not st.session_state[toggle_key] and grid_has_unsaved_edits(grid_key):
+        st.session_state[toggle_key] = True
+        st.session_state[f"_{toggle_key}_blocked"] = True
+
+
+def _hide_grid(toggle_key):
+    st.session_state[toggle_key] = False  # not drawing the grid drops its edits
+
+
+def render_grid_hide_blocked(toggle_key):
+    """Says why guard_grid_toggle kept the grid open, with a way to discard its edits."""
+    if st.session_state.pop(f"_{toggle_key}_blocked", False):
+        st.warning("The table has unsaved changes, so it stays open. Save them below, or discard "
+                   "them.", icon="⚠️")
+        st.button("Discard changes and hide the table", on_click=_hide_grid, args=(toggle_key,))
 
 
 def _save_delivered(name, delivered_to, tools_df, goals_df):
@@ -298,7 +335,10 @@ def _save_delivered(name, delivered_to, tools_df, goals_df):
         save(edited)
         # The page's own full grid caches its pending edits against the values it was drawn
         # with -- same pop the card editors do after they write (pages/3_Tools.py).
-        st.session_state.pop(grid_key, None)
+        # The Tools grid's key carries its row names after the prefix.
+        for key in [k for k in st.session_state
+                    if k == grid_key or str(k).startswith(f"{grid_key}_")]:
+            del st.session_state[key]
         return filename
     return None
 
@@ -375,9 +415,8 @@ def render_reuse_editor(name, key_prefix, readonly=False):
     is what makes a card show its own row rather than the last one's. A keyed widget keeps its
     session_state value across reruns and Streamlit then ignores `default=` entirely, so a
     key_prefix that stays put while the card underneath it changes -- the Special Projects
-    page draws one card at a time under a constant "sp", and the Tools gallery numbers its
-    cards by position in the FILTERED frame, so filtering slides a different tool under
-    "tool3" -- left the previous development's picks on screen, ready to be saved onto the new
+    page draws one card at a time under a constant "sp", and the Tools page's retired section
+    does the same under "dep" -- left the previous development's picks on screen, ready to be saved onto the new
     one's row. Folding the id in means that is a different widget, which reads its default
     from the row it belongs to. (Same shape as the `_clearable_date` reseeding fix: whenever a
     widget outlives the thing it is editing, say so in the key.) The section's own open/closed
@@ -579,7 +618,11 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                         st.session_state.pop(carry_key, None)
                     # Only here: a rerun after either message above would wipe it.
                     st.rerun()
-        if saved:
+        # Only `carry` writes to the file behind the page's grid; the rest goes to gains.xlsx.
+        if saved and carry and (grid_has_unsaved_edits("tools_editor")
+                                or grid_has_unsaved_edits("goals_editor")):
+            st.error(UNSAVED_GRID_MSG)
+        elif saved:
             try:
                 _save_reuse(
                     dev_id,

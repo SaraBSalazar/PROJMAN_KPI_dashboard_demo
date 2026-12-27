@@ -29,6 +29,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import openpyxl
 import pandas as pd
@@ -1684,15 +1685,15 @@ def test_parent_carryover():
         (both["projects"], both["delivered_to"]),
         (["GEN_001", "GEN_002"], "Intake Team -- Example Contact")))
 
-    # A parent whose "Delivered to" is filled but whose Delivered box was never ticked still
-    # counts as delivered -- the text says so outright.
+    # A "Delivered to" with the box unticked is only a planned recipient.
     delivered_to_only = pd.DataFrame({
         "Name": ["ghost-told-not-ticked"], "Delivered": [False], "Delivered to": ["Some Group"],
     })
     results.append(check(
-        "_parent_carryover: a 'Delivered to' with the box unticked still counts as Delivered",
-        kge._parent_carryover(["ghost-told-not-ticked"], overview, reuse,
-                               delivered_to_only, goals_df)["delivered"], True))
+        "_parent_carryover: a 'Delivered to' with the box unticked hands down no delivery",
+        [kge._parent_carryover(["ghost-told-not-ticked"], overview, reuse,
+                                delivered_to_only, goals_df)[k]
+         for k in ("delivered", "delivered_to")], [False, ""]))
 
     return results
 
@@ -5141,6 +5142,50 @@ def test_grid_name_problem():
             for label, names, renames, ok in cases]
 
 
+def test_similar_names():
+    cases = [
+        ("case and punctuation", ["qc-dashboard", "QC Dashboard"], [], True),
+        ("a known alias", ["Toolkit", "Open Toolkit"], [], True),
+        ("a near spelling", ["Report Builder", "Report Build"], [], True),
+        ("unrelated names", ["Report Builder", "intake-formatter-agent", "", None], [], False),
+        ("a new version", ["variant-highlighter", "variant-highlighter-v2"], [], False),
+        ("another year", ["Report builder 2026", "Report builder 2027"], [], False),
+        ("a retired predecessor", ["Report Builder", "Report Build"], ["Report Build"], False),
+        ("a retired tool of the same name", ["Foo", "foo"], ["foo"], True),
+    ]
+    kd.NAME_ALIASES["toolkit"] = "open toolkit"  # the app ships with no aliases of its own
+    try:
+        return [check(f"similar_names: {label}", bool(kd.similar_names(names, retired)), found)
+                for label, names, retired, found in cases]
+    finally:
+        del kd.NAME_ALIASES["toolkit"]
+
+
+def test_grid_has_unsaved_edits():
+    real = kge.st
+    results = []
+    cases = [
+        ("no grid drawn", {"other": {"edited_rows": {0: {}}}}, False),
+        ("untouched", {"grid_a": {"edited_rows": {}, "added_rows": [], "deleted_rows": []}}, False),
+        ("an edited cell", {"grid_a": {"edited_rows": {0: {"Name": "x"}}}}, True),
+        ("a deleted row", {"grid_a": {"deleted_rows": [0]}}, True),
+        ("a new row", {"grid_a": {"added_rows": [{"Description": "x"}]}}, True),
+    ]
+    try:
+        for label, state, expected in cases:
+            kge.st = SimpleNamespace(session_state=state)
+            results.append(check(f"grid_has_unsaved_edits: {label}",
+                                  bool(kge.grid_has_unsaved_edits("grid_")), expected))
+        state = {"grid_a": {"deleted_rows": [0]}, "show": False}
+        kge.st = SimpleNamespace(session_state=state)
+        kge.guard_grid_toggle("show", "grid_")
+        results.append(check("guard_grid_toggle: hiding a grid with unsaved edits is undone",
+                              (state["show"], state["_show_blocked"]), (True, True)))
+    finally:
+        kge.st = real
+    return results
+
+
 def test_name_taken_and_open_project_tasks():
     results = [check("name_taken: ignores case and surrounding spaces",
                      [kd.name_taken(n, ["Alpha", "Beta "]) for n in ("ALPHA", " beta", "Gamma")],
@@ -5194,10 +5239,16 @@ def test_tools_page():
             {"ID": "T01", "Project": "Alpha"}, {"ID": "T02", "Project": "Beta"}], {})
         _write_empty_timelog(k)
 
-        def rename_alpha(new):
+        def open_alpha():
+            """The page with Alpha's edit form switched on."""
             at = AppTest.from_file(str(sb.dashboard / "pages" / "3_Tools.py"),
                                    default_timeout=60).run()
-            at.text_input(key="tname_Alpha_0").set_value(new)
+            next(t for t in at.toggle if (t.key or "").startswith("edit_tool_toggle_0_")).set_value(True)
+            return at.run()
+
+        def rename_alpha(new):
+            at = open_alpha()
+            next(w for w in at.text_input if w.key.startswith("tname_Alpha_0_")).set_value(new)
             return next(b for b in at.button if b.label == "💾 Save tool").click().run()
 
         def stored():
@@ -5223,6 +5274,73 @@ def test_tools_page():
         rename_alpha("ALPHA")
         results.append(check("Tools page: a tool can still change its own name's capitals, and "
                               "gains.xlsx follows", stored(), (["ALPHA", "Beta"], ["ALPHA", "Beta"])))
+
+        def cell(col):
+            return k.load_tools()[col].iloc[0]
+
+        def change(col, value):
+            edited = k.load_tools()
+            edited.loc[0, col] = value
+            k.save_tools(edited)
+
+        def widget(at, kind, prefix):
+            return next(w for w in getattr(at, kind) if (w.key or "").startswith(f"{prefix}Alpha_0_"))
+
+        def save_card(at):
+            next(b for b in at.button if b.label == "💾 Save tool").click().run()
+
+        k.save_tools(tools)
+        at = open_alpha()
+        change("Description", "changed elsewhere")
+        at.run()
+        save_card(at)
+        results.append(check("Tools page: saving a card keeps a change made under it",
+                              cell("Description"), "changed elsewhere"))
+        widget(at, "checkbox", "tdelivered_").check()
+        widget(at, "text_input", "tdelto_").set_value("Lab X")
+        save_card(at)
+        ticked = cell("Delivered to")
+        widget(at, "checkbox", "tdelivered_").uncheck()
+        save_card(at)
+        results.append(check("Tools page: unticking Delivered keeps who it was for",
+                              (ticked, cell("Delivered to")), ("Lab X", "Lab X")))
+        change("Delivered to", "Lab Y")
+        at.run()
+        results.append(check("Tools page: no hand-off line on a tool that isn't Delivered",
+                              any("Lab Y" in c.value for c in at.caption), False))
+
+        real, g.grid_has_unsaved_edits = g.grid_has_unsaved_edits, lambda _: True
+        try:
+            at = open_alpha()
+            widget(at, "text_area", "tdesc_").set_value("typed in the card")
+            save_card(at)
+        finally:
+            g.grid_has_unsaved_edits = real
+        results.append(check("Tools page: a card isn't saved over unsaved grid edits",
+                              ([e.value for e in at.error], cell("Description")),
+                              ([g.UNSAVED_GRID_MSG], "changed elsewhere")))
+
+        # AppTest can't type in a grid, so hand the page what one with a nameless row returns.
+        import streamlit as st
+        real, config = st.data_editor, {}
+
+        def nameless_row(df, **kwargs):
+            config.update(kwargs["column_config"])
+            return pd.concat([df, pd.DataFrame([{"Name": None, "Description": "half typed"}])],
+                             ignore_index=True)
+
+        st.data_editor = nameless_row
+        try:
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "3_Tools.py"), default_timeout=60)
+            at.session_state["show_tools_table"] = True
+            at.run()
+            next(b for b in at.button if b.label == "💾 Save changes to tools.xlsx").click().run()
+        finally:
+            st.data_editor = real
+        results.append(check("Tools page: a grid row with no name is refused, and the browser is "
+                              "not told to hold it back",
+                              (any("empty name" in e.value for e in at.error), len(k.load_tools()),
+                               bool(config["Name"].get("required"))), (True, 2, False)))
     return results
 
 
@@ -6025,7 +6143,7 @@ def test_pages_with_an_unreadable_store():
         at = page("2_Special_Projects.py")
         at.session_state["selected_project_name"] = "Alpha"
         at.run().toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
-        at.text_input(key="gname_Alpha").set_value("Gamma")
+        next(w for w in at.text_input if w.label == "Project name").set_value("Gamma")
         next(b for b in at.button if b.label == "💾 Save project").click().run()
         results.append(check("Special Projects: a rename is refused while the task list can't "
                               "be read", (len(at.exception), refused(at), stored()),
@@ -6341,7 +6459,7 @@ def test_special_projects_page():
 
         def rename(at, new):
             at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
-            at.text_input(key="gname_Alpha").set_value(new)
+            next(w for w in at.text_input if w.label == "Project name").set_value(new)
             return next(b for b in at.button if b.label == "💾 Save project").click().run()
 
         at = page().run()
@@ -6356,6 +6474,70 @@ def test_special_projects_page():
         results.append(check("Special Projects page: a name differing only in case is refused",
                               (len(at.error), sorted(k.load_goals()["Project"])),
                               (1, ["Alpha", "Beta", "Closed"])))
+
+        real, g.grid_has_unsaved_edits = g.grid_has_unsaved_edits, lambda _: True
+        try:
+            at = rename(page().run(), "Gamma")
+        finally:
+            g.grid_has_unsaved_edits = real
+        results.append(check("Special Projects page: a card isn't saved over unsaved grid edits",
+                              ([e.value for e in at.error], sorted(k.load_goals()["Project"])),
+                              ([g.UNSAVED_GRID_MSG], ["Alpha", "Beta", "Closed"])))
+
+        import streamlit as st
+        real = st.data_editor
+        st.data_editor = lambda df, **_: df.assign(Project=["  ", *df["Project"][1:]])
+        try:
+            at = page(show_ratings_table=True).run()
+            next(b for b in at.button
+                 if b.label == "💾 Save changes to Special_Projects_Ratings.xlsx").click().run()
+        finally:
+            st.data_editor = real
+        results.append(check("Special Projects page: a name blanked in the ratings table is refused",
+                              (any("empty project name" in e.value for e in at.error),
+                               len(k.load_goals())), (True, 3)))
+
+        at = page().run()
+        at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+        before = k.load_goals()
+        edited = before[k.GOALS_EDIT_COLS].copy()
+        edited.loc[edited["Project"] == "Alpha", "Advantages"] = "changed elsewhere"
+        k.save_goals(edited)
+        at.run()
+        next(b for b in at.button if b.label == "💾 Save project").click().run()
+        results.append(check("Special Projects page: saving the card keeps a change made under it",
+                              k.load_goals().set_index("Project").at["Alpha", "Advantages"],
+                              "changed elsewhere"))
+        k.save_goals(before[k.GOALS_EDIT_COLS])
+
+        def delivery():
+            row = k.load_goals().set_index("Project").loc["Alpha"]
+            return bool(row["Delivered"]), row["Delivered to"]
+
+        def save_delivery(ticked):
+            at = page().run()
+            at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+            next(w for w in at.checkbox if w.label == "Delivered").set_value(ticked)
+            next(w for w in at.text_input if w.label == "Delivered to").set_value("Lab X")
+            next(b for b in at.button if b.label == "💾 Save project").click().run()
+            return delivery()
+
+        results.append(check("Special Projects page: unticking Delivered keeps who it was for",
+                              (save_delivery(True), save_delivery(False)),
+                              ((True, "Lab X"), (False, "Lab X"))))
+        stray = before[k.GOALS_EDIT_COLS].copy()
+        stray.loc[stray["Project"] == "Alpha", "Delivered to"] = "Lab Y"
+        k.save_goals(stray)
+        at = page().run()
+        results.append(check("Special Projects page: no hand-off line on a project that isn't "
+                              "Delivered", any("Lab Y" in c.value for c in at.caption), False))
+        at.session_state["show_ratings_table"] = True
+        at.run()
+        next(b for b in at.button
+             if b.label == "💾 Save changes to Special_Projects_Ratings.xlsx").click().run()
+        results.append(check("Special Projects page: saving the ratings table keeps it too",
+                              delivery(), (False, "Lab Y")))
+        k.save_goals(before[k.GOALS_EDIT_COLS])
 
         st.rerun = rerun
         try:
@@ -6834,18 +7016,79 @@ def test_fig_tools_counts_and_special_project_hours():
     results.append(check("fig_tools_counts: the tooltip counts tools unless told otherwise", hover,
                           ["<b>a</b><br>2 tools", "<b>a</b><br>2 projects"]))
 
-    cols = ["Special project name", "Hours (exact)", "Project", "Category"]
+    cols = ["Special project name", "Hours (exact)", "Project", "Major task name (chart)"]
     fig = kc.fig_hours_by_special_project(pd.DataFrame(columns=cols))
     results.append(check("fig_hours_by_special_project: empty log -> no traces",
                           len(fig.data), 0))
     fig = kc.fig_hours_by_special_project(pd.DataFrame(
-        [["A", 1.0, "P1", "Maintenance"], ["A", 2.0, "P1", "Projects"],
-         ["B", 5.0, "P2", "Projects"], ["", 9.0, "P3", "Projects"]], columns=cols))
+        [["A", 1.0, "P1", "Maintenance"], ["A", 2.0, "P1", "Tools"],
+         ["B", 5.0, "P2", "Tools"], ["", 9.0, "P3", "Tools"]], columns=cols))
     results.append(check(
-        "fig_hours_by_special_project: two stacked traces, untagged rows excluded, ordered "
-        "by total",
+        "fig_hours_by_special_project: build and Maintenance traces, untagged rows excluded, "
+        "ordered by total",
         [(t.name, list(t.x), list(t.y)) for t in fig.data],
-        [("Non-Maintenance", ["B", "A"], [5.0, 2.0]), ("Maintenance", ["B", "A"], [0.0, 1.0])]))
+        [("Build / development", ["B", "A"], [5.0, 2.0]), ("Maintenance", ["B", "A"], [0.0, 1.0])]))
+    results.append(check("fig_hours_by_special_project: the two sit side by side, not stacked",
+                          [t.offsetgroup for t in fig.data], ["Build / development", "Maintenance"]))
+    tool_cols = ["Tool/AI name"] + cols[1:]
+    fig = kc.fig_hours_by_tool(pd.DataFrame(
+        [["T", 1.0, "P1", "Maintenance"], ["T", 2.0, "P1", "Tools"]], columns=tool_cols))
+    results.append(check("fig_hours_by_tool: splits Maintenance too",
+                          [(t.name, list(t.y)) for t in fig.data],
+                          [("Build / development", [2.0]), ("Maintenance", [1.0])]))
+    results.append(check("fig_hours_by_tool: a pair carries a line over both bars and its total",
+                          ([(a.x, a.text) for a in fig.layout.annotations],
+                           [(s.x0, s.x1) for s in fig.layout.shapes]),
+                          ([("T", "<b>3h</b>")], [(-0.375, 0.375)])))
+    fig = kc.fig_hours_by_tool(pd.DataFrame([["T", 2.0, "P1", "Tools"]], columns=tool_cols))
+    results.append(check("fig_hours_by_tool: no Maintenance time -> one trace, no legend",
+                          (len(fig.data), fig.layout.showlegend), (1, False)))
+    sp_cols = tool_cols[:1] + ["Special project name"] + tool_cols[1:]
+    log = pd.DataFrame([["old", "", 4.0, "P1", "Tools"], ["old", "New SP", 1.0, "P1", "Tools"],
+                        ["gone", "", 2.0, "P1", "Maintenance"], ["heir", "", 3.0, "P1", "Tools"],
+                        ["", "New SP", 5.0, "P1", "Tools"]], columns=sp_cols)
+    lineage = {"old": {"status": "Evolved to other tool", "tool": "heir", "project": "New SP"},
+               "gone": {"status": "Deprecated", "tool": None, "project": None}}
+    fig = kc.fig_hours_by_tool(log, lineage)
+    results.append(check(
+        "fig_hours_by_tool: retired time sits under its successor, the rest in a last bar",
+        [(t.name, {x: y for x, y in zip(t.x, t.y) if y}) for t in fig.data],
+        [("From retired tools", {"heir": 5.0, "Deprecated": 2.0}),
+         ("Build / development", {"heir": 3.0})]))
+    fig = kc.fig_hours_by_special_project(log, lineage)
+    results.append(check(
+        "fig_hours_by_special_project: an hour already on the project's bar is not added again",
+        [(t.name, list(t.y)) for t in fig.data],
+        [("From retired tools", [4.0]), ("Build / development", [6.0])]))
+    tools = pd.DataFrame({"Name": ["a", "b", "c", "d"],
+                          "Status": ["Evolved to other tool", "Evolved to other tool", "",
+                                     "Deprecated"]})
+    gains = {"developments": pd.DataFrame({"ID": ["T1", "T2", "T3", "SP1"],
+                                           "Project": ["a", "b", "c", "S"],
+                                           "Category": ["Tools"] * 3 + ["Special Project"]}),
+             "reuse": pd.DataFrame({"ID": ["T2", "T3", "SP1"], "came_from_relations": [
+                 {"T1": "evolved"}, {"b": "evolved"}, {"b": "evolved"}]})}
+    lineage = kd.retired_tool_lineage(tools, gains)
+    results.append(check(
+        "retired_tool_lineage: follows a retired successor on to an active tool and a project",
+        (lineage["a"]["tool"], lineage["a"]["project"], lineage["d"]["tool"], sorted(lineage)),
+        ("c", "S", None, ["a", "b", "d"])))
+    log = pd.DataFrame([["Foo", "", 5.0, "P1", "Tools"], ["bar", "", 2.0, "P1", "Tools"],
+                        ["Toolkit", "", 1.0, "P1", "Tools"]], columns=sp_cols)
+    tools = pd.DataFrame({"Name": ["Foo", "foo", "Bar", "BAR", "Open Toolkit"],
+                          "Status": ["", "Deprecated", "Deprecated", "Deprecated", "Deprecated"]})
+    kd.NAME_ALIASES["open toolkit"] = "toolkit"  # the app ships with no aliases of its own
+    try:
+        fig = kc.fig_hours_by_tool(log, kd.retired_tool_lineage(tools))
+    finally:
+        del kd.NAME_ALIASES["open toolkit"]
+    results.append(check(
+        "fig_hours_by_tool: an active tool keeps its time over a retired one of the same name; "
+        "retired names count each row once and match known aliases",
+        [(t.name, {x: y for x, y in zip(t.x, t.y) if y}) for t in fig.data],
+        [("From retired tools", {"Deprecated": 3.0}), ("Build / development", {"Foo": 5.0})]))
+    results.append(check("tag_options: Maintenance is pickable before any row uses it",
+                          "Maintenance" in kd.tag_options(pd.DataFrame(), {})["major_tasks"], True))
     return results
 
 
@@ -6940,6 +7183,8 @@ def main():
     all_results += test_save_goals()
     all_results += test_unreadable_goal_dates_survive_a_save()
     all_results += test_grid_name_problem()
+    all_results += test_similar_names()
+    all_results += test_grid_has_unsaved_edits()
     all_results += test_name_taken_and_open_project_tasks()
     all_results += test_rename_development()
     all_results += test_pages_with_an_unreadable_store()

@@ -2,6 +2,10 @@
 from ../Data/tools.xlsx, with a visual breakdown by type of tool, use, and project origin
 plus a filterable gallery and a full-table editor."""
 
+import hashlib
+import re
+from functools import partial
+
 import pandas as pd
 import streamlit as st
 
@@ -27,13 +31,22 @@ def _clean(value):
     return "" if v in ("", "nan", "None") else v
 
 
-def render_tool_card(row, faded=False):
+def _md_escape(text):
+    """Backslash-escape markdown punctuation so free text like `my_tool*` prints as typed
+    instead of formatting (st.markdown reads `_`/`*`/`[`/`:` as syntax). URLs are left
+    alone so they stay clickable."""
+    parts = re.split(r"(https?://[^\s\[\]<>]+)", text)  # odd positions are the URLs
+    return "".join(part if i % 2 else re.sub(r"([\\`*_\[\]<>$~:#])", r"\\\1", part)
+                   for i, part in enumerate(parts))
+
+
+def render_tool_card(row, faded=False, successors=()):
     """`faded=True` (the Deprecated/Evolved section) grays the whole card out via markdown's
     :gray[] rather than real CSS opacity -- Streamlit widgets can't be wrapped in an injected
     <div> across multiple st calls, so this is the robust way to make a card read as secondary."""
     status = _clean(row["Status"])
-    retired = status in kd.TOOL_STATUS_OPTIONS and status != ""
-    name = _clean(row["Name"])
+    retired = status in kd.TOOL_STATUS_OPTIONS[1:]
+    name = _md_escape(_clean(row["Name"]))
     title = f"### {name}" if not faded else f"### :gray[{name}]"
     st.markdown(title)
     # "Delivered to"/the independent Delivered flag are shown regardless of Status -- a tool
@@ -41,15 +54,13 @@ def render_tool_card(row, faded=False):
     # or both; see kd.TOOL_STATUS_OPTIONS' own comment) -- so neither ever gates on `status`.
     status_bits = []
     if status == "Deprecated":
-        reason = _clean(row["Why deprecated"])
+        reason = _md_escape(_clean(row["Why deprecated"]))
         status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
     elif status == "Evolved to other tool":
-        status_bits.append("🌱 Evolved to other tool")
-    delivered_to = _clean(row["Delivered to"])
-    if delivered_to:
-        status_bits.append(f"📦 Delivered to {delivered_to}")
-    elif bool(row.get("Delivered", False)):
-        status_bits.append("📦 Delivered")
+        status_bits.append("🌱 Evolved to " + (_md_escape(", ".join(successors)) or "other tool"))
+    if bool(row.get("Delivered", False)):
+        delivered_to = _md_escape(_clean(row["Delivered to"]))
+        status_bits.append(f"📦 Delivered to {delivered_to}" if delivered_to else "📦 Delivered")
     # "Active" is independent of Status/Delivered (see TOOL_STATUS_OPTIONS' own comment) --
     # only worth a caption when it's the exception (not active), same as the retirement tag/
     # Delivered only ever show up here when true.
@@ -67,28 +78,34 @@ def render_tool_card(row, faded=False):
         ) if part
     )
     if meta:
-        st.caption(meta)
+        st.caption(_md_escape(meta))
 
-    desc_lines = [p.strip() for p in _clean(row["Description"]).split(";") if p.strip()]
+    desc_lines = [_md_escape(p.strip()) for p in _clean(row["Description"]).split(";") if p.strip()]
+    limitations = _md_escape(_clean(row["Limitations"]))
+    future_gain = _md_escape(_clean(row["Future gain"]))
     if faded:
         for part in desc_lines:
             st.markdown(f":gray[- {part}]")
-        if _clean(row["Limitations"]):
-            st.markdown(f":gray[**-** {_clean(row['Limitations'])}]")
-        if _clean(row["Future gain"]):
-            st.markdown(f":gray[**→** {_clean(row['Future gain'])}]")
+        if limitations:
+            st.markdown(f":gray[**-** {limitations}]")
+        if future_gain:
+            st.markdown(f":gray[**→** {future_gain}]")
     else:
         for part in desc_lines:
             st.markdown(f"- {part}")
-        if _clean(row["Limitations"]):
-            st.markdown(f":red[**-** {_clean(row['Limitations'])}]")
-        if _clean(row["Future gain"]):
-            st.markdown(f":blue[**→** {_clean(row['Future gain'])}]")
+        if limitations:
+            st.markdown(f":red[**-** {limitations}]")
+        if future_gain:
+            st.markdown(f":blue[**→** {future_gain}]")
 
     steps = kd.parse_tool_steps(row["Steps"])
     if steps:
-        st.dataframe(pd.DataFrame(steps, columns=kd.TOOL_STEPS_COLUMNS),
-                     hide_index=True, width="stretch")
+        # Keyed by the tool: without a key the label is the expander's identity, so two tools
+        # with the same step count would share one open/closed state.
+        with st.expander(f"Steps breakdown ({len(steps)})",
+                         key=f"tool_steps_{row.name}_{_clean(row['Name'])}"):
+            st.dataframe(pd.DataFrame(steps, columns=kd.TOOL_STEPS_COLUMNS),
+                         hide_index=True, width="stretch")
 
 
 def pick_or_new(label, options, current, key):
@@ -106,14 +123,18 @@ def pick_or_new(label, options, current, key):
 
 
 def render_tool_editor(tools_df, row):
-    """The pencil under a tool's card: opens that tool's full record for editing in place,
+    """The "Edit this tool" switch in a tool's card: opens that tool's full record for editing in place,
     renaming included, and saves straight back to tools.xlsx."""
     current = _clean(row["Name"])
-    # The row index too, so two rows with the same name can't collide on a widget key.
-    key = f"{current}_{row.name}"
+    # The row index too, so two rows with the same name can't collide on a widget key. And the
+    # row's content: a keyed widget ignores value=/index= once it has state, so a row changed
+    # elsewhere (the grid, Excel) must get new widgets, or saving writes the old values back.
+    content = hashlib.md5(repr(row.tolist()).encode()).hexdigest()[:8]
+    key = f"{current}_{row.name}_{content}"
     names = sorted({_clean(n) for n in tools_df["Name"] if _clean(n)})
 
-    with st.expander("✏️ Edit this tool"):
+    # Keyed without the row's content, unlike the form below, so it stays on after a save.
+    if st.toggle("✏️ Edit this tool", key=f"edit_tool_toggle_{row.name}_{current}"):
         with st.form(f"edit_tool_{key}"):
             new_name = st.text_input("Name", value=current, key=f"tname_{key}")
             description = st.text_area(
@@ -164,6 +185,7 @@ def render_tool_editor(tools_df, row):
             delivered_to = st.text_input(
                 "Delivered to", value=_clean(row["Delivered to"]), key=f"tdelto_{key}",
                 placeholder="who/what group or person it was handed off to, e.g. Intake Team -- Example Contact",
+                help="Saved either way; shown as delivered only once Delivered is ticked.",
             )
             active = st.checkbox(
                 "Active in ADA use", value=bool(row.get("Active", True)), key=f"tactive_{key}",
@@ -178,6 +200,8 @@ def render_tool_editor(tools_df, row):
                     st.error("Name can't be empty.")
                 elif clean_name != current and kd.name_taken(clean_name, others):
                     st.error(f"Another tool is already called \"{clean_name}\" — pick a different name.")
+                elif kge.grid_has_unsaved_edits("tools_editor_"):
+                    st.error(kge.UNSAVED_GRID_MSG)
                 else:
                     edited = tools_df.copy()
                     mask = edited.index == row.name  # by row, not name: names can repeat
@@ -208,10 +232,64 @@ def render_tool_editor(tools_df, row):
                                     "locked by OneDrive). Close it, then change the name by hand in "
                                     "the Project column of its Overview sheet."
                                 )
+                        picked = (st.session_state.get("tools_selected"),
+                                  st.session_state.get("tools_selected_retired"))
+                        if clean_name != current and current in picked:
+                            # The gallery's selectbox follows the new name on the next run.
+                            st.session_state["_renamed_tool"] = clean_name
                         # The grid below caches its own edits against the old values.
-                        st.session_state.pop("tools_editor", None)
+                        for k in [k for k in st.session_state if str(k).startswith("tools_editor_")]:
+                            del st.session_state[k]
                         st.success("Saved to tools.xlsx. Reloading...")
                         st.rerun()
+
+
+def select_tool(frame, key, renamed_to=None, placeholder="All tools — pick one to focus"):
+    """The clearable "Select tool" dropdown over `frame`'s names; returns the picked row, or None
+    when there is none to show. A first visit picks the first name, and so does a pick that is no
+    longer on offer (filtered out, retired, renamed in the grid). A box cleared by hand stays
+    cleared: its key exists and holds None, unlike a first visit's missing key."""
+    names = sorted({_clean(n) for n in frame["Name"] if _clean(n)}, key=str.lower)
+    if not names:
+        return None
+    if renamed_to in names:
+        st.session_state[key] = renamed_to
+    elif key not in st.session_state or st.session_state[key] not in [None, *names]:
+        st.session_state[key] = names[0]
+    picked = st.selectbox("Select tool", names, index=None, placeholder=placeholder,
+                          key=key, persist_state="session")
+    return None if picked is None else frame[frame["Name"].map(_clean) == picked].iloc[0]
+
+
+def _open_from_list(list_key, select_key, names):
+    """Ticking a row in `tool_list` picks that tool in its dropdown. A callback, because the
+    dropdown's key can only be written before the dropdown is drawn."""
+    rows = st.session_state[list_key]["selection"]["rows"]
+    if rows:
+        st.session_state[select_key] = names[rows[0]]
+
+
+def tool_list(frame, select_key):
+    """One line per tool, shown while the "Select tool" box over `frame` is cleared."""
+    ordered = frame.sort_values("Name", key=lambda s: s.map(_clean).str.lower())
+    ordered = ordered[ordered["Name"].map(_clean) != ""]
+    table = pd.DataFrame({c: ordered[c].map(_clean) for c in ("Name", "Type of tool", "Use", "Status")})
+    # A blank Status only means "not retired": "Active" is its own column, as on the card.
+    in_use = ordered["Active"].astype(bool)
+    table.loc[(table["Status"] == "") & in_use, "Status"] = "(active)"
+    table.loc[(table["Status"] == "") & ~in_use, "Status"] = "(not active)"
+    names = table["Name"].tolist()
+    # The selection is a row position, so the key names which tool is in which row.
+    list_key = f"{select_key}_list_" + "|".join(names)
+    st.caption("Tick a row to open that tool's card.")
+    st.dataframe(table, hide_index=True, width="stretch", key=list_key,
+                 selection_mode="single-row", on_select=partial(_open_from_list, list_key, select_key, names),
+                 alt="One line per tool: name, type of tool, use and status.")
+
+
+def _dismiss_similar(pairs):
+    st.session_state["similar_tools_dismissed"] = (
+        st.session_state.get("similar_tools_dismissed", []) + pairs)
 
 
 ks.header("Tools & AI Skills")
@@ -241,9 +319,29 @@ if tools_deleted_warning:
         "if you want to decide what happens to that history.",
         icon="⚠️",
     )
+retired_names = tools_df.loc[tools_df["Status"].map(_clean).isin(kd.TOOL_STATUS_OPTIONS[1:]), "Name"]
+similar = [] if READONLY else [
+    pair for pair in kd.similar_names(tools_df["Name"].map(_clean), retired_names)
+    if pair not in st.session_state.get("similar_tools_dismissed", [])]
+if similar:
+    pairs = "; ".join(f'"{_md_escape(a)}" and "{_md_escape(b)}"' for a, b in similar)
+    same = any(a == b for a, b in similar)
+    st.warning(
+        f"Tools with the same or similar names: {pairs}. If two rows are one tool, delete the "
+        "extra one in the full tools table below."
+        + (" Where two names are identical, only the first one's card can be opened: rename one if "
+           "they are different tools." if same else ""),
+        icon="⚠️",
+    )
+    different = [(a, b) for a, b in similar if a != b]
+    if different:
+        st.button("They're different tools", on_click=_dismiss_similar, args=(different,),
+                  help="Hides this for the rest of the session.")
 
 if not len(tools_df):
-    st.info("tools.xlsx has no rows yet — add your first tool below.")
+    st.info("tools.xlsx has no rows yet." if READONLY else
+            "tools.xlsx has no rows yet — turn on \"Show the full tools table\" below to add your "
+            "first tool.")
 else:
     is_retired = tools_df["Status"].astype(str).str.strip().isin(kd.TOOL_STATUS_OPTIONS[1:])
     active_tools = tools_df[~is_retired]
@@ -251,12 +349,15 @@ else:
 
     # --- Overview: headline numbers + breakdown charts --------------------------------------
     # Retired tools (Deprecated or Evolved to other tool) are still on record (full table,
-    # editable), but a retired tool isn't part of "what's built and in use" -- the overview/
-    # gallery count and chart only active ones, the same way a closed project drops out of the
-    # turnaround page's live figures.
+    # editable), but a retired tool isn't part of "what's built and in use" -- the tiles, the
+    # breakdown charts and the gallery cover only active ones, the same way a closed project
+    # drops out of the turnaround page's live figures. The hours chart is the exception: time
+    # spent on a retired tool is kept, under what it evolved into.
     anchor("tools-overview")
-    types = active_tools["Type of tool"].astype(str).str.strip()
-    n_ai_skills = int(types.str.contains("AI Skill", case=False, na=False).sum())
+    types = active_tools["Type of tool"].astype(str).str.strip().replace("nan", "")
+    # "Tool-AI" is an AI Skill too; the snapshot's tools_panel
+    # counts the same way (export_snapshot.py, n_ai).
+    n_ai_skills = int(types.str.contains(r"AI Skill|Tool-AI", case=False, na=False).sum())
     built_vals = active_tools["Built in"].astype(str).str.strip().replace("nan", "")
     latest_period = max((v for v in built_vals if v), default="")
     m1, m2, m3, m4 = st.columns(4)
@@ -268,32 +369,54 @@ else:
     m4.metric(f"Built in {latest_period}" if latest_period else "Built this period",
               int((built_vals == latest_period).sum()) if latest_period else 0)
 
-    timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
-    st.caption("Hours actually spent building each tool/AI Skill, from the personal time "
-               "log's Tool/AI name tag. Hover a bar to see which project(s) that time was logged under.")
-    st.plotly_chart(kc.fig_hours_by_tool(timelog_df), width="stretch")
+    try:
+        timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
+    except (FileNotFoundError, PermissionError):
+        st.warning("Couldn't read track_time.csv (missing, open in Excel, or locked by OneDrive), "
+                   "so the hours-per-tool chart is hidden. Refresh this page once it's closed.",
+                   icon="⚠️")
+    else:
+        st.caption("Hours actually spent on each tool/AI Skill, from the personal time log's "
+                   "Tool/AI name tag. Hover a bar to see which project(s) that time was logged "
+                   "under, or which retired tools it came from.")
+        try:
+            gains = kcache.load_expected_gains()
+        except (FileNotFoundError, PermissionError):
+            gains = None
+        st.plotly_chart(kc.fig_hours_by_tool(timelog_df, kd.retired_tool_lineage(tools_df, gains)),
+                        width="stretch",
+                        alt="Bars of personal hours per tool or AI Skill, with build time and "
+                            "Maintenance time side by side. A retired tool's time is stacked under "
+                            "the tool it evolved into, or gathered in an Evolved or Deprecated bar. "
+                            "Hover a bar to see where its time comes from.")
 
     st.caption("Hover a bar to see which tools it covers.")
     c1, c2, c3 = st.columns(3)
     with c1:
         st.plotly_chart(kc.fig_tools_counts(active_tools["Type of tool"], "By type of tool",
-                                            PALETTE[0], names=active_tools["Name"]), width="stretch")
+                                            PALETTE[0], names=active_tools["Name"]), width="stretch",
+                        alt="Bars counting active tools by type of tool; the longest bar is the most "
+                            "common type. Hover a bar to list its tools.")
     with c2:
         st.plotly_chart(kc.fig_tools_counts(active_tools["Use"], "By use",
-                                            PALETTE[2], names=active_tools["Name"]), width="stretch")
+                                            PALETTE[2], names=active_tools["Name"]), width="stretch",
+                        alt="Bars counting active tools by use; the longest bar is the most common "
+                            "use. Hover a bar to list its tools.")
     with c3:
         st.plotly_chart(kc.fig_tools_counts(active_tools["Project Origin"], "By project origin",
-                                            PALETTE[1], names=active_tools["Name"]), width="stretch")
+                                            PALETTE[1], names=active_tools["Name"]), width="stretch",
+                        alt="Bars counting active tools by the project they came from; the longest bar "
+                            "is the project that produced the most. Hover a bar to list its tools.")
 
     # --- Gallery: filterable cards -----------------------------------------------------------
     st.subheader("Gallery", anchor="tools-gallery")
     f1, f2, _ = st.columns([1.2, 1.2, 2])
     type_options = sorted({_clean(v) for v in active_tools["Type of tool"] if _clean(v)})
     use_options = sorted({_clean(v) for v in active_tools["Use"] if _clean(v)})
-    type_filter = f1.multiselect("Type of tool", type_options, key="tools_type_filter")
-    use_filter = f2.multiselect("Use", use_options, key="tools_use_filter")
-    if not READONLY:
-        st.caption("Use the ✏️ under a card to edit that tool — changes save to tools.xlsx.")
+    type_filter = f1.multiselect("Type of tool", type_options, key="tools_type_filter",
+                                 persist_state="session")
+    use_filter = f2.multiselect("Use", use_options, key="tools_use_filter",
+                                persist_state="session")
 
     shown = active_tools
     if type_filter:
@@ -301,112 +424,149 @@ else:
     if use_filter:
         shown = shown[shown["Use"].astype(str).str.strip().isin(use_filter)]
 
-    if not len(shown):
+    renamed_to = st.session_state.pop("_renamed_tool", None)
+    row = select_tool(shown, "tools_selected", renamed_to)
+    if shown.empty:
         st.caption("No tools match the selected filters.")
-    cols = st.columns(2)
-    for i, (_, row) in enumerate(shown.iterrows()):
-        with cols[i % 2]:
+    elif row is None:
+        tool_list(shown, "tools_selected")
+    else:
+        if not READONLY:
+            st.caption("Switch on ✏️ in a card to edit that tool — changes save to tools.xlsx.")
+        cards = [row]
+        # With a filter on, every match is shown: the picked one first, then the rest by name.
+        if type_filter or use_filter:
+            others = shown.drop(row.name)
+            others = others.sort_values("Name", key=lambda s: s.map(_clean).str.lower())
+            cards += [other for _, other in others.iterrows()]
+        for card in cards:
             with st.container(border=True):
-                render_tool_card(row)
+                render_tool_card(card)
                 if not READONLY:
-                    render_tool_editor(tools_df, row)
-                    kge.render_reuse_editor(_clean(row["Name"]), f"tool{i}", READONLY)
+                    render_tool_editor(tools_df, card)
+                    # By row, so a tool keeps its panel's state wherever its card sits.
+                    kge.render_reuse_editor(_clean(card["Name"]), f"tool{card.name}")
 
     # --- Retired: same full card, just faded, and out of the counts/charts above ------------
     if len(retired_tools):
         with st.expander(f"🗃️ Retired ({len(retired_tools)})", expanded=False):
             st.caption("No longer the thing to reach for, for whatever reason — kept here "
                        "for the record rather than deleted.")
-            dep_cols = st.columns(2)
-            for i, (_, row) in enumerate(retired_tools.iterrows()):
-                with dep_cols[i % 2]:
-                    with st.container(border=True):
-                        render_tool_card(row, faded=True)
-                        if not READONLY:
-                            render_tool_editor(tools_df, row)
-                            kge.render_reuse_editor(_clean(row["Name"]), f"dep{i}", READONLY)
+            row = select_tool(retired_tools, "tools_selected_retired", renamed_to,
+                              placeholder="All retired tools — pick one to focus")
+            if row is None:
+                tool_list(retired_tools, "tools_selected_retired")
+            else:
+                with st.container(border=True):
+                    try:
+                        successors = kd.evolved_successors(kcache.load_expected_gains(), _clean(row["Name"]))
+                    except (FileNotFoundError, PermissionError):
+                        successors = []  # gains.xlsx locked: the tag alone still shows
+                    render_tool_card(row, faded=True, successors=successors)
+                    if not READONLY:
+                        render_tool_editor(tools_df, row)
+                        kge.render_reuse_editor(_clean(row["Name"]), "dep")
 
 # --- Full table ------------------------------------------------------------------------------
 st.subheader("All tools", anchor="tools-table")
-if READONLY:
-    st.dataframe(tools_df, width="stretch", hide_index=True)
-else:
-    st.caption("Edit any cell, or add a new row (Name is required), then save.")
-    edited = st.data_editor(
-        tools_df, num_rows="dynamic", width="stretch", key="tools_editor",
-        column_config={
-            "Name": st.column_config.TextColumn("Name", required=True),
-            "Description": st.column_config.TextColumn("Description", width="large"),
-            "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
-            "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
-            "Delivered to": st.column_config.TextColumn("Delivered to"),
-            "Why deprecated": st.column_config.TextColumn("Why deprecated"),
-            "Active": st.column_config.CheckboxColumn("Active", default=True),
-        },
-    )
-    if st.button("💾 Save changes to tools.xlsx"):
-        # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet -- give
-        # it one right away, same as every pre-existing tool now has (see pages/9_Data_Health.py's
-        # backfill), so this gap can't reopen one new tool at a time.
-        #
-        # Genuinely new vs. a renamed existing row vs. a deleted one all come from the grid's
-        # OWN edited_rows/added_rows/deleted_rows (st.session_state["tools_editor"]), not from
-        # diffing Name sets before/after -- a before/after diff can't tell a rename apart from a
-        # brand-new tool that happens to share no name with anything on the sheet, and treating
-        # a rename as "new" gave the same development a second, blank gains.xlsx row under its
-        # new name while the first sat orphaned under the old one (see
-        # kge.rename_development's own docstring).
-        editor_state = st.session_state.get("tools_editor", {})
-        orig_names = tools_df["Name"].astype(str).str.strip()
-        renames = []
-        for pos, changes in (editor_state.get("edited_rows") or {}).items():
-            if "Name" not in changes or pos not in orig_names.index:
-                continue
-            old, new = orig_names.loc[pos], str(changes["Name"]).strip()
-            if old and new and old != new:
-                renames.append((old, new))
-        new_names = [
-            str((r or {}).get("Name", "")).strip()
-            for r in (editor_state.get("added_rows") or [])
-        ]
-        new_names = [n for n in new_names if n]
-        deleted_names = [
-            orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
-            if pos in orig_names.index and orig_names.loc[pos]
-        ]
-        name_problem = kd.grid_name_problem(orig_names, edited["Name"], renames)
-        if name_problem:
-            st.error(name_problem)
-        else:
-            try:
-                kd.save_tools(edited)
-            except PermissionError:
-                st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
-                         "Close it and click Save again; your edits are still in the table above.")
+# Collapsed by default: the editable grid is the heaviest thing on the page to draw, and the
+# single per-tool card above (with its own editor) now covers day-to-day editing, so this
+# table is only drawn on request.
+if st.toggle("Show the full tools table" + ("" if READONLY else " (add or bulk-edit tools here)"),
+             key="show_tools_table", persist_state="session",
+             on_change=kge.guard_grid_toggle, args=("show_tools_table", "tools_editor_")):
+    kge.render_grid_hide_blocked("show_tools_table")
+    if READONLY:
+        st.dataframe(tools_df, width="stretch", hide_index=True)
+    else:
+        st.caption("Edit any cell, or add a new row (Name is required), then save.")
+        # Pending edits are stored by row position, so the key names which tool is in which row
+        # (same shape as kge.render_gain_toggles' row_sig).
+        row_sig = "|".join(tools_df["Name"].astype(str))
+        grid_key = f"tools_editor_{row_sig}"
+        edited = st.data_editor(
+            tools_df, num_rows="dynamic", width="stretch", key=grid_key,
+            column_config={
+                # Not required=True: the browser then holds back a new row with no name, so Save
+                # would drop it without the message below.
+                "Name": st.column_config.TextColumn("Name"),
+                "Description": st.column_config.TextColumn("Description", width="large"),
+                "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+                "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
+                "Delivered to": st.column_config.TextColumn("Delivered to"),
+                "Why deprecated": st.column_config.TextColumn("Why deprecated"),
+                "Active": st.column_config.CheckboxColumn("Active", default=True),
+            },
+        )
+        if st.button("💾 Save changes to tools.xlsx"):
+            # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet -- give
+            # it one right away, same as every pre-existing tool now has (see pages/9_Data_Health.py's
+            # backfill), so this gap can't reopen one new tool at a time.
+            #
+            # Genuinely new vs. a renamed existing row vs. a deleted one all come from the grid's
+            # OWN edited_rows/added_rows/deleted_rows (st.session_state[grid_key]), not from
+            # diffing Name sets before/after -- a before/after diff can't tell a rename apart from a
+            # brand-new tool that happens to share no name with anything on the sheet, and treating
+            # a rename as "new" gave the same development a second, blank gains.xlsx row under its
+            # new name while the first sat orphaned under the old one (see
+            # kge.rename_development's own docstring).
+            editor_state = st.session_state.get(grid_key, {})
+            orig_names = tools_df["Name"].astype(str).str.strip()
+            renames = []
+            for pos, changes in (editor_state.get("edited_rows") or {}).items():
+                if "Name" not in changes or pos not in orig_names.index:
+                    continue
+                old, new = orig_names.loc[pos], str(changes["Name"]).strip()
+                if old and new and old != new:
+                    renames.append((old, new))
+            new_names = [
+                str((r or {}).get("Name", "")).strip()
+                for r in (editor_state.get("added_rows") or [])
+            ]
+            new_names = [n for n in new_names if n]
+            deleted_names = [
+                orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
+                if pos in orig_names.index and orig_names.loc[pos]
+            ]
+            # save_tools drops nameless rows, so a name blanked to spaces would delete the tool
+            # without the "Removed from tools.xlsx" notice.
+            if (edited["Name"].map(_clean) == "").any():
+                name_problem = ("Not saved: a row has an empty name. Give it a name, or delete the "
+                                "row, then save again.")
             else:
-                problems = []
-                for old, new in renames:
-                    try:
-                        kge.rename_development(old, new)
-                    except PermissionError:
-                        problems.append(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
-                                        "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
-                                        "Rename it there by hand once it's closed.")
-                for name in new_names:
-                    try:
-                        kge.add_development(name, "Tools", "", "", "")
-                    except PermissionError:
-                        problems.append(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
-                                        "it's open in Excel (or locked by OneDrive). Add it from the "
-                                        "Gains & Outputs page once it's closed.")
-                if problems:
-                    # Parked, not drawn here: the rerun below would wipe it.
-                    st.session_state["gains_rename_warning"] = "\n\n".join(problems)
-                # Deleting a tool here never touches gains.xlsx -- whether an orphaned gains-store
-                # row should then be removed or kept as history is the user's call, not a default
-                # to guess at (unlike a rename or a genuinely new row, both of which have one
-                # obviously-right thing to do).
-                if deleted_names:
-                    st.session_state["tools_deleted_warning"] = deleted_names
-                st.success("Saved. Reloading...")
-                st.rerun()
+                name_problem = kd.grid_name_problem(orig_names, edited["Name"], renames)
+            if name_problem:
+                st.error(name_problem)
+            else:
+                try:
+                    kd.save_tools(edited)
+                except PermissionError:
+                    st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
+                             "Close it and click Save again; your edits are still in the table above.")
+                else:
+                    problems = []
+                    for old, new in renames:
+                        try:
+                            kge.rename_development(old, new)
+                        except PermissionError:
+                            problems.append(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
+                                            "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
+                                            "Rename it there by hand once it's closed.")
+                    for name in new_names:
+                        try:
+                            kge.add_development(name, "Tools", "", "", "")
+                        except PermissionError:
+                            problems.append(f"tools.xlsx saved, but couldn't add \"{name}\" to gains.xlsx -- "
+                                            "it's open in Excel (or locked by OneDrive). Add it from the "
+                                            "Gains & Outputs page once it's closed.")
+                    if problems:
+                        # Parked, not drawn here: the rerun below would wipe it.
+                        st.session_state["gains_rename_warning"] = "\n\n".join(problems)
+                    # Deleting a tool here never touches gains.xlsx -- whether an orphaned gains-store
+                    # row should then be removed or kept as history is the user's call, not a default to
+                    # guess at (unlike a rename or a genuinely new row, both of which have one
+                    # obviously-right thing to do).
+                    if deleted_names:
+                        st.session_state["tools_deleted_warning"] = deleted_names
+                    st.success("Saved. Reloading...")
+                    st.rerun()
