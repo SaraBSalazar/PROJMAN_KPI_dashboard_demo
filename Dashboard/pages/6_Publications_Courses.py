@@ -40,19 +40,9 @@ ks.header("Publications & Courses",
           "Papers, courses, conferences and juries — logged per reporting period, tagged with "
           "the projects behind them")
 
-periods = kcache.discover_periods()
-if not periods:
-    st.error("No reporting-period sheets found in any KPI*.xlsx file in ../Data.")
-    st.stop()
-
-period_labels = [p["label"] for p in periods]
-default_period_label = st.session_state.get("selected_period", period_labels[0])
-if default_period_label not in period_labels:
-    default_period_label = period_labels[0]
-period_label = st.selectbox(
-    "Reporting period", period_labels, index=period_labels.index(default_period_label),
-    key="selected_period",
-)
+periods = ks.load_periods()
+period = ks.period_selector(periods)
+period_label = period["label"]
 
 st.caption("Each entry carries a kind, which is what groups it here and what decides the CV "
            "section it belongs to — a course under courses, a poster under conference "

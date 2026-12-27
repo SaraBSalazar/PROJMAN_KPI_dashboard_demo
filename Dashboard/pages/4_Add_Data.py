@@ -125,19 +125,9 @@ with st.expander("📖 Category & task glossary"):
 with st.expander("📖 Projects received vs finished — chart legend"):
     st.markdown(kd.RECEIVED_FINISHED_GLOSSARY_MD)
 
-periods = kcache.discover_periods()
-if not periods:
-    st.error("No reporting-period sheets found in any KPI*.xlsx file in ../Data.")
-    st.stop()
-
-period_labels = [p["label"] for p in periods]
-default_period_label = st.session_state.get("selected_period", period_labels[0])
-if default_period_label not in period_labels:
-    default_period_label = period_labels[0]
-period_label = st.selectbox(
-    "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
-)
-period = next(p for p in periods if p["label"] == period_label)
+periods = ks.load_periods()
+period = ks.period_selector(periods)
+period_label = period["label"]
 
 TRIGGER_OPTIONS = kcache.project_field_options(periods, "Project Trigger")
 TYPE_OPTIONS = kcache.project_field_options(periods, "Type of Data")
@@ -222,72 +212,78 @@ else:
                     st.success("Logged.")
                     st.rerun()
 
-    with st.form(f"edit_project_form_{period_label}_{edit_tag}"):
+    # The year is in every key: a carried project has the same tag in two years, and a keyed
+    # widget keeps its value, so with the tag alone Save wrote one year's row over the other's.
+    edit_key = f"{period_label}_{edit_tag}"
+    with st.form(f"edit_project_form_{edit_key}"):
         c1, c2, c2b = st.columns([2, 1, 1])
         e_desc = c1.text_input(
-            "Short description", value=_clean_cell(row.get("Short Description")), key=f"edit_desc_{edit_tag}",
+            "Short description", value=_clean_cell(row.get("Short Description")), key=f"edit_desc_{edit_key}",
         )
         reports_now = pd.to_numeric(row.get("Number of Reports"), errors="coerce")
         e_reports = c2.number_input(
             "Number of Reports", min_value=0, step=1,
             value=int(reports_now) if pd.notna(reports_now) else 0,
-            key=f"edit_reports_{edit_tag}",
+            key=f"edit_reports_{edit_key}",
         )
         meetings_now = pd.to_numeric(row.get("Number of Meetings"), errors="coerce")
         e_meetings = c2b.number_input(
             "Number of Meetings", min_value=0, step=1,
-            value=int(meetings_now) if pd.notna(meetings_now) else 0,
-            key=f"edit_meetings_{edit_tag}",
-            help="Project meetings held so far — the y-axis of the complexity bubble chart.",
+            value=int(meetings_now) if pd.notna(meetings_now) else None,
+            key=f"edit_meetings_{edit_key}",
+            help="Project meetings held so far, the total a carried project takes into the next "
+                 "year. Empty means not recorded. The y-axis of the complexity bubble chart.",
         )
 
         c3, c4, c4b = st.columns(3)
         e_trigger = field_with_options(
-            c3, "Project Trigger", TRIGGER_OPTIONS, f"edit_trigger_{edit_tag}", current=_clean_cell(row.get("Project Trigger")),
+            c3, "Project Trigger", TRIGGER_OPTIONS, f"edit_trigger_{edit_key}", current=_clean_cell(row.get("Project Trigger")),
         )
         e_type = field_with_options(
-            c4, "Type of Data", TYPE_OPTIONS, f"edit_type_{edit_tag}", current=_clean_cell(row.get("Type of Data")),
+            c4, "Type of Data", TYPE_OPTIONS, f"edit_type_{edit_key}", current=_clean_cell(row.get("Type of Data")),
         )
         e_outputs = field_with_options(
-            c4b, "Project Outputs", OUTPUT_OPTIONS, f"edit_output_{edit_tag}",
+            c4b, "Project Outputs", OUTPUT_OPTIONS, f"edit_output_{edit_key}",
             current=_clean_cell(row.get("Project Outputs")),
         )
 
         c5, c6, c7, c8 = st.columns(4)
-        e_user_type = field_with_options(c5, "User Type", USER_TYPE_OPTIONS, f"edit_usertype_{edit_tag}", current=_clean_cell(row.get("User Type")))
-        e_location = field_with_options(c6, "User Location", LOCATION_OPTIONS, f"edit_location_{edit_tag}", current=_clean_cell(row.get("User Location")))
-        e_grupo = field_with_options(c7, "Grupo", GRUPO_OPTIONS, f"edit_grupo_{edit_tag}", current=_clean_cell(row.get("Grupo")))
-        e_user = field_with_options(c8, "User", USER_OPTIONS, f"edit_user_{edit_tag}", current=_clean_cell(row.get("User")))
+        e_user_type = field_with_options(c5, "User Type", USER_TYPE_OPTIONS, f"edit_usertype_{edit_key}", current=_clean_cell(row.get("User Type")))
+        e_location = field_with_options(c6, "User Location", LOCATION_OPTIONS, f"edit_location_{edit_key}", current=_clean_cell(row.get("User Location")))
+        e_grupo = field_with_options(c7, "Grupo", GRUPO_OPTIONS, f"edit_grupo_{edit_key}", current=_clean_cell(row.get("Grupo")))
+        e_user = field_with_options(c8, "User", USER_OPTIONS, f"edit_user_{edit_key}", current=_clean_cell(row.get("User")))
 
         c9, c10, c11 = st.columns(3)
         e_first = date_or_none(
-            c9, "First User Meeting/Shared Data", row.get("First User Meeting/Shared Data"), f"edit_first_{edit_tag}",
+            c9, "First User Meeting/Shared Data", row.get("First User Meeting/Shared Data"), f"edit_first_{edit_key}",
         )
         e_register = date_or_none(
-            c10, "Register Project", row.get("Register Project"), f"edit_register_{edit_tag}",
+            c10, "Register Project", row.get("Register Project"), f"edit_register_{edit_key}",
         )
         e_begin = date_or_none(
-            c11, "Begining", row.get("Begining"), f"edit_begin_{edit_tag}",
+            c11, "Begining", row.get("Begining"), f"edit_begin_{edit_key}",
         )
 
         c12, c13 = st.columns(2)
-        e_final = date_or_none(c12, "Final Report Sent", row.get("Final Report Sent"), f"edit_finalreport_{edit_tag}")
-        e_closing = date_or_none(c13, "Closing Day", row.get("Closing Day"), f"edit_closing_{edit_tag}")
+        e_final = date_or_none(c12, "Final Report Sent", row.get("Final Report Sent"), f"edit_finalreport_{edit_key}")
+        e_closing = date_or_none(c13, "Closing Day", row.get("Closing Day"), f"edit_closing_{edit_key}")
 
         price_now = pd.to_numeric(row.get("Price Charged"), errors="coerce")
         e_price = st.number_input(
             "Price Charged", min_value=0.0, step=1.0,
             value=float(price_now) if pd.notna(price_now) else 0.0,
-            key=f"edit_price_{edit_tag}",
+            key=f"edit_price_{edit_key}",
         )
-        e_notes = st.text_area("Notas", value=_clean_cell(row.get("Notas")), key=f"edit_notes_{edit_tag}")
+        e_notes = st.text_area("Notas", value=_clean_cell(row.get("Notas")), key=f"edit_notes_{edit_key}")
 
         if st.form_submit_button("💾 Save changes"):
             try:
                 # Number of Meetings is hand-typed, but a cell can hold a typed sum like
                 # "=2+1" -- writing the plain total back would quietly flatten that, so it
-                # only goes in the payload when the number actually changed.
-                meetings_edit = ({} if pd.notna(meetings_now) and int(meetings_now) == e_meetings
+                # only goes in the payload when the number actually changed. A blank count
+                # starts empty (None), so it stays blank unless something is typed.
+                meetings_was = int(meetings_now) if pd.notna(meetings_now) else None
+                meetings_edit = ({} if e_meetings == meetings_was
                                  else {"Number of Meetings": e_meetings})
                 # Number of Reports and Price Charged both default their widget to 0 when the
                 # cell is genuinely blank (number_input has no way to start empty) -- so a
@@ -295,8 +291,7 @@ else:
                 # charged" became "charged €0", "not yet reported" became "0 reports"). Only
                 # include either in the payload when there was already a real number on file,
                 # or the typed value is non-zero -- a project that really has 0 of either
-                # still can't be told apart from "left blank" through this widget, but that's
-                # the same pre-existing limit Number of Meetings has always had, not a new one.
+                # still can't be told apart from "left blank" through these two widgets.
                 reports_edit = ({"Number of Reports": e_reports}
                                 if pd.notna(reports_now) or e_reports != 0 else {})
                 price_edit = ({"Price Charged": e_price}
@@ -337,7 +332,7 @@ st.subheader(f"New project — {period_label}")
 tag_warning = st.session_state.pop("add_tag_warning", None)
 if tag_warning:
     st.warning(tag_warning, icon="⚠️")
-st.caption(f"{len(projects_now)} of {kd.PROJECT_SHEET_ROW_CAP} project rows used in this sheet.")
+st.caption(f"{len(projects_now)} project{'' if len(projects_now) == 1 else 's'} in this sheet.")
 
 NEW_PROJECT_KEYS = [
     "new_project_tag", "new_project_desc", "new_first_date", "new_register_date", "new_begin_date",
@@ -380,6 +375,9 @@ with st.form("new_project_form"):
     if submitted:
         if not project_tag.strip():
             st.error("Project tag is required.")
+        elif kd.tag_key(project_tag) in {kd.tag_key(t) for t in project_tags}:
+            st.error(f"\"{project_tag.strip()}\" is already in {period_label}. Change it under "
+                     "**Edit a project** above, or give this one a different tag.")
         else:
             try:
                 kd.append_project_row(period["file"], period["sheet"], {

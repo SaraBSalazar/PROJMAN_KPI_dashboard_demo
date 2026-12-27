@@ -18,6 +18,7 @@ section -- the same content, as forms and tables -- and nothing else changes, so
 what you were just reading."""
 
 import traceback
+import zipfile
 
 import pandas as pd
 import streamlit as st
@@ -47,10 +48,15 @@ all_outputs = ks.load_store(kcache.load_cv_outputs, kd.CV_OUTPUTS_PATH, _DEPENDS
 pauses_readable = ks.load_store(kd.load_pause_notes, kd.PAUSE_NOTES_PATH, _DEPENDS) is not None
 # The live figures are worked out from all three: a partial set gives wrong numbers, not gaps.
 live = all_pubs is not None and all_outputs is not None and pauses_readable
+try:
+    periods = kcache.discover_periods()
+except (OSError, zipfile.BadZipFile) as exc:
+    live, periods = False, []
+    st.error(f"A KPI workbook in Data/ can't be read, so the live figures are left out: "
+             f"`{exc}`. Close it if it's open in Excel, then reload.")
 metrics = kcache.cv_role_metrics() if live else None
 totals = metrics["totals"] if live else None
 timelog, CATEGORY_ORDER, CATEGORY_COLORS, _, _ = kcache.load_timelog(dark=DARK)
-periods = kcache.discover_periods()
 profile = None if cv is None else kd.cv_profile(cv)
 
 
@@ -78,6 +84,10 @@ except (FileNotFoundError, PermissionError):
     # Same optional-degrade as the rest of this page's live numbers -- gains.xlsx open in
     # Excel, or missing outright, shouldn't take the whole CV down with it.
     gains, tools_summary = None, None
+try:
+    completed = kd.completed_special_projects(kcache.load_goals())
+except (FileNotFoundError, PermissionError):
+    completed = []
 
 if st.session_state.pop("cv_save_warning", None):
     st.warning(f"Saved, but couldn't update {kd.CV_XLSX_PATH.name} — close it in Excel to "
@@ -233,7 +243,8 @@ else:
 ks.anchor("current-role")
 if metrics is not None:
     show(cvv.current_role(metrics, ada_outputs, ada_pubs, kd.format_days,
-                          heading="Current role: Advanced Data Analysis group"),
+                          heading="Current role: Advanced Data Analysis group",
+                          completed=completed),
          cvv.year_table(metrics, all_outputs, kd.format_days))
 
 ks.anchor("year-trend")

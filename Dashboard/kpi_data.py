@@ -9,17 +9,24 @@ the file's mtime, which changes the cache key, which transparently reloads.
 """
 
 import contextlib
+import copy
 import difflib
 import hashlib
 import itertools
 import json
 import math
+import numbers
+import os
 import re
+import tempfile
+import threading
 import uuid
 import zipfile
+from functools import partial
 from pathlib import Path
 
 import openpyxl
+from openpyxl.formula.translate import Translator
 import pandas as pd
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "Data"
@@ -27,6 +34,8 @@ TIMELOG_PATH = DATA_DIR / "track_time.csv"
 GOALS_PATH = DATA_DIR / "Special_Projects_Ratings.xlsx"
 TASKS_PATH = DATA_DIR / "special_project_tasks.json"
 TASKS_XLSX_PATH = DATA_DIR / "Special_Projects_Tasks.xlsx"
+CLOSED_YEARS_PATH = DATA_DIR / "special_projects_by_year.json"
+ROLLOVER_PATH = DATA_DIR / "year_rollovers.json"
 BEYOND_XLSX_PATH = DATA_DIR / "Beyond_Projects.xlsx"
 PUBLICATIONS_XLSX_PATH = DATA_DIR / "Publications.xlsx"
 
@@ -433,6 +442,225 @@ def discover_periods():
     return periods
 
 
+def reporting_year_start(today=None):
+    """1 January of the reporting year `today` falls in."""
+    today = pd.Timestamp(today) if today is not None else pd.Timestamp.now()
+    return pd.Timestamp(year=today.year, month=1, day=1)
+
+
+def reporting_year_label(today=None):
+    return str(reporting_year_start(today).year)
+
+
+def _copy_header_row(source, target):
+    """Headers, their style and the column widths of `source`, on the empty sheet `target`."""
+    for cell in source[1]:
+        new = target.cell(row=1, column=cell.column, value=cell.value)
+        if cell.has_style:
+            for part in ("font", "fill", "border", "alignment", "protection", "number_format"):
+                setattr(new, part, copy.copy(getattr(cell, part)))
+    for letter, dim in source.column_dimensions.items():
+        new_dim = target.column_dimensions[letter]
+        new_dim.min, new_dim.max, new_dim.width = dim.min, dim.max, dim.width
+    target.row_dimensions[1].height = source.row_dimensions[1].height
+
+
+def _publish_new_file(tmp, target):
+    """Give `tmp` the name `target` in one step, raising FileExistsError rather than
+    replacing a file that is already there."""
+    if os.name == "nt":
+        os.rename(tmp, target)  # on Windows, rename never overwrites
+    else:
+        os.link(tmp, target)
+        os.remove(tmp)
+
+
+def _special_projects_moving_on(from_year, new_year):
+    """(rows to save, or None when nothing changes; names then in both years) for the
+    unfinished Special Projects of `from_year`, the ones carry_state calls "open": not
+    finished and not retired."""
+    if not GOALS_PATH.exists():
+        return None, []
+    goals_df = load_goals()
+    edited, changed, moved = goals_df[GOALS_EDIT_COLS].copy(), False, []
+    for label, row in goals_df.iterrows():
+        years = goal_years(row["Years"])
+        if from_year not in years:
+            continue
+        state = carry_state(row, new_year)
+        if state == "open":
+            edited.at[label, "Years"] = join_years([*years, new_year])
+            changed = True
+        if state in ("open", "already"):
+            moved.append(row["Project"])
+    return (edited if changed else None), moved
+
+
+_NEW_YEAR_LOCK = threading.Lock()  # one server's sessions share it
+
+
+@contextlib.contextmanager
+def _one_at_a_time():
+    """Hold off other sessions, and other server processes on this computer, while a year is
+    set up. The system frees the file lock if its process dies."""
+    with _NEW_YEAR_LOCK, open(Path(tempfile.gettempdir()) / "kpi_demo_new_year.lock", "ab") as lock:
+        if os.name == "nt":
+            import msvcrt
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)  # waits up to 10 s, then OSError
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def load_rollovers():
+    """{year label: {"on", "from", "created", "carried", "special", "check"}}: what was carried
+    into each year, and the mark that it was done, so it is done once."""
+    return read_json_store(ROLLOVER_PATH)
+
+
+def year_is_set_up(periods, rollovers, today=None):
+    """Whether the year `today` falls in has its sheet and has had last year's open projects
+    carried into it. FIRST_PROJECT_YEAR and older were filled by hand."""
+    label = reporting_year_label(today)
+    return any(p["label"] == label for p in periods) and (
+        label <= FIRST_PROJECT_YEAR or label in rollovers)
+
+
+def create_current_year(today=None):
+    """Set up the reporting year `today` falls in, once. Only that year, never a later one.
+
+    With no sheet for it in any KPI*.xlsx, its workbook is created: the headers, their
+    style and the column widths come from the newest earlier year. A workbook made by hand is
+    kept, and only gets the rows it lacks. Either way last year's projects with no Closing Day
+    are carried over with the two hours columns blank, and its unfinished Special Projects join
+    the new year. The old workbook is only read. A project taken off the new year stays off.
+
+    Returns {"file", "label", "on", "from", "created", "carried", "special", "check"}, or None
+    when there is nothing to do. "check" names the projects whose Closing Day has something in
+    it that can't be used. Raises OSError, having written nothing, when a workbook it needs is
+    locked or the new name is taken; PartialSaveError leaves nothing the next call won't finish."""
+    with _one_at_a_time():
+        return _create_year(today)
+
+
+def _create_year(today):
+    start, label = reporting_year_start(today), reporting_year_label(today)
+    periods, rollovers = discover_periods(), load_rollovers()
+    if year_is_set_up(periods, rollovers, today):
+        return None
+    earlier = [p for p in periods if p["start"] < start]
+    if not earlier:
+        return None
+    source = earlier[0]
+    by_hand = next((p for p in periods if p["start"] == start), None)
+    meetings_source = next((p for p in earlier if p["meetings_sheet"]), None)
+
+    # Excel's "~$" owner file: the workbook is open, and may hold edits not yet saved.
+    for path in {GOALS_PATH, *(p["file"] for p in (source, meetings_source, by_hand) if p)}:
+        if path.with_name(f"~${path.name}").exists():
+            raise PermissionError(f"{path.name} is open in Excel")
+
+    old_wb = openpyxl.load_workbook(source["file"])
+    old_ws = old_wb[source["sheet"]]
+    old_headers = [cell.value for cell in old_ws[1]]
+    if by_hand:
+        target = by_hand["file"]
+        wb = openpyxl.load_workbook(target)
+        ws = wb[by_hand["sheet"]]
+        there, blank = set(), not any(cell.value for cell in ws[1])
+        if not blank:
+            there = {tag_key(t) for t in load_projects(target, by_hand["sheet"])["Project tag"]}
+        else:
+            _copy_header_row(old_ws, ws)
+        headers = [cell.value for cell in ws[1]]
+        columns = {col: headers.index(h) + 1 for col, h in enumerate(old_headers, start=1)
+                   if h in headers and h is not None}
+    else:
+        target = DATA_DIR / f"KPI_{label}.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = f"{label}_CALENDAR"
+        there = set()
+        _copy_header_row(old_ws, ws)
+        columns = {col: col for col in range(1, len(old_headers) + 1)}
+        if meetings_source:
+            meetings_wb = openpyxl.load_workbook(meetings_source["file"])
+            _copy_header_row(meetings_wb[meetings_source["meetings_sheet"]],
+                             wb.create_sheet(f"{label}_CALENDAR_meetings"))
+            meetings_wb.close()
+
+    projects = load_projects(source["file"], source["sheet"])
+    still_open = projects.loc[projects["Closing Day"].isna(), "Project tag"]
+    closing_col = old_headers.index("Closing Day") + 1
+    carried, check, new_row = [], [], 2
+    for index, tag in still_open.items():
+        closing = old_ws.cell(row=index + 2, column=closing_col).value
+        if str(closing or "").strip():
+            check.append(tag or NO_TAG_LABEL)
+            if parse_tracker_date(pd.Series([closing])).notna().all():
+                continue  # closed: load_projects drops a date before Register Project, a typo
+        if tag_key(tag) in there:
+            continue
+        while not _row_is_empty(ws, new_row, ws.max_column):
+            new_row += 1
+        for col, new_col in columns.items():
+            old = old_ws.cell(row=index + 2, column=col)  # load_projects keeps the sheet's order
+            if old_headers[col - 1] in ("Hours in Timesheet", AUTO_HOURS_COL) or old.value is None:
+                continue
+            new = ws.cell(row=new_row, column=new_col)
+            new.value = (Translator(old.value, origin=old.coordinate).translate_formula(new.coordinate)
+                         if isinstance(old.value, str) and old.value.startswith("=") else old.value)
+            new.number_format = old.number_format
+        carried.append(tag or NO_TAG_LABEL)
+    old_wb.close()
+
+    if not by_hand and target.exists():
+        if any(p["start"] == start for p in discover_periods()):
+            return None  # made by hand a moment ago: the next call fills it
+        raise FileExistsError(f"{target.name} is already there, without a {ws.title} sheet")
+    goals, special = _special_projects_moving_on(source["label"], label)
+    if by_hand and source["label"] in load_closed_years():
+        goals, special = None, []  # what carries on was picked when that year was closed
+
+    done = {"on": pd.Timestamp(today or pd.Timestamp.now()).date().isoformat(),
+            "from": source["label"], "created": not by_hand, "carried": carried,
+            "special": special, "check": check}
+    rollovers[label] = done
+    handle, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix=".new_year_", suffix=".tmp")
+    os.close(handle)
+
+    def record():
+        write_json_store(ROLLOVER_PATH, rollovers)
+
+    def record_and_publish():
+        record()
+        _publish_new_file(tmp, target)
+
+    # All or nothing. The step that makes year_is_set_up true comes last, so a set-up cut short
+    # (the computer turned off) is finished by the next call.
+    writes = [] if goals is None else [(GOALS_PATH, partial(save_goals, goals))]
+    if not by_hand:
+        writes.append((ROLLOVER_PATH, record_and_publish))
+    else:
+        if carried or blank:
+            writes.append((target, partial(os.replace, tmp, target)))
+        writes.append((ROLLOVER_PATH, record))
+    try:
+        wb.save(tmp)
+        save_all_or_nothing(writes)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return {"file": target, "label": label, **done}
+
+
 _SIMPLE_FORMULA_RE = re.compile(r"^[\d\s+\-*/().]+$")
 
 
@@ -479,9 +707,20 @@ def _fill_blank_formula_cells(xlsx_path, sheet_name, df, columns):
 NO_TAG_LABEL = "(no tag)"  # what a chart shows for a blank tag; never stored in the data
 
 
+def _holds_a_project(values):
+    """False for a sheet row that is empty or holds only numbers (a stray count below the
+    projects). A row with a blank tag but other details is a project."""
+    return any(not (isinstance(v, numbers.Number) or pd.isna(v)
+                    or (isinstance(v, str) and not v.strip()))
+               for v in values)
+
+
 def load_projects(xlsx_path, sheet_name):
-    """The 20-ish-row project tracker for one reporting-period sheet."""
-    projects = pd.read_excel(xlsx_path, sheet_name=sheet_name, header=0, nrows=20, engine="openpyxl")
+    """The project tracker for one reporting-period sheet, however many rows it has. The
+    index stays the sheet's own: row index + 2."""
+    projects = pd.read_excel(xlsx_path, sheet_name=sheet_name, header=0, engine="openpyxl")
+    is_project = pd.Series([_holds_a_project(row) for row in projects.itertuples(index=False)],
+                           index=projects.index, dtype=bool)
     projects = projects.replace("AI Agent", "AI Skills")
     # A blank tag is "", never the text "nan": every per-project view skips "" and keeps the row.
     projects["Project tag"] = projects["Project tag"].fillna("").astype(str).str.strip()
@@ -496,13 +735,19 @@ def load_projects(xlsx_path, sheet_name):
     projects = _fill_blank_formula_cells(
         xlsx_path, sheet_name, projects, ["Hours in Timesheet", "Number of Meetings", "Number of Reports"],
     )
-    return projects
+    # Filtered last: _fill_blank_formula_cells finds each cell from the index.
+    return projects.loc[is_project]
 
 
 def load_meetings(xlsx_path, meetings_sheet):
     if not meetings_sheet:
         return pd.DataFrame(columns=["Grupo", "Meeting Outputs"])
     return pd.read_excel(xlsx_path, sheet_name=meetings_sheet, header=0, engine="openpyxl")
+
+
+def tag_key(tag):
+    """What a project is matched by across years: its tag, whatever its capitals."""
+    return str(tag).strip().upper()
 
 
 def build_project_lookup(periods, load_projects_fn=load_projects):
@@ -1345,17 +1590,18 @@ def load_goals():
     # shape as "Completed" above, just without a "_finished"-style flag riding on it.
     goals_df["Last Updated"] = [_goal_date_text(v) for v in goals_df["Last Updated"]]
 
+    goals_df["Years"] = [join_years(goal_years(v) or [FIRST_PROJECT_YEAR]) for v in goals_df["Years"]]
+    # A sheet with no projects gives nothing to infer a type from, and the ratings grid can't
+    # take text in a number column.
+    if not len(goals_df):
+        text_cols = [c for c in GOALS_EDIT_COLS if c not in (*GOALS_RATING_COLS, "Delivered", "Active")]
+        goals_df = goals_df.astype(dict.fromkeys(text_cols, object))
+
     # Colour/legend grouping (by Field, or by Type -- caller's choice) is computed inside
     # fig_goals_at_a_glance itself, not here: baking both sets of grouping columns into every
     # load_goals() caller for a choice only the chart itself needs would be the wrong place
     # to carry it.
-    coord = pd.Series(list(zip(goals_df["Development"], goals_df["Impact"])), index=goals_df.index)
-    group_sizes = coord.map(coord.value_counts())
-    group_rank = coord.groupby(coord).cumcount()
-    jitter_radius = 0.32
-    angle = 2 * math.pi * group_rank / group_sizes.where(group_sizes > 1, 1)
-    goals_df["_x"] = goals_df["Development"] + jitter_radius * angle.apply(math.cos) * (group_sizes > 1)
-    goals_df["_y"] = goals_df["Impact"] + jitter_radius * angle.apply(math.sin) * (group_sizes > 1)
+    _spread_bubbles(goals_df)
 
     # No "_textpos" column any more: where each bubble's NAME is drawn is decided by
     # kpi_charts._place_bubble_labels, at render time. It has to be -- the choice depends on
@@ -1366,10 +1612,218 @@ def load_goals():
     return goals_df
 
 
+def _spread_bubbles(goals_df):
+    """Set the bubble chart's "_x"/"_y": the star ratings, with projects that share a spot
+    fanned out around it."""
+    coord = pd.Series(list(zip(goals_df["Development"], goals_df["Impact"])), index=goals_df.index)
+    group_sizes = coord.map(coord.value_counts())
+    group_rank = coord.groupby(coord).cumcount()
+    jitter_radius = 0.32
+    angle = 2 * math.pi * group_rank / group_sizes.where(group_sizes > 1, 1)
+    goals_df["_x"] = goals_df["Development"] + jitter_radius * angle.apply(math.cos) * (group_sizes > 1)
+    goals_df["_y"] = goals_df["Impact"] + jitter_radius * angle.apply(math.sin) * (group_sizes > 1)
+
+
+# --- Special Projects per year -------------------------------------------------------------
+# "Years" holds the reporting periods a project belongs to, as discover_periods labels them,
+# "; " between two. A project with none gets this one: the sample projects' year. Years up to
+# this one are never set up by the app (year_is_set_up).
+FIRST_PROJECT_YEAR = "2026"
+_YEAR_RE = re.compile(r"^(\d{4})(?:\.0)?$")
+
+
+def _year_label(text):
+    """`text` as discover_periods writes a year ("2026"), or None if it isn't one. "2026.0"
+    is one too: a year typed in Excel is a number, read as 2026.0 when a cell is blank."""
+    m = _YEAR_RE.match(str(text).strip())
+    return m[1] if m else None
+
+
+def goal_years(value):
+    """One "Years" cell -> its year labels, oldest first. Text that isn't a year is kept as
+    typed, so a hand-edited cell shows up as a year of its own instead of hiding its project."""
+    parts = (p.strip() for p in _clean_text(value).split(";"))
+    return sorted(dict.fromkeys(_year_label(p) or p for p in parts if p))
+
+
+def join_years(years):
+    """Year labels -> the "Years" cell."""
+    return "; ".join(sorted(dict.fromkeys(years)))
+
+
+def unreadable_years(value):
+    """The parts of a "Years" cell that aren't a year, for a save to refuse."""
+    return [y for y in goal_years(value) if _year_label(y) is None]
+
+
+def project_years(goals_df):
+    """Every year some project belongs to, oldest first."""
+    return sorted({y for value in goals_df["Years"] for y in goal_years(value)})
+
+
+def goals_for_year(goals_df, label):
+    """The rows of `goals_df` belonging to year `label`, keeping their index, with the bubbles
+    spread for this year alone. For display: never save it, save_goals rewrites the sheet."""
+    year = _year_label(label) or str(label).strip()
+    out = goals_df[pd.Series([year in goal_years(v) for v in goals_df["Years"]],
+                             index=goals_df.index, dtype=bool)].copy()
+    if len(out):
+        _spread_bubbles(out)
+    return out
+
+
+def current_year(periods, today=None):
+    """The newest of `periods` (discover_periods, newest first) that has started."""
+    today = pd.Timestamp(today) if today is not None else pd.Timestamp.now().normalize()
+    return next((p["label"] for p in periods if p["start"] <= today), FIRST_PROJECT_YEAR)
+
+
+def year_period(label):
+    """A year label as a period ({label, start, end}, as discover_periods gives), whether or
+    not the KPI workbooks have its sheet yet; None for text that isn't a year."""
+    year = _year_label(label)
+    if year is None:
+        return None
+    return {"label": year, "start": pd.Timestamp(year=int(year), month=1, day=1),
+            "end": pd.Timestamp(year=int(year) + 1, month=1, day=1)}
+
+
+def merge_year_grid(goals_df, shown, edited, deleted_rows=()):
+    """The whole ratings sheet after the bulk grid edited the rows labelled `shown` (one
+    year's) of `goals_df`: `edited` is what the grid returned, `deleted_rows` the positions it
+    removed. Other years' rows come through as they were, rows keep their place and new ones
+    go last. The result keeps `goals_df`'s labels, new rows getting unused ones (the grid's own
+    can reuse a deleted row's)."""
+    gone = set(deleted_rows)
+    kept = [label for pos, label in enumerate(shown) if pos not in gone]
+    first_new = max(goals_df.index, default=-1) + 1
+    edited = edited.set_axis(kept + list(range(first_new, first_new + len(edited) - len(kept))))
+    others = goals_df.drop(index=list(shown))[GOALS_EDIT_COLS]
+    return pd.concat([others, edited]).sort_index() if len(others) else edited
+
+
+# --- Closing a year ------------------------------------------------------------------------
+# A closed year is a copy of its projects as they were, in a file of its own: the ratings
+# workbook is rewritten whole on every save, so an extra sheet in it would be lost.
+_HOURS_KEYS = ["Project", "Tool/AI name", "Special project name", "Major task name (chart)"]
+
+
+def load_closed_years():
+    """{year label: {"closed_on", "projects", "hours"}}, as year_record builds them. OSError if
+    the file is there but unreadable (read_json_store)."""
+    return read_json_store(CLOSED_YEARS_PATH)
+
+
+def next_year(label):
+    """The year after `label`."""
+    return str(int(_year_label(label)) + 1)
+
+
+def closable_year(goals_df, closed, periods, today=None):
+    """The oldest year with projects that can be closed now, or None: not in `closed`, over,
+    and with the year after it among `periods` (discover_periods)."""
+    today = pd.Timestamp(today) if today is not None else pd.Timestamp.now().normalize()
+    labels = {p["label"] for p in periods}
+    for year in project_years(goals_df):
+        period = year_period(year)
+        if year not in closed and period and period["end"] <= today and next_year(year) in labels:
+            return year
+    return None
+
+
+def carry_state(row, new_year):
+    """What moving a year on does with project `row`: "already" (it is in `new_year` as
+    well), "finished", "retired" or "open". Only "open" is carried. Only the project's own
+    marks count: tools have no years, so being one, even a retired one, changes nothing."""
+    if new_year in goal_years(row["Years"]):
+        return "already"
+    if row["_finished"]:
+        return "finished"
+    if _clean_text(row.get("Status")) in TOOL_STATUS_OPTIONS[1:]:
+        return "retired"
+    return "open"
+
+
+def closed_years_touched(before, after, closed):
+    """The `closed` years that changing a "Years" cell from `before` to `after` would add or
+    take off."""
+    return sorted((set(goal_years(before)) ^ set(goal_years(after))) & set(closed))
+
+
+def _json_value(value):
+    if pd.isna(value):
+        return None
+    value = value.item() if hasattr(value, "item") else value
+    return value if isinstance(value, (str, int, float, bool)) else str(value)
+
+
+def year_record(goals_df, year, closed_on, *, tasks, tools_df, overview, timelog_df, retired):
+    """Everything the page shows for `year`, to be stored as it is now. What comes from other
+    files is copied in too: collaboration level (`overview`, gains.xlsx's sheet, or None),
+    "Also a tool", and the year's hours with what the hours chart needs to draw them
+    (`retired` is retired_tool_lineage's)."""
+    collab = collaboration_level_by_name(overview) if overview is not None else {}
+    projects = [{
+        "row": {col: _json_value(row[col]) for col in GOALS_EDIT_COLS},
+        "tasks": copy.deepcopy(tasks.get(row["Project"], [])),
+        "collaboration": collaboration_level_for(row["Project"], collab),
+        "also_tool": promoted_tool(tools_df, row["Project"]) is not None,
+    } for _, row in goals_for_year(goals_df, year).iterrows()]
+
+    log = filter_to_period(timelog_df, year_period(year))
+    log = log[(log["Special project name"] != "") | (log["Tool/AI name"] != "")].copy()
+    log[_HOURS_KEYS] = log[_HOURS_KEYS].fillna("").astype(str)
+    rows = log.groupby(_HOURS_KEYS, sort=False, as_index=False)["Hours (exact)"].sum()
+    return {
+        "closed_on": closed_on.isoformat(),
+        "projects": projects,
+        "hours": {"rows": rows.to_dict("records"), "retired": retired,
+                  "promoted": promoted_pairs(tools_df), "listed": list(goals_df["Project"])},
+    }
+
+
+def closed_year_view(record):
+    """A stored year as (goals frame, {project: tasks}), shaped like goals_for_year's and
+    load_project_tasks' results. For display only."""
+    projects = record["projects"]
+    df = pd.DataFrame([p["row"] for p in projects], columns=GOALS_EDIT_COLS)
+    df = df.where(df.notna(), float("nan"))
+    for col in GOALS_RATING_COLS:
+        df[col] = pd.to_numeric(df[col])
+    df[["Delivered", "Active"]] = df[["Delivered", "Active"]].astype(bool)
+    df["_completed"] = [_goal_date(v) for v in df["Completed"]]
+    df["_finished"] = [d is not None for d in df["_completed"]]
+    df["_collab_level"] = [p["collaboration"] for p in projects]
+    _spread_bubbles(df)
+    return df, {p["row"]["Project"]: p["tasks"] for p in projects}
+
+
+def closed_year_hours(record):
+    """A stored year's time-log rows, summed, for fig_hours_by_special_project."""
+    log = pd.DataFrame(record["hours"]["rows"], columns=[*_HOURS_KEYS, "Hours (exact)"])
+    return log.astype({"Hours (exact)": float})
+
+
+def close_year(goals_df, year, carry, record):
+    """Store `record` as the closed `year` and add the next year to the projects named in
+    `carry`, both files or neither. A year is stored once: ValueError if it already is."""
+    data = load_closed_years()
+    if year in data:
+        raise ValueError(f"{year} is already closed.")
+    edited = goals_df[GOALS_EDIT_COLS].copy()
+    for label, name in edited["Project"].items():
+        years = goal_years(edited.at[label, "Years"])
+        if name in carry and year in years:
+            edited.at[label, "Years"] = join_years([*years, next_year(year)])
+    data[year] = record
+    save_all_or_nothing([(GOALS_PATH, partial(save_goals, edited)),
+                         (CLOSED_YEARS_PATH, partial(write_json_store, CLOSED_YEARS_PATH, data))])
+
+
 GOALS_EDIT_COLS = [
     "Goal", "Project", "Type", "Field", "Description", "Advantages", "Limitations", "Future gain",
     "Development", "Impact", "Maintenance", "Visibility", "Completed", "Last Updated",
-    "Status", "Delivered", "Delivered to", "Why deprecated", "Active",
+    "Status", "Delivered", "Delivered to", "Why deprecated", "Active", "Years",
 ]
 
 
@@ -3924,6 +4378,31 @@ def specials_started_by_period(timelog, periods):
     return {label: sorted(v) for label, v in started.items()}
 
 
+def delivery_years(year_projects):
+    """{tag_key: year label} for every project with a Final Report Sent, from [(period, projects)].
+    A carried project has a row, report date included, in more than one year's sheet. It
+    counts once: in the year the report was sent, or in the first year whose sheet has the
+    date when the project has no row in that year."""
+    years = {}
+    for period, projects in sorted(year_projects, key=lambda pair: pair[0]["start"]):
+        if "Final Report Sent" not in projects.columns:
+            continue
+        for tag, sent in zip(projects["Project tag"], projects["Final Report Sent"]):
+            key = tag_key(tag)
+            if key and pd.notna(sent) and (
+                    key not in years or period["start"] <= sent < period["end"]):
+                years[key] = period["label"]
+    return years
+
+
+def completed_special_projects(goals_df):
+    """[(name, reporting year it was completed in)] for the Special Projects with a Completed
+    date, the latest first."""
+    done = goals_df[goals_df["_finished"]].sort_values("_completed", ascending=False)
+    return [(name, reporting_year_label(day))
+            for name, day in zip(done["Project"], done["_completed"])]
+
+
 def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=load_meetings,
                     tools_df=None, timelog=None, pause_notes=None, all_pubs=None,
                     all_outputs=None):
@@ -3935,27 +4414,44 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
     (its README says as much) -- those are exactly the figures that go stale in a written CV,
     so the page renders them from this and the CV store never gets a copy that can drift.
 
+    A project carried into the next year is in both years' "projects_total", but the totals
+    count it once, and it is delivered (and in the medians) only in its delivery_years year.
+
     Never raises on a period: a workbook that's locked or malformed is skipped, the same
     tolerance build_project_lookup takes, so one bad file can't blank the page."""
     per_period, groups_all, last_activity = [], set(), None
     tools_by_period = tools_built_by_period(tools_df)
+    all_years = project_hours_all_years(periods, timelog, load_projects_fn)
     specials_by_period = specials_started_by_period(timelog, periods)
 
+    loaded = []
     for period in periods:
         try:
-            projects = load_projects_fn(period["file"], period["sheet"])
-            meetings = load_meetings_fn(period["file"], period["meetings_sheet"])
+            loaded.append((period, load_projects_fn(period["file"], period["sheet"]),
+                           load_meetings_fn(period["file"], period["meetings_sheet"])))
         except Exception:
             continue
+    delivered_in = delivery_years([(period, projects) for period, projects, _ in loaded])
+    all_tags, consulting_tags = [], []
+
+    for period, projects, meetings in loaded:
+        def counts_here(tag, label=period["label"]):
+            return delivered_in.get(tag_key(tag), label) == label
 
         df_period = filter_to_period(timelog, period) if timelog is not None else None
         glance = year_at_a_glance(projects, meetings, df_period)
         lead_df = lead_time_table(projects, df_period, period_end=period["end"],
-                                  pause_notes=pause_notes)
+                                  pause_notes=pause_notes, all_years=all_years,
+                                  timelog=timelog)
+        if len(lead_df):
+            lead_df = lead_df[~lead_df["done"] | lead_df["Project tag"].map(counts_here)]
         stats = lead_time_summary(lead_df)
 
         trigger = projects.get("Project Trigger", pd.Series(dtype=str)).astype(str).str.strip()
-        delivered = (int(projects["Final Report Sent"].notna().sum())
+        all_tags += list(projects["Project tag"])
+        consulting_tags += list(projects.loc[trigger[trigger == "Consulting"].index, "Project tag"])
+        delivered = (sum(counts_here(tag) for tag in
+                         projects.loc[projects["Final Report Sent"].notna(), "Project tag"])
                      if "Final Report Sent" in projects.columns else 0)
         groups = set(projects.get("Grupo", pd.Series(dtype=str)).dropna()) - {"ADA"}
         groups |= set(meetings.get("Grupo", pd.Series(dtype=str)).dropna()) - {"ADA"}
@@ -3995,11 +4491,14 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
             "outputs": cv_outputs_flat(all_outputs, period_label=period["label"]),
         })
 
+    def once(tags):  # rows with no tag can't be matched across years, so each one counts
+        return len({tag_key(t) for t in tags if t}) + sum(not t for t in tags)
+
     totals = {
         "periods": len(per_period),
-        "projects_total": sum(p["projects_total"] for p in per_period),
+        "projects_total": once(all_tags),
         "delivered": sum(p["delivered"] for p in per_period),
-        "consulting": sum(p["consulting"] for p in per_period),
+        "consulting": once(consulting_tags),
         "meetings": sum(p["meetings"] for p in per_period),
         "groups": len(groups_all),
         "tools": sum(len(names) for names in tools_by_period.values()),
@@ -4038,6 +4537,7 @@ def cv_role_trend(metrics, gains_developments=None):
     trend = {
         "labels": [p["label"] for p in oldest_first],
         "projects_total": [p["projects_total"] for p in oldest_first],
+        "projects_distinct": metrics["totals"]["projects_total"],  # a carried project once
         "delivered": [p["delivered"] for p in oldest_first],
         "bands": [
             {"label": band["label"], "range_label": band["range_label"],
@@ -4220,10 +4720,6 @@ def cv_html_to_pdf(html):
 # would flatten every row's formula to a frozen static number. These functions use openpyxl
 # to touch only the one row being added or edited, leaving every other cell -- formulas
 # included -- untouched.
-PROJECT_SHEET_ROW_CAP = 20  # load_projects()'s own nrows=20 convention, to stay clear of
-# the small unrelated lookup table that follows the real data further down the sheet.
-
-
 def _row_is_empty(ws, row, n_cols):
     """A row counts as empty only if EVERY column in it is blank -- checking just one
     column (e.g. Project tag) is unsafe, since that column can be legitimately blank on a
@@ -4233,24 +4729,17 @@ def _row_is_empty(ws, row, n_cols):
 
 
 def append_project_row(xlsx_path, sheet_name, values):
-    """Append one new row to a project-tracker sheet. `values` is {column: value} for
-    hand-typed columns only; any column not included (e.g. a formula column) is left
-    blank. Raises ValueError if the sheet is already at PROJECT_SHEET_ROW_CAP, rather than
-    risk inserting into the lookup table that follows."""
+    """Write one new row into the first empty row of a project-tracker sheet, adding one at
+    the end when there is none. `values` is {column: value} for hand-typed columns only; any
+    column not included (e.g. a formula column) is left blank."""
     wb = openpyxl.load_workbook(xlsx_path)
     ws = wb[sheet_name]
     headers = [cell.value for cell in ws[1]]
     n_cols = len(headers)
 
-    target_row = next(
-        (row for row in range(2, 2 + PROJECT_SHEET_ROW_CAP) if _row_is_empty(ws, row, n_cols)), None,
-    )
-    if target_row is None:
-        raise ValueError(
-            f"This sheet already has {PROJECT_SHEET_ROW_CAP} projects (the conventional cap, "
-            "to avoid overwriting the lookup table further down the sheet) -- add this one "
-            "directly in Excel instead."
-        )
+    target_row = 2
+    while not _row_is_empty(ws, target_row, n_cols):
+        target_row += 1
 
     for col_name, value in values.items():
         if col_name in headers and value not in (None, ""):
@@ -4307,7 +4796,7 @@ def update_project_row(xlsx_path, sheet_name, project_tag, values):
     tag_col = headers.index("Project tag") + 1
 
     target_row = next(
-        (row for row in range(2, 2 + PROJECT_SHEET_ROW_CAP)
+        (row for row in range(2, ws.max_row + 1)
          if str(ws.cell(row=row, column=tag_col).value or "").strip() == project_tag.strip()),
         None,
     )
@@ -4350,7 +4839,7 @@ def sync_auto_hours_column(xlsx_path, sheet_name, projects, df_period=None):
         ws.cell(row=1, column=col_idx, value=AUTO_HOURS_COL)
 
     tag_col = headers.index("Project tag") + 1
-    for row in range(2, 2 + PROJECT_SHEET_ROW_CAP):
+    for row in range(2, ws.max_row + 1):
         tag = str(ws.cell(row=row, column=tag_col).value or "").strip()
         if not tag:
             continue
@@ -4431,8 +4920,9 @@ def project_hours_with_source(projects, df_period=None):
     get logged -- and falls back to the project tracker's own 'Hours in Timesheet' column
     (clipped at 0: a just-registered project can show a stale negative/blank value before
     Timesheet settles) for a project the time log doesn't cover, e.g. one from a period that
-    predates the time log entirely. Shared by the 'Hours by project' chart and the 'year at
-    a glance' cards so both report the same total.
+    predates the time log entirely. A tag on two rows of the sheet gets their Timesheet hours
+    added. This is one year's hours: the 'year at a glance' cards show them, and the 'Hours by
+    project' chart adds them up over the years (project_hours_overall).
 
     Only tags the PROJECT TRACKER has registered count. The time log's Project column is not
     a list of projects -- it is where every hour goes, projects and non-projects alike (org
@@ -4446,6 +4936,7 @@ def project_hours_with_source(projects, df_period=None):
     registered = {str(t).strip() for t in projects["Project tag"] if str(t).strip()}
     timesheet_hours = pd.to_numeric(projects.get("Hours in Timesheet"), errors="coerce").fillna(0).clip(lower=0)
     timesheet_hours.index = [str(t).strip() for t in projects["Project tag"]]
+    timesheet_hours = timesheet_hours.groupby(level=0).sum()
 
     timelog_hours = pd.Series(dtype=float)
     if df_period is not None and len(df_period):
@@ -4466,11 +4957,57 @@ def project_hours_with_source(projects, df_period=None):
     return hours, source
 
 
+def project_hours_all_years(periods, timelog, load_projects_fn=load_projects):
+    """{tag_key: {year label: (hours, source)}} for every year a project has hours in, each
+    year worked out by project_hours_with_source. A workbook that can't be read is skipped,
+    as build_project_lookup does."""
+    years = {}
+    for period in sorted(periods, key=lambda p: p["start"]):
+        try:
+            projects = load_projects_fn(period["file"], period["sheet"])
+        except Exception:
+            continue
+        df_period = filter_to_period(timelog, period) if timelog is not None else None
+        hours, source = project_hours_with_source(projects, df_period)
+        for tag, value in hours.items():
+            if value > 0:
+                years.setdefault(tag_key(tag), {})[period["label"]] = (value, source[tag])
+    return years
+
+
+def project_hours_overall(projects, df_period=None, all_years=None):
+    """project_hours_with_source for the projects of one year, with each one's hours summed
+    over all its years (`all_years`, from project_hours_all_years).
+
+    Returns (hours, source, split): split is {tag: "26h35min: 5h in 2025, 21h35min in 2026"}, for projects with hours in more than one year only."""
+    hours, source = project_hours_with_source(projects, df_period)
+    split = {}
+    for tag in hours:
+        years = (all_years or {}).get(tag_key(tag))
+        if not years:
+            continue
+        hours[tag] = sum(value for value, _ in years.values())
+        source[tag] = " + ".join(sorted({name for _, name in years.values()}))
+        if len(years) > 1:
+            split[tag] = f"{format_hm(hours[tag])}: " + ", ".join(
+                f"{format_hm(value)} in {label}" for label, (value, _) in years.items())
+    return hours, source, split
+
+
 ATTENTION_QUIET_DAYS = 21       # ~3 weeks with no logged hours before a project counts as quiet
 ATTENTION_CLOSE_GRACE_DAYS = 7  # grace after a report goes out before chasing its Closing Day
 
 
-def project_attention(projects, df_period=None, quiet_days=ATTENTION_QUIET_DAYS, today=None):
+def not_carried_on(projects, lookup, year):
+    """`projects` (the sheet of `year`) without those that also have a row in a newer year:
+    that row says whether the project is closed now. `lookup` is build_project_lookup's,
+    which keeps each tag's newest year."""
+    newest = [lookup.get(tag_key(tag), {}).get("period", year)
+              for tag in projects["Project tag"]]
+    return projects[[label == year for label in newest]]
+
+
+def project_attention(projects, timelog=None, quiet_days=ATTENTION_QUIET_DAYS, today=None):
     """Open projects that look like they need a nudge, newest problem first.
 
     Three things get flagged, all derived from data already tracked -- no new columns:
@@ -4479,14 +5016,16 @@ def project_attention(projects, df_period=None, quiet_days=ATTENTION_QUIET_DAYS,
       * "to close"     -- the final report went out but Closing Day is still blank
 
     A project with a Closing Day is finished and never appears. Projects whose Begining is
-    still in the future are ignored (they aren't late, they haven't started). Returns a
+    still in the future are ignored (they aren't late, they haven't started). `timelog` is
+    the whole time log, not one year's: a carried project's last hours can be from the year
+    before. Pass an old year's sheet through not_carried_on first. Returns a
     DataFrame with Project tag, kind, detail, last_activity and days (the staleness used
     for sorting); empty when everything is moving."""
     today = today if today is not None else pd.Timestamp.now().normalize()
 
     last_activity = {}
-    if df_period is not None and len(df_period) and "_week_end" in df_period.columns:
-        worked = df_period[df_period["Hours (exact)"] > 0]
+    if timelog is not None and len(timelog) and "_week_end" in timelog.columns:
+        worked = timelog[timelog["Hours (exact)"] > 0]
         last_activity = worked.groupby("Project")["_week_end"].max().to_dict()
 
     rows = []
@@ -4563,7 +5102,8 @@ def project_activity(df_period):
     return activity
 
 
-def lead_time_table(projects, df_period=None, period_end=None, pause_notes=None):
+def lead_time_table(projects, df_period=None, period_end=None, pause_notes=None, all_years=None,
+                    timelog=None):
     """Per-project turnaround, computed from the tracker's own date columns rather than its
     'Lead Time: Request to Project Start' column (which is a Notion text field, usually
     blank, and holds a date rather than a duration).
@@ -4612,6 +5152,9 @@ def lead_time_table(projects, df_period=None, period_end=None, pause_notes=None)
                      >= PAUSE_MIN_WEEKS -- project_activity alone only catches a
                      stop-and-RESTART; a project touched once and never again needs this to
                      show up as paused at all.
+    `timelog` (the whole log) makes these cover the project's whole life up to `period_end`,
+    so a carried project keeps the first hours, pauses and forgiven weeks of earlier years.
+    Without it they cover `df_period` only.
 
     `pause_notes` (from load_pause_notes: {project: {week-key: {"note", "forgive_working",
     "forgive_total"}}}) lets any individual pause be excused from either median
@@ -4631,15 +5174,18 @@ def lead_time_table(projects, df_period=None, period_end=None, pause_notes=None)
     LEAD_TIME_MAX_DAYS -- almost always a mistyped year) are kept but marked in `flag`, so
     callers can report them to the user instead of letting them poison the medians."""
     today = pd.Timestamp.now().normalize()
-    activity = project_activity(df_period)
+    log = df_period
+    if timelog is not None:
+        log = timelog if period_end is None else timelog[timelog["_week_sort"] < period_end]
+    activity = project_activity(log)
     pause_notes = pause_notes or {}
     has_desc = "Short Description" in projects.columns
-    hours_by_tag, _hours_source = project_hours_with_source(projects, df_period)
+    # A project's size is all its hours, so it lands in the same band whichever year is shown.
+    hours_by_tag = project_hours_overall(projects, df_period, all_years)[0]
     effective_closing = effective_closing_date(projects)
     # The log's very first week ever: a project already active then may well have started
     # earlier, before time tracking existed -- the log simply can't see it.
-    log_start = (df_period["_week_sort"].min()
-                 if df_period is not None and len(df_period) else None)
+    log_start = log["_week_sort"].min() if log is not None and len(log) else None
     rows = []
     for idx, p in projects.iterrows():
         tag = str(p.get("Project tag") or "").strip()

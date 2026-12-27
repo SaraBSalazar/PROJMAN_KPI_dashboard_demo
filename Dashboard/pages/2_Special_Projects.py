@@ -1,4 +1,7 @@
 """Special Projects — goal ratings bubble chart, read live from Special_Projects_Ratings.xlsx.
+Shows one reporting year's projects at a time (the "Years" column of that sheet). A year
+that has ended can be closed, and is then drawn read-only from the copy kept in
+../Data/special_projects_by_year.json.
 Click a bubble to open its project card plus a per-project completion checklist (stored in
 ../Data/special_project_tasks.json, independent of the ratings spreadsheet, and mirrored to
 ../Data/Special_Projects_Tasks.xlsx -- one sheet per project -- on every edit)."""
@@ -7,6 +10,7 @@ import datetime as dt
 import hashlib
 import json
 from functools import partial
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -159,6 +163,22 @@ def render_card(row, tasks=(), collab_lookup=None, also_tool=False):
         st.markdown(f":blue[**→** {row['Future gain']}]")
 
 
+def _guard_year_change():
+    """The year selector's on_change: a switch would drop the ratings table's unsaved edits, so
+    the year goes back while there are some."""
+    if kge.grid_has_unsaved_edits("goals_editor"):
+        st.session_state["sp_year"] = st.session_state["_sp_year_shown"]
+        st.session_state["_sp_year_blocked"] = True
+
+
+def _note_moved(names, year):
+    """After a save: say where the projects now outside the shown `year` went."""
+    if names:
+        st.session_state["sp_year_note"] = (
+            ", ".join(f"**{n}**" for n in names) + f" no longer belong{'s' if len(names) == 1 else ''} "
+            f"to {year}, so {'it is' if len(names) == 1 else 'they are'} not shown here.")
+
+
 def _scroll_to_project_card(token):
     """One-shot scroll to the project card, fired only when `token` is non-empty.
 
@@ -308,6 +328,55 @@ def _on_timeline(tasks):
     return any(kd.task_span(t) != (None, None) for t in tasks)
 
 
+def _read_only_row(task, key):
+    start_date, due_date = kd.task_span(task)
+    spacer, done_col, text_col, date_col = st.columns(
+        [0.3 + 0.5 * task["level"], 0.4, 7.4, 2.0], vertical_alignment="center",
+    )
+    done_col.checkbox("Done", value=task["done"], key=key, label_visibility="collapsed", disabled=True)
+    text_col.markdown(task["text"] or "*(untitled task)*")
+    date_col.markdown(_span_label(start_date, due_date))
+
+
+def _sections(tasks):
+    """Each top-level task with every deeper-level task that follows it, up to the next
+    top-level one."""
+    sections = []
+    for t in tasks:
+        if t["level"] == 0 or not sections:
+            sections.append([t])
+        else:
+            sections[-1].append(t)
+    return sections
+
+
+def _section_label(head):
+    return ("✅ " if head["done"] else "⬜ ") + (head["text"] or "(untitled task)")
+
+
+def _task_status(tasks):
+    bits = []
+    if tasks:
+        bits.append(f"**{sum(1 for t in tasks if t.get('done'))}/{len(tasks)}** tasks done")
+    pred = kd.predicted_end(tasks)
+    if pred:
+        bits.append(f"📅 Predicted completion: **{pred.strftime('%d %b %Y')}**")
+    return " · ".join(bits)
+
+
+def render_closed_tasks(tasks, year):
+    """A closed year's checklist, as it was stored."""
+    st.markdown("#### Tasks for completion")
+    if not tasks:
+        st.caption("No tasks.")
+        return
+    st.markdown(_task_status(tasks))
+    for section in _sections(tasks):
+        with st.expander(_section_label(section[0]), expanded=False):
+            for t in section:
+                _read_only_row(t, f"closed_done_{year}_{t['id']}")
+
+
 def render_task_row(all_tasks, project_name, task, structure=False):
     """One checklist row. `structure` adds the four layout buttons (add / outdent / indent /
     delete); they stay off by default because they were the page's main cost -- four buttons
@@ -330,12 +399,7 @@ def render_task_row(all_tasks, project_name, task, structure=False):
     indent = 0.3 + 0.5 * task["level"]
 
     if READONLY:
-        spacer, done_col, text_col, date_col = st.columns(
-            [indent, 0.4, 7.4, 2.0], vertical_alignment="center",
-        )
-        done_col.checkbox("Done", value=task["done"], key=f"ro_done_{task['id']}", label_visibility="collapsed", disabled=True)
-        text_col.markdown(task["text"] or "*(untitled task)*")
-        date_col.markdown(_span_label(start_date, due_date))
+        _read_only_row(task, f"ro_done_{task['id']}")
         return
 
     text_ratio = 3.2 if structure else 4.0
@@ -482,13 +546,9 @@ def render_tasks(project_name):
     # empty entry that the next save would write to the JSON (and the Excel mirror).
     tasks = all_tasks.get(project_name, [])
 
-    done_count = sum(1 for t in tasks if t.get("done"))
-    pred = kd.predicted_end(tasks)
-    status_bits = [f"**{done_count}/{len(tasks)}** tasks done"] if tasks else []
-    if pred:
-        status_bits.append(f"📅 Predicted completion: **{pred.strftime('%d %b %Y')}**")
-    if status_bits:
-        st.markdown(" · ".join(status_bits))
+    status_line = _task_status(tasks)
+    if status_line:
+        st.markdown(status_line)
 
     structure = False
     if not READONLY:
@@ -516,18 +576,10 @@ def render_tasks(project_name):
         st.caption("No tasks yet.")
         return
 
-    # Group into foldable sections: each top-level task starts a section holding itself
-    # and every deeper-level task that follows, up to the next top-level task.
-    sections = []
-    for t in tasks:
-        if t["level"] == 0 or not sections:
-            sections.append([t])
-        else:
-            sections[-1].append(t)
-
-    for section in sections:
+    # Foldable sections, one per top-level task.
+    for section in _sections(tasks):
         head = section[0]
-        label = ("✅ " if head["done"] else "⬜ ") + (head["text"] or "(untitled task)")
+        label = _section_label(head)
         # Collapsed by default -- day-to-day the page should read as a compact list of section
         # headers, opening one at a time on click, not every row of every section at once. No
         # special case for a fully-done section (head["done"]): the ✅/⬜ marker in the label
@@ -626,9 +678,85 @@ def render_promotion(row):
                         st.rerun()
 
 
-def render_goal_editor(goals_df, row, project_names):
+def render_close_year(goals_df, year):
+    """The form that stores `year` as it is and carries the ticked projects into the next
+    one. `goals_df` is the whole sheet."""
+    new_year = kd.next_year(year)
+    if not st.toggle(f"🔒 Close {year}", key=f"sp_close_{year}"):
+        return
+    if not TASKS_READABLE:
+        st.warning(f"{year} can't be closed while the checklists can't be read.", icon="⚠️")
+        return
+    try:
+        tools_df = kcache.load_tools()
+    except (FileNotFoundError, PermissionError):
+        st.warning(f"{year} can't be closed while {kd.TOOLS_PATH.name} can't be read (missing, "
+                   "open in Excel, or locked by OneDrive).", icon="⚠️")
+        return
+    with st.form(f"close_year_{year}"):
+        st.caption(
+            f"Closing keeps {year} as it is now, read-only, and can't be undone here. Projects "
+            f"ticked here or already in {new_year} carry on there, with the same checklist and "
+            f"gains row, and stay editable. The others stay in {year} only, where they can't be "
+            "edited any more."
+        )
+        carry, already, offered = [], 0, 0
+        rows = kd.goals_for_year(goals_df, year)
+        # Once the year's unfinished projects have moved on (kd.create_current_year), one that
+        # isn't in the new year was taken off it, so closing must not put it back by default.
+        moved_on = any(new_year in kd.goal_years(years) for years in rows["Years"])
+        for _, row in rows.iterrows():
+            name = row["Project"]
+            state = kd.carry_state(row, new_year)
+            if state == "already":
+                already += 1
+                st.markdown(f"**{name}** — already in {new_year}")
+            elif state in ("finished", "retired"):
+                st.markdown(f"**{name}** — {state}, stays in {year} only")
+            else:
+                offered += 1
+                if st.checkbox(name, value=not moved_on, key=f"sp_carry_{year}_{state}_{name}"):
+                    carry.append(name)
+        if moved_on and offered:
+            st.caption(f"The projects with a checkbox aren't in {new_year} now. Tick one to add it.")
+        if st.form_submit_button(f"Close {year}", icon=":material/lock:"):
+            if kge.grid_has_unsaved_edits("goals_editor"):
+                st.error(kge.UNSAVED_GRID_MSG)
+                return
+            try:
+                record = kd.year_record(
+                    goals_df, year, pd.Timestamp.now().date(), tasks=sched_tasks, tools_df=tools_df,
+                    overview=(kcache.load_gains_sheets()["Overview"]
+                              if kd.GAINS_PATH.exists() else None),
+                    timelog_df=kcache.load_timelog(dark=st.context.theme.type == "dark")[0],
+                    retired=kd.retired_tool_lineage(tools_df, kcache.load_expected_gains()),
+                )
+            except (FileNotFoundError, PermissionError) as exc:
+                name = Path(exc.filename).name if exc.filename else "a file the year is copied from"
+                st.error(f"Not closed, nothing was changed: {name} can't be read. Close it if "
+                         "open in Excel (or wait for OneDrive), then try again.")
+                return
+            try:
+                kd.close_year(goals_df, year, carry, record)
+            except (PermissionError, kd.PartialSaveError) as exc:
+                st.error(kge.save_error_message(exc))
+            except (OSError, ValueError) as exc:
+                st.error(f"Not closed: {exc}")
+            else:
+                for k in [k for k in st.session_state if str(k).startswith("goals_editor")]:
+                    del st.session_state[k]
+                moved = already + len(carry)  # most moved when the new year was created
+                st.session_state["sp_year_note"] = (
+                    f"{year} is closed. " + (f"{moved} project{'' if moved == 1 else 's'} "
+                                            f"carried on into {new_year}." if moved else
+                                            f"No project was carried on into {new_year}."))
+                st.rerun()
+
+
+def render_goal_editor(goals_df, row, year, period_labels, closed_years):
     """Edit everything about the selected special project in place -- including its name,
-    which also moves its task checklist so the tasks follow the rename."""
+    which also moves its task checklist so the tasks follow the rename. `goals_df` is the
+    whole sheet, every year: saving rewrites the file."""
     old_name = str(row["Project"]).strip()
     type_options = sorted({str(t).strip() for t in goals_df["Type"] if str(t).strip() and str(t) != "nan"})
     current_type = str(row.get("Type") or "").strip()
@@ -672,6 +800,16 @@ def render_goal_editor(goals_df, row, project_names):
         new_name = st.text_input(
             "Project name", value=old_name, key=f"gname_{key}",
             help="Also renames its tool on Tools & AI Skills." if is_tool else None)
+
+        project_year_list = kd.goal_years(row.get("Years"))
+        picked_years = st.multiselect(
+            "Years", sorted({*kd.project_years(goals_df), *period_labels, year}),
+            default=project_year_list, key=f"gyears_{key}", accept_new_options=True,
+            placeholder="pick one or more, or type one as 2028",
+            help="The reporting years (calendar years) this project belongs to. It "
+                 "stays one project, with one checklist, however many it has. A closed year "
+                 "can't be added or taken off.",
+        )
 
         type_col, field_col = st.columns(2)
         type_choices = type_options if current_type in type_options else [current_type] + type_options
@@ -797,11 +935,22 @@ def render_goal_editor(goals_df, row, project_names):
 
         if st.form_submit_button("💾 Save project"):
             clean_name = new_name.strip()
-            others = [n for n in project_names if n != old_name]
+            # Every year's names: checklists and gains rows are found by name alone.
+            others = goals_df.loc[goals_df["Project"] != old_name]
+            clash = others.loc[[kd.name_taken(clean_name, [n]) for n in others["Project"]]]
+            years_text = kd.join_years(kd.goal_years(";".join(picked_years)))
             if not clean_name:
                 st.error("Project name can't be empty.")
-            elif clean_name != old_name and kd.name_taken(clean_name, others):
-                st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
+            elif clean_name != old_name and len(clash):
+                st.error(f"Another project is already called \"{clean_name}\" (in "
+                         f"{clash.iloc[0]['Years']}) — pick a different name.")
+            elif not picked_years:
+                st.error("Not saved: pick at least one year.")
+            elif kd.unreadable_years(years_text):
+                st.error("Not saved: write a year as 2028.")
+            elif touched := kd.closed_years_touched(row.get("Years"), years_text, closed_years):
+                st.error(f"Not saved: {', '.join(touched)} is closed, so it can't be added to or "
+                         "taken off a project's years.")
             elif not kd.name_taken(clean_name, [old_name]) and (problem := kd.shared_name_problem(
                     projects=[(clean_name, old_name)])):
                 st.error(problem)
@@ -813,6 +962,7 @@ def render_goal_editor(goals_df, row, project_names):
                 edited = goals_df[kd.GOALS_EDIT_COLS].copy()
                 mask = edited["Project"].astype(str).str.strip() == old_name
                 edited.loc[mask, "Project"] = clean_name
+                edited.loc[mask, "Years"] = years_text
                 edited.loc[mask, "Type"] = (picked_type or "").strip()
                 edited.loc[mask, "Field"] = (picked_field or "").strip()
                 edited.loc[mask, "Description"] = description
@@ -849,8 +999,10 @@ def render_goal_editor(goals_df, row, project_names):
                     if clean_name != old_name:
                         st.session_state["_renamed_to"] = clean_name
                         kge.follow_selection(tool_renames=tool_renames)
+                    _note_moved([] if year in kd.goal_years(years_text) else [clean_name], year)
                     # The ratings grid below caches its own edits against the old values.
-                    st.session_state.pop("goals_editor", None)
+                    for k in [k for k in st.session_state if str(k).startswith("goals_editor")]:
+                        del st.session_state[k]
                     # Close the panel so a successful save is unambiguous. This can't assign
                     # toggle_key directly here (it already rendered True earlier THIS run --
                     # the only way this code path is reached -- and Streamlit raises
@@ -880,17 +1032,22 @@ sched_tasks = ks.load_store(
     "renamed.")
 TASKS_READABLE = sched_tasks is not None
 sched_tasks = sched_tasks or {}
+closed_years = ks.load_store(
+    kcache.load_closed_years, kd.CLOSED_YEARS_PATH,
+    "Without it there is no telling which years are closed, so this page is view-only.")
+if closed_years is None:
+    READONLY, closed_years = True, {}
 # The one definition of the jump links. The flag marks a link whose section is only drawn when
-# the ratings sheet has rows (the `else:` further down), so an empty sheet leaves it out rather
-# than advertising a target that isn't on the page. Written into this slot now so the nav stays
-# at the top of the page; the slot is filled once goals_df is known, below.
+# the shown year has projects, so an empty year leaves it out rather than advertising a target
+# that isn't on the page. Written into this slot now so the nav stays at the top of the page;
+# the slot is filled once the year's projects are known, below.
 PAGE_NAV = [
-    ("What's next", "whats-next", False),
+    ("What's next", "whats-next", True),
     ("Goals chart", "goals-chart", True),
     ("Project card", "project-card", True),
     ("Timeline", "timeline-chart", True),
     ("All projects", "timeline-all", True),
-    ("All ratings", "all-ratings", True),
+    ("All ratings", "all-ratings", False),
     ("Hours by special project", "hours-by-special-project", True),
     ("By type, field & collaboration", "by-type-and-field", True),
 ]
@@ -914,30 +1071,88 @@ try:
 except (FileNotFoundError, PermissionError):
     _collab_lookup = {}
 
-_overview_goals_df = kcache.load_goals()
-_overview_goals_df["_collab_level"] = [
-    kd.collaboration_level_for(p, _collab_lookup) for p in _overview_goals_df["Project"]
+# goals_df is the whole sheet and the only thing ever saved; year_df is what gets shown.
+goals_df = kcache.load_goals()
+goals_df["_collab_level"] = [
+    kd.collaboration_level_for(p, _collab_lookup) for p in goals_df["Project"]
 ]
-if len(_overview_goals_df):
-    _sp_names = _overview_goals_df["Project"].astype(str).str.strip()
+
+periods = ks.load_periods(needed=False)
+current = kd.current_year(periods)
+year_options = sorted({*kd.project_years(goals_df), current, *closed_years})
+
+# The Planner's "🔗 Open on Special Projects" button (pages/10_Planner.py's
+# _special_project_link) parks the project it was clicked from here, then st.switch_page()s --
+# a plain query param wouldn't reliably survive the page switch (see that function's own
+# docstring). Read before the year selector exists, since the project may be in another year.
+open_project = st.session_state.pop("sp_open_project", None)
+if open_project in set(goals_df["Project"]):
+    years_of = kd.goal_years(goals_df.loc[goals_df["Project"] == open_project, "Years"].iloc[0])
+    if st.session_state.get("sp_year", current) not in years_of:
+        st.session_state["sp_year"] = current if current in years_of else years_of[-1]
+    st.session_state["selected_project_name"] = open_project
+    # Same one-shot scroll a bubble click gets (see _sync_chart_click, where
+    # sp_scroll_pending is set) -- landing on this page with the right project
+    # picked but the card itself still below the fold reads as "it didn't really work".
+    st.session_state["sp_scroll_pending"] = open_project
+
+# This page's own key: the shared "selected_period" can sit on a year with no projects.
+if st.session_state.get("sp_year") not in year_options:
+    st.session_state.pop("sp_year", None)
+if len(year_options) > 1:
+    year = st.segmented_control(
+        "Year", year_options, key="sp_year", persist_state="session", required=True,
+        on_change=_guard_year_change, **_seed("sp_year", default=current),
+    )
+else:
+    year = year_options[0]
+    st.markdown(f"**Year** {year}")
+st.session_state["_sp_year_shown"] = year
+if st.session_state.pop("_sp_year_blocked", False):
+    st.warning(f"The ratings table below has unsaved changes, so the year stays on {year}. Save "
+               "them, or hide the table and discard them, then switch.", icon="⚠️")
+year_note = st.session_state.pop("sp_year_note", None)
+if year_note:
+    st.info(year_note)
+
+closable = None if READONLY else kd.closable_year(goals_df, closed_years, periods)
+if closable:
+    render_close_year(goals_df, closable)
+
+# A closed year is drawn from its stored copy, read-only. Everything below takes its rows,
+# checklists and what comes from other files from there, never from the live ones.
+closed = closed_years.get(year)
+closed_on = None
+if closed:
+    READONLY, TASKS_READABLE = True, True
+    closed_on = dt.date.fromisoformat(closed["closed_on"])
+    st.info(f"{year} was closed on {closed_on.strftime('%d %b %Y')}: this is how it was then, "
+            "read-only, and later changes don't show here.", icon="🔒")
+    year_df, sched_tasks = kd.closed_year_view(closed)
+    _collab_lookup = kd.collaboration_level_by_name(pd.DataFrame(
+        {"Project": year_df["Project"], kd.GAIN_COLLAB_COL: year_df["_collab_level"]}))
+else:
+    year_df = kd.goals_for_year(goals_df, year)
+if len(year_df):
+    _sp_names = year_df["Project"]
     _sp_started = sum(
         1 for n in _sp_names
         if any(t.get("done") for t in sched_tasks.get(n, []))
     )
     m1, m2, m3 = st.columns(3)
-    m1.metric("Special projects", len(_overview_goals_df))
-    m2.metric("Finished", int(_overview_goals_df["_finished"].sum()))
+    m1.metric("Special projects", len(year_df))
+    m2.metric("Finished", int(year_df["_finished"].sum()))
     m3.metric("Started", _sp_started if TASKS_READABLE else "—")
 
-# --- What's next / what's late, across every special project -------------------------------
+# --- What's next / what's late, across the year's special projects --------------------------
 # First after the headline numbers: this is the one actionable, time-sensitive panel here, so it comes before
 # the goals chart and project drill-down rather than being buried under them. Finished projects
 # are left out, as in the Planner's own missed-tasks warning, and so is a checklist whose
-# project is no longer on the sheet, since there is no card to open it from.
-if TASKS_READABLE:
+# project is not in the shown year, since there is no card to open it from.
+if TASKS_READABLE and len(year_df) and not closed:
     anchor("whats-next")
     upcoming, overdue = kd.task_schedule(
-        kd.open_project_tasks(sched_tasks, _overview_goals_df), within_days=60)
+        kd.open_project_tasks(sched_tasks, year_df), within_days=60)
 
 
     def render_schedule(entries, empty_text, late):
@@ -963,18 +1178,19 @@ if TASKS_READABLE:
         st.markdown(f"#### ⚠️ Behind ({len(overdue)})")
         render_schedule(overdue, "Nothing overdue.", late=True)
 
-st.caption(
-    "x = Development stars, y = Impact stars, bubble size = Visibility stars, colored by "
-    f"{st.session_state.get('goals_color_by', 'Type')} (toggle sits just above the chart). "
-    "A bubble's opacity reads how its work was split within the ADA team: full = mostly your "
-    "own, half-light = **Collaborative**, lightest = **Minor contribution from me** (an ADA "
-    "teammate did most of it) — set on the project's own card, or edited in bulk on the Gains "
-    "& Outputs page; a different thing from the separate \"Facility use / collaboration\" "
-    "flag, which is about an external facility/collaborator. "
-    "The four shaded quadrants read effort against impact (key below the chart). "
-    "Maintenance isn't plotted as an axis but shows up on hover alongside each project's "
-    "description, advantages and limitations."
-)
+if len(year_df):
+    st.caption(
+        "x = Development stars, y = Impact stars, bubble size = Visibility stars, colored by "
+        f"{st.session_state.get('goals_color_by', 'Type')} (toggle sits just above the chart). "
+        "A bubble's opacity reads how its work was split within the ADA team: full = mostly your "
+        "own, half-light = **Collaborative**, lightest = **Minor contribution from me** (an ADA "
+        "teammate did most of it) — set on the project's own card, or edited in bulk on the Gains "
+        "& Outputs page; a different thing from the separate \"Facility use / collaboration\" "
+        "flag, which is about an external facility/collaborator. "
+        "The four shaded quadrants read effort against impact (key below the chart). "
+        "Maintenance isn't plotted as an axis but shows up on hover alongside each project's "
+        "description, advantages and limitations."
+    )
 
 
 def quadrant_key():
@@ -1002,11 +1218,6 @@ if not READONLY and TASKS_READABLE and not st.session_state.get("_tasks_excel_sy
     if kd.sync_tasks_excel():
         st.session_state["tasks_mirror_warning"] = True
 
-goals_df = kcache.load_goals()
-goals_df["_collab_level"] = [
-    kd.collaboration_level_for(p, _collab_lookup) for p in goals_df["Project"]
-]
-
 gains_rename_warning = st.session_state.pop("gains_rename_warning", None)
 if gains_rename_warning:
     st.warning(gains_rename_warning, icon="⚠️")
@@ -1030,23 +1241,24 @@ if goals_deleted_warning:
 
 with nav_slot:
     page_nav([(label, aid) for label, aid, needs_rows in PAGE_NAV
-              if (len(goals_df) or not needs_rows)
+              if (len(year_df) or not needs_rows) and not (closed and aid == "whats-next")
               and (TASKS_READABLE or aid not in ("whats-next", "timeline-chart", "timeline-all"))])
 
-if not len(goals_df):
-    st.info("Special_Projects_Ratings.xlsx has no rows yet.")
+if not len(year_df):
+    st.info(f"No special projects in {year} yet."
+            + ("" if READONLY else " Turn on the ratings table below to add the first one."))
 else:
     anchor("goals-chart")
     color_by = st.segmented_control(
         "Colour bubbles by", ["Type", "Field"], default="Type",
         key="goals_color_by", persist_state="session", required=True,
     )
-    fig = kc.fig_goals_at_a_glance(goals_df, color_by=color_by)
+    fig = kc.fig_goals_at_a_glance(year_df, color_by=color_by)
     event = st.plotly_chart(
         fig, key=f"goals_chart_{st.session_state.get('_goals_chart_gen', 0)}",
         on_select=partial(_release_other_chart, "_last_raw_timeline_click", "_timeline_gen"),
         selection_mode="points", width="stretch",
-        alt="Clickable bubble chart of every special project: x is Development effort, y is "
+        alt="Clickable bubble chart of every special project in the year shown: x is Development effort, y is "
             "Impact, bubble size is Visibility, and colour groups projects by Type or Field. "
             "Bubble opacity shows how the work was split within the ADA team -- full for mostly "
             "one person's own, lighter for more collaborative or team-led work. Click a bubble "
@@ -1054,7 +1266,7 @@ else:
     )
     quadrant_key()
 
-    project_names = sorted(goals_df["Project"].astype(str).str.strip().unique())
+    project_names = sorted(year_df["Project"].unique())
 
     # A rename from the edit panel below can't set the selectbox's own session key directly
     # (that widget has already been created by then), so it parks the new name here and the
@@ -1062,19 +1274,6 @@ else:
     renamed_to = st.session_state.pop("_renamed_to", None)
     if renamed_to in project_names:
         st.session_state["selected_project_name"] = renamed_to
-
-    # Same shape as the rename handoff above, for a different sender: the Planner's own
-    # "🔗 Open on Special Projects" button (pages/10_Planner.py's _special_project_link) parks
-    # the project it was clicked from here, then st.switch_page()s -- a plain query param
-    # wouldn't reliably survive the page switch (see that function's own docstring), so this
-    # pending key is the handoff instead.
-    open_project = st.session_state.pop("sp_open_project", None)
-    if open_project in project_names:
-        st.session_state["selected_project_name"] = open_project
-        # Same one-shot scroll a bubble click gets (see _sync_chart_click, where
-        # sp_scroll_pending is set) -- landing on this page with the right project
-        # picked but the card itself still below the fold reads as "it didn't really work".
-        st.session_state["sp_scroll_pending"] = open_project
 
     _sync_chart_click(event, project_names, "_last_raw_click")
 
@@ -1087,23 +1286,25 @@ else:
         # glance-able summary across every project, rather than buried under a single project's
         # own detail. It doesn't depend on which project is selected below, so it draws before
         # the selector exists.
-        periods = kcache.discover_periods()
-        year_range = (periods[0]["start"], periods[0]["end"]) if periods else None
+        period = kd.year_period(year)
+        year_range = (period["start"], period["end"]) if period else None
         st.caption(
             "Each project from the month its first planned task falls in to the month it should "
             "finish, labelled with top-level tasks done (the checklist below counts sub-tasks too); "
             "a red box marks the dates of a late top-level task; "
             "hover a bar for its top-level tasks, click it to open its card. "
-            + (f"The axis covers the full {periods[0]['label']} reporting year, extended to the "
-               "last planned month when a project runs past it. " if periods else "")
-            + "Projects without planned dates don't appear — add dates to a project's tasks to place it here."
+            + (f"The axis covers the full {year} reporting year, extended to the "
+               "last planned month when a project runs past it. " if period else "")
+            + "Projects without planned dates don't appear"
+            + ("." if closed else " — add dates to a project's tasks to place it here.")
         )
         timeline_event = st.plotly_chart(
-            kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range),
+            kc.fig_all_projects_timeline(sched_tasks, project_names, axis_range=year_range,
+                                         as_of=closed_on),
             width="stretch", key=f"chart_all_timelines_{st.session_state.get('_timeline_gen', 0)}",
             on_select=partial(_release_other_chart, "_last_raw_click", "_goals_chart_gen"),
             selection_mode="points",
-            alt="Clickable horizontal timeline bar for every special project, spanning its first "
+            alt="Clickable horizontal timeline bar for every special project in the year shown, spanning its first "
                 "planned task to its predicted finish, with a progress fill for the share of "
                 "top-level tasks done and a colour for whether it's complete, on track, or overdue, and a "
                 "red box over the dates of each late top-level task. Click a bar to select that "
@@ -1113,28 +1314,33 @@ else:
         _sync_chart_click(timeline_event, project_names, "_last_raw_timeline_click")
 
     st.subheader("Project card", anchor="project-card")
-    default_name = st.session_state.get("selected_project_name", project_names[0])
-    if default_name not in project_names:
-        default_name = project_names[0]
+    # A project picked in another year, or since deleted, isn't an option here.
+    if st.session_state.get("selected_project_name") not in project_names:
+        st.session_state.pop("selected_project_name", None)
     selected_name = st.selectbox(
         "Select project", project_names, key="selected_project_name", persist_state="session",
         on_change=_release_both_charts,
-        **_seed("selected_project_name", index=project_names.index(default_name)),
+        **_seed("selected_project_name", index=0),
     )
     st.caption("Pick a project here, or click its bubble or timeline bar above.")
 
-    row = goals_df.loc[goals_df["Project"].astype(str).str.strip() == selected_name].iloc[0]
+    row = year_df.loc[year_df["Project"] == selected_name].iloc[0]
 
     # Full width, stacked -- the card, with its edit forms inside it as on the Tools page, then
     # the checklist and its own per-project predicted timeline.
-    try:
-        also_tool = kd.promoted_tool(kcache.load_tools(), selected_name) is not None
-    except (FileNotFoundError, PermissionError):
-        also_tool = False
+    if closed:
+        also_tool = any(p["also_tool"] for p in closed["projects"]
+                        if p["row"]["Project"] == selected_name)
+    else:
+        try:
+            also_tool = kd.promoted_tool(kcache.load_tools(), selected_name) is not None
+        except (FileNotFoundError, PermissionError):
+            also_tool = False
     with st.container(key="sp_project_card", border=True):
         render_card(row, sched_tasks.get(selected_name, []), _collab_lookup, also_tool)
         if not READONLY:
-            render_goal_editor(goals_df, row, project_names)
+            render_goal_editor(goals_df, row, year, [p["label"] for p in periods],
+                               closed_years)
             # Same control as every Tool card: one development's Reuse row, which is also the
             # one cell the Gains page's lineage tree is drawn from.
             kge.render_reuse_editor(selected_name, "sp", READONLY)
@@ -1148,158 +1354,218 @@ else:
         with st.container(key="tasks-panel", border=True):
             # Always the trimmed name: checklists are keyed by project name, and keying them
             # by the raw sheet value stranded them whenever the name got trimmed later.
-            render_tasks(selected_name)
+            if closed:
+                render_closed_tasks(sched_tasks.get(selected_name, []), year)
+            else:
+                render_tasks(selected_name)
 
         anchor("timeline-chart")
         # Stable keys let Streamlit reuse the existing chart elements across reruns instead of
         # tearing them down and rebuilding them in the browser.
         st.plotly_chart(
-            kc.fig_task_timeline(sched_tasks.get(selected_name, []), selected_name),
+            kc.fig_task_timeline(sched_tasks.get(selected_name, []), selected_name,
+                                 as_of=closed_on),
             width="stretch", key="chart_project_timeline",
             alt=f"Timeline of {selected_name}'s own tasks, each drawn over its planned start-to-due "
                 "span with a marker for its actual finish date where one was recorded.",
         )
 
-    st.subheader("All ratings", anchor="all-ratings")
-    edit_df = goals_df[kd.GOALS_EDIT_COLS].copy()
-    # Collapsed by default: the editable grid is the heaviest thing on the page to draw, and
-    # day-to-day editing now happens in the per-project pencil above.
-    if st.toggle("Show the full ratings table (add or bulk-edit projects here)",
-                 key="show_ratings_table", persist_state="session",
-                 on_change=kge.guard_grid_toggle, args=("show_ratings_table", "goals_editor")):
-        kge.render_grid_hide_blocked("show_ratings_table")
-        if READONLY:
-            st.dataframe(edit_df, width="stretch", hide_index=True)
-        else:
-            st.caption("Edit any cell, or add a new row (only Project is required — blank star "
-                       "ratings default to 1), then save.")
-            # DateColumn needs a real date dtype, not the plain ISO text kd.load_goals keeps
-            # these as. Display-only: save_goals writes ISO text back. Kept out of the read-only
-            # table above, which shows that text (and any non-date text) as it is.
-            for date_col in ("Completed", "Last Updated"):
-                edit_df[date_col] = pd.to_datetime(edit_df[date_col], errors="coerce")
-            edited = st.data_editor(
-                edit_df, num_rows="dynamic", width="stretch", key="goals_editor",
-                column_config={
-                    "Type": st.column_config.TextColumn("Type"),
-                    "Field": st.column_config.TextColumn("Field"),
-                    "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
-                    "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
-                    "Delivered to": st.column_config.TextColumn("Delivered to"),
-                    "Why deprecated": st.column_config.TextColumn("Why deprecated"),
-                    "Active": st.column_config.CheckboxColumn("Active", default=True),
-                    "Completed": st.column_config.DateColumn("Completed", format="DD/MM/YYYY"),
-                    "Last Updated": st.column_config.DateColumn("Last Updated", format="DD/MM/YYYY"),
-                },
-            )
-            if st.button("💾 Save changes to Special_Projects_Ratings.xlsx"):
-                # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet
-                # -- give it one right away, same as every pre-existing project now has (see
-                # pages/9_Data_Health.py's backfill), so this gap can't reopen one project at a time.
-                #
-                # Genuinely new vs. a renamed existing row vs. a deleted one all come from the
-                # grid's OWN edited_rows/added_rows/deleted_rows (st.session_state["goals_editor"]),
-                # not from diffing Project-name sets before/after -- a before/after diff can't
-                # tell a rename apart from a brand-new project that happens to share no name
-                # with anything on the sheet, and treating a rename as "new" gave the same
-                # development a second, blank gains.xlsx row under its new name while the first
-                # sat orphaned under the old one (see kge.rename_development's own docstring).
-                editor_state = st.session_state.get("goals_editor", {})
-                orig_names = edit_df["Project"].astype(str).str.strip()
-                renames = []
-                removed = editor_state.get("deleted_rows") or []
-                for pos, changes in (editor_state.get("edited_rows") or {}).items():
-                    if "Project" not in changes or pos not in orig_names.index or pos in removed:
-                        continue
-                    old, new = orig_names.loc[pos], str(changes["Project"]).strip()
-                    if old and new and old != new:
-                        renames.append((old, new))
-                new_names = [
-                    str((r or {}).get("Project", "")).strip()
-                    for r in (editor_state.get("added_rows") or [])
-                ]
-                new_names = [n for n in new_names if n]
-                deleted_names = [
-                    orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
-                    if pos in orig_names.index and orig_names.loc[pos]
-                ]
-                # save_goals drops nameless rows, so a name blanked to spaces would delete the
-                # project without the deleted-project notice.
-                blank = edited["Project"].fillna("").astype(str).str.strip().isin(["", "nan", "None"])
-                name_problem = ("Not saved: a row has an empty project name. Give it a name, or delete "
-                                "the row, then save again." if blank.any()
-                                else kd.grid_name_problem(orig_names, edited["Project"], renames)
-                                or kd.shared_name_problem(projects=[
-                                    (new, old) for old, new in renames
-                                    if not kd.name_taken(new, [old])
-                                ] + [(name, "") for name in new_names]))
-                if not name_problem and renames and not TASKS_READABLE:
-                    name_problem = RENAME_BLOCKED
-                if name_problem:
-                    st.error(name_problem)
+st.subheader("All ratings", anchor="all-ratings")
+# The year's rows, renumbered: the grid reports its edits by row position. `shown` maps them
+# back onto the whole sheet, which is what gets saved.
+shown = list(year_df.index)
+edit_df = year_df[kd.GOALS_EDIT_COLS].reset_index(drop=True)
+grid_key = f"goals_editor_{year}"
+# Collapsed by default: the editable grid is the heaviest thing on the page to draw, and
+# day-to-day editing now happens in the per-project pencil above.
+if st.toggle("Show the full ratings table" + ("" if closed else " (add or bulk-edit projects here)"),
+             key="show_ratings_table", persist_state="session",
+             on_change=kge.guard_grid_toggle, args=("show_ratings_table", "goals_editor")):
+    kge.render_grid_hide_blocked("show_ratings_table")
+    if READONLY:
+        st.dataframe(edit_df, width="stretch", hide_index=True)
+    else:
+        st.caption("Edit any cell, or add a new row (only Project is required — blank star "
+                   "ratings default to 1), then save.")
+        # DateColumn needs a real date dtype, not the plain ISO text kd.load_goals keeps
+        # these as. Display-only: save_goals writes ISO text back. Kept out of the read-only
+        # table above, which shows that text (and any non-date text) as it is.
+        for date_col in ("Completed", "Last Updated"):
+            edit_df[date_col] = pd.to_datetime(edit_df[date_col], errors="coerce")
+        edited = st.data_editor(
+            edit_df, num_rows="dynamic", width="stretch", key=grid_key,
+            column_config={
+                "Type": st.column_config.TextColumn("Type"),
+                "Field": st.column_config.TextColumn("Field"),
+                "Status": st.column_config.SelectboxColumn("Status", options=kd.TOOL_STATUS_OPTIONS),
+                "Delivered": st.column_config.CheckboxColumn("Delivered", default=False),
+                "Delivered to": st.column_config.TextColumn("Delivered to"),
+                "Why deprecated": st.column_config.TextColumn("Why deprecated"),
+                "Active": st.column_config.CheckboxColumn("Active", default=True),
+                "Completed": st.column_config.DateColumn("Completed", format="DD/MM/YYYY"),
+                "Last Updated": st.column_config.DateColumn("Last Updated", format="DD/MM/YYYY"),
+                "Years": st.column_config.TextColumn(
+                    "Years", default=year,
+                    help="The reporting years the project belongs to, e.g. 2026. Separate "
+                         "two with ; A closed year can't be added or taken off."),
+            },
+        )
+        if st.button("💾 Save changes to Special_Projects_Ratings.xlsx"):
+            # A brand-new row typed in here has no gains-store (gains.xlsx) counterpart yet
+            # -- give it one right away, same as every pre-existing project now has (see
+            # pages/9_Data_Health.py's backfill), so this gap can't reopen one project at a time.
+            #
+            # Genuinely new vs. a renamed existing row vs. a deleted one all come from the
+            # grid's OWN edited_rows/added_rows/deleted_rows (st.session_state[grid_key]),
+            # not from diffing Project-name sets before/after -- a before/after diff can't
+            # tell a rename apart from a brand-new project that happens to share no name
+            # with anything on the sheet, and treating a rename as "new" gave the same
+            # development a second, blank gains.xlsx row under its new name while the first
+            # sat orphaned under the old one (see kge.rename_development's own docstring).
+            editor_state = st.session_state.get(grid_key, {})
+            orig_names = edit_df["Project"].astype(str).str.strip()
+            renames = []
+            removed = editor_state.get("deleted_rows") or []
+            for pos, changes in (editor_state.get("edited_rows") or {}).items():
+                if "Project" not in changes or pos not in orig_names.index or pos in removed:
+                    continue
+                old, new = orig_names.loc[pos], str(changes["Project"]).strip()
+                if old and new and old != new:
+                    renames.append((old, new))
+            new_names = [
+                str((r or {}).get("Project", "")).strip()
+                for r in (editor_state.get("added_rows") or [])
+            ]
+            new_names = [n for n in new_names if n]
+            deleted_names = [
+                orig_names.loc[pos] for pos in (editor_state.get("deleted_rows") or [])
+                if pos in orig_names.index and orig_names.loc[pos]
+            ]
+            # save_goals drops nameless rows, so a name blanked to spaces would delete the
+            # project without the deleted-project notice.
+            blank = edited["Project"].fillna("").astype(str).str.strip().isin(["", "nan", "None"])
+            # A row left without a year takes the one shown.
+            bad_years = [y for v in edited["Years"] for y in kd.unreadable_years(v)]
+            edited["Years"] = [kd.join_years(kd.goal_years(v) or [year]) for v in edited["Years"]]
+            # A project in two years is one row: deleting it here would delete it there too.
+            # A closed year doesn't count: it has its own stored copy.
+            shared = [orig_names.loc[pos] for pos in removed
+                      if pos in orig_names.index
+                      and len(set(kd.goal_years(edit_df.at[pos, "Years"])) - set(closed_years)) > 1]
+            # The other years' names, which the table doesn't show.
+            hidden = goals_df.drop(index=shown)
+            elsewhere = [(n, y) for n, y in zip(hidden["Project"], hidden["Years"])
+                         if kd.name_taken(n, [new for _, new in renames] + new_names)]
+            merged = kd.merge_year_grid(goals_df, shown, edited, removed)
+            locked = [(touched, name) for label, name, years
+                      in zip(merged.index, merged["Project"], merged["Years"])
+                      if (touched := kd.closed_years_touched(
+                          goals_df["Years"].get(label, ""), years, closed_years))]
+            name_problem = ("Not saved: a row has an empty project name. Give it a name, or delete "
+                            "the row, then save again." if blank.any()
+                            else "Not saved: write a year as 2028, and separate two with ; "
+                                 f"(not \"{bad_years[0]}\")." if bad_years
+                            else f"Not saved: {', '.join(locked[0][0])} is closed, so it can't be "
+                                 f"added to or taken off the years of \"{locked[0][1]}\"." if locked
+                            else "Not saved: " + ", ".join(f'"{n}"' for n in shared) + " also "
+                                 "belongs to another year, so deleting it here would remove it from "
+                                 "that year too. To take it out of this year, edit its Years "
+                                 "instead. To delete it altogether, first take the other year off "
+                                 "its Years and save."
+                                 if shared
+                            else f"Not saved: \"{elsewhere[0][0]}\" is already a project in "
+                                 f"{elsewhere[0][1]}. Give this one a different name." if elsewhere
+                            else kd.grid_name_problem(goals_df["Project"], merged["Project"], renames)
+                            or kd.shared_name_problem(projects=[
+                                (new, old) for old, new in renames
+                                if not kd.name_taken(new, [old])
+                            ] + [(name, "") for name in new_names]))
+            if not name_problem and renames and not TASKS_READABLE:
+                name_problem = RENAME_BLOCKED
+            if name_problem:
+                st.error(name_problem)
+            else:
+                try:
+                    warning, tool_renames, carried = kge.save_project_sheet(
+                        kd.keep_unreadable_goal_dates(
+                            merged, goals_df,
+                            {shown[pos]: changes for pos, changes
+                             in (editor_state.get("edited_rows") or {}).items()}),
+                        renames,
+                        [n for n in deleted_names if not kd.name_taken(n, merged["Project"])])
+                except (PermissionError, kd.PartialSaveError) as exc:
+                    st.error(kge.save_error_message(exc)
+                             + " Your edits are still in the table above.")
                 else:
-                    try:
-                        warning, tool_renames, carried = kge.save_project_sheet(
-                            kd.keep_unreadable_goal_dates(
-                                edited, goals_df, editor_state.get("edited_rows") or {}),
-                            renames,
-                            [n for n in deleted_names if not kd.name_taken(n, edited["Project"])])
-                    except (PermissionError, kd.PartialSaveError) as exc:
-                        st.error(kge.save_error_message(exc)
-                                 + " Your edits are still in the table above.")
-                    else:
-                        if warning:
-                            st.session_state["tasks_save_warning"] = warning
-                        kge.follow_selection(renames, tool_renames)
-                        problems = []
-                        for name in new_names:
-                            try:
-                                kge.add_development(name, "Special Project", "", "", "")
-                            except PermissionError:
-                                problems.append(f"Ratings saved, but couldn't add \"{name}\" to gains.xlsx "
-                                                "-- it's open in Excel (or locked by OneDrive). Add it from "
-                                                "the Gains & Outputs page once it's closed.")
-                        if problems:
-                            # Parked, not drawn here: the rerun below would wipe it.
-                            st.session_state["gains_rename_warning"] = "\n\n".join(problems)
-                        # Deleting a project never removes its gains.xlsx row: whether an orphaned
-                        # one should go or stay as history is the user's call, not a default to guess
-                        # at. A promoted project's row isn't orphaned: it passes to its tool.
-                        if deleted_names:
-                            st.session_state["goals_deleted_warning"] = (deleted_names, carried)
-                        st.success("Saved. Reloading...")
-                        st.rerun()
+                    if warning:
+                        st.session_state["tasks_save_warning"] = warning
+                    kge.follow_selection(renames, tool_renames)
+                    _note_moved([str(n).strip() for n, y in zip(edited["Project"], edited["Years"])
+                                 if year not in kd.goal_years(y)], year)
+                    problems = []
+                    for name in new_names:
+                        try:
+                            kge.add_development(name, "Special Project", "", "", "")
+                        except PermissionError:
+                            problems.append(f"Ratings saved, but couldn't add \"{name}\" to gains.xlsx "
+                                            "-- it's open in Excel (or locked by OneDrive). Add it from "
+                                            "the Gains & Outputs page once it's closed.")
+                    if problems:
+                        # Parked, not drawn here: the rerun below would wipe it.
+                        st.session_state["gains_rename_warning"] = "\n\n".join(problems)
+                    # Deleting a project never removes its gains.xlsx row: whether an orphaned
+                    # one should go or stay as history is the user's call, not a default to guess at.
+                    # A promoted project's row isn't orphaned: it passes to its tool.
+                    if deleted_names:
+                        st.session_state["goals_deleted_warning"] = (deleted_names, carried)
+                    st.success("Saved. Reloading...")
+                    st.rerun()
 
+def _hours_chart(log, retired_tools, promoted, listed):
+    st.plotly_chart(
+        kc.fig_hours_by_special_project(log, retired_tools, promoted=promoted, listed=listed),
+        width="stretch",
+        alt="Bar chart of hours actually tracked against each special project, with any "
+            "Maintenance time as its own bar beside build time and time from a retired tool "
+            "stacked under the project it evolved into, ordered by total hours.",
+    )
+
+
+if len(year_df):
     st.subheader("Hours by special project", anchor="hours-by-special-project")
+    hours_caption = ("Hover a bar to see which project(s) that time was logged under, or which "
+                     "retired tools it came from.")
+if len(year_df) and closed:
+    st.caption(f"Hours spent on each special project in {year}, as the time log had them on "
+               f"{closed_on.strftime('%d %b %Y')}. {hours_caption}")
+    hours = closed["hours"]
+    _hours_chart(kd.closed_year_hours(closed), hours["retired"], hours["promoted"], hours["listed"])
+elif len(year_df):
     try:
         timelog_df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
     except (FileNotFoundError, PermissionError):
         st.warning("Couldn't read track_time.csv (missing, open in Excel, or locked by OneDrive), "
                    "so this chart is hidden. Refresh this page once it's closed.", icon="⚠️")
     else:
-        st.caption("Hours actually spent on each special project, from the personal time log's "
-                   "Special project name tag. Hover a bar to see which project(s) that time was "
-                   "logged under, or which retired tools it came from.")
+        period = kd.year_period(year)
+        if period:
+            timelog_df = kd.filter_to_period(timelog_df, period)
+        st.caption(f"Hours actually spent on each special project in {year}, from the personal time "
+                   f"log's Special project name tag. {hours_caption}")
         try:
             hours_tools = kcache.load_tools()
             retired_tools = kd.retired_tool_lineage(hours_tools, kcache.load_expected_gains())
         except (FileNotFoundError, PermissionError):
             hours_tools = retired_tools = None
-        st.plotly_chart(
-            kc.fig_hours_by_special_project(timelog_df, retired_tools,
-                                            promoted=kd.promoted_pairs(hours_tools)),
-            width="stretch",
-            alt="Bar chart of hours actually tracked against each special project, with any "
-                "Maintenance time as its own bar beside build time and time from a retired tool "
-                "stacked under the project it evolved into, ordered by total hours.",
-        )
+        _hours_chart(timelog_df, retired_tools, kd.promoted_pairs(hours_tools), goals_df["Project"])
 
+if len(year_df):
     st.subheader("By type, field & collaboration", anchor="by-type-and-field")
     st.caption("Hover a bar to see which projects make up each slice.")
     c1, c2, c3 = st.columns(3)
     with c1:
-        st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Type"], "By type",
-                                            PALETTE[0], names=_overview_goals_df["Project"],
+        st.plotly_chart(kc.fig_tools_counts(year_df["Type"], "By type",
+                                            PALETTE[0], names=year_df["Project"],
                                             noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by Type, each bar listing "
@@ -1307,8 +1573,8 @@ else:
     with c2:
         # Field values are kept literal, not merged (e.g. "Multi-Omics" vs "MultiOmics" are
         # intentionally distinct tags, never merged on a guessed spelling match).
-        st.plotly_chart(kc.fig_tools_counts(_overview_goals_df["Field"], "By field",
-                                            PALETTE[1], names=_overview_goals_df["Project"],
+        st.plotly_chart(kc.fig_tools_counts(year_df["Field"], "By field",
+                                            PALETTE[1], names=year_df["Project"],
                                             noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by Field (domain tag), each "
@@ -1320,9 +1586,9 @@ else:
         # (mostly your own work) -- not "nothing recorded" -- so it's relabeled before this
         # chart's own blank-bucket handling (fig_tools_counts' "" -> "—") would otherwise lump
         # it in with genuinely missing data.
-        _collab_series = _overview_goals_df["_collab_level"].replace({"": "Mostly mine"})
+        _collab_series = year_df["_collab_level"].replace({"": "Mostly mine"})
         st.plotly_chart(kc.fig_tools_counts(_collab_series, "By collaboration (ADA team)",
-                                            PALETTE[2], names=_overview_goals_df["Project"],
+                                            PALETTE[2], names=year_df["Project"],
                                             noun="project"),
                          width="stretch",
                          alt="Bar chart of special projects counted by how their work was split "

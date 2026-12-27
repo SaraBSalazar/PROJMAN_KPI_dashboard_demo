@@ -39,12 +39,7 @@ DEV_MAJOR_TASKS = ["Tools", "AI Skills"]
 
 
 df, CATEGORY_ORDER, CATEGORY_COLORS, task_category, raw_df = kcache.load_timelog(dark=st.context.theme.type == "dark")
-periods = kcache.discover_periods()
-
-if not periods:
-    st.error("No reporting-period sheets found in any KPI*.xlsx file in ../Data (expected names like '2025_CALENDAR').")
-    st.stop()
-
+periods = ks.load_periods()
 today = pd.Timestamp.now().normalize()
 
 # --- Header: title + period selector -------------------------------------------------------
@@ -53,14 +48,8 @@ with left:
     ks.header("KPI Report",
               "Time log · project tracker · special projects · tools inventory")
 with right:
-    period_labels = [p["label"] for p in periods]
-    default_period_label = st.session_state.get("selected_period", period_labels[0])
-    if default_period_label not in period_labels:
-        default_period_label = period_labels[0]
-    period_label = st.selectbox(
-        "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
-    )
-period = next(p for p in periods if p["label"] == period_label)
+    period = ks.period_selector(periods)
+period_label = period["label"]
 is_active_period = period["start"] <= today < period["end"]
 
 with st.sidebar:

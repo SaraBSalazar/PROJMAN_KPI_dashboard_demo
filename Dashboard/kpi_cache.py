@@ -235,6 +235,24 @@ def load_goals():
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
+def _load_closed_years(mtime_key):
+    return kd.load_closed_years()
+
+
+def load_closed_years():
+    return _load_closed_years(_mtime(kd.CLOSED_YEARS_PATH))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _load_rollovers(mtime_key):
+    return kd.load_rollovers()
+
+
+def load_rollovers():
+    return _load_rollovers(_mtime(kd.ROLLOVER_PATH))
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
 def _load_tools(mtime_key):
     return kd.load_tools()
 
@@ -245,18 +263,36 @@ def load_tools():
 
 @st.cache_data(show_spinner=False, max_entries=8)
 def _build_project_lookup(mtime_key):
-    # discover_periods()/load_projects() are called directly (not through this module's own
-    # cached wrappers) to avoid one cached function calling another under the hood -- this is
-    # already cached at this level, keyed on every period file's own mtime below.
+    # The cached list of periods, because kd.discover_periods raises if a workbook is locked.
+    # load_projects is called directly: this is already cached here, on every file's mtime.
     locked = []
-    lookup = kd.build_project_lookup(kd.discover_periods(), _noting_locks(kd.load_projects, locked))
+    lookup = kd.build_project_lookup(discover_periods(), _noting_locks(kd.load_projects, locked))
     if locked:
         raise _PartialRead(lookup)
     return lookup
 
 
 def build_project_lookup():
-    return _allow_partial(_build_project_lookup, _period_files_key())
+    """{} when the list of years can't be read: a page can do without descriptions."""
+    try:
+        return _allow_partial(_build_project_lookup, _period_files_key())
+    except OSError:
+        return {}
+
+
+@st.cache_data(show_spinner=False, max_entries=8)
+def _project_hours_all_years(mtime_key):
+    locked = []
+    # The cached list: kd.discover_periods opens every workbook, and raises if one is locked.
+    hours = kd.project_hours_all_years(discover_periods(), kd.load_timelog()[0],
+                                       _noting_locks(kd.load_projects, locked))
+    if locked:
+        raise _PartialRead(hours)
+    return hours
+
+
+def project_hours_all_years():
+    return _allow_partial(_project_hours_all_years, (_period_files_key(), _mtime(kd.TIMELOG_PATH)))
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
@@ -364,7 +400,7 @@ def _cv_role_metrics(period_key, mtime_key, today):
     # and the lead times of open projects are both worked out from the current date.
     locked = []
     metrics = kd.cv_role_metrics(
-        kd.discover_periods(), load_projects_fn=_noting_locks(kd.load_projects, locked),
+        discover_periods(), load_projects_fn=_noting_locks(kd.load_projects, locked),
         load_meetings_fn=_noting_locks(kd.load_meetings, locked),
         tools_df=kd.load_tools(), timelog=kd.load_timelog(dark=False)[0],
         pause_notes=kd.load_pause_notes(), all_pubs=kd.load_publications(),

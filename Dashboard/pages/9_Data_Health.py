@@ -57,14 +57,8 @@ if periods_error is None and not periods:
 
 period = None
 if periods:
-    period_labels = [p["label"] for p in periods]
-    default_period_label = st.session_state.get("selected_period", period_labels[0])
-    if default_period_label not in period_labels:
-        default_period_label = period_labels[0]
-    period_label = st.selectbox(
-        "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
-    )
-    period = next(p for p in periods if p["label"] == period_label)
+    period = ks.period_selector(periods)
+    period_label = period["label"]
 # The unsent-time check points at Time Tracker, which a read-only link does not have.
 st.caption("**Bad dates** and **Needs attention** are scoped to the period above. "
            "**Behind schedule** (Special Project tasks)"
@@ -101,8 +95,10 @@ if dates_checked:
 
 # Without the time log every open project would read as "no hours ever logged".
 attention_checked = projects is not None and df_period_for_hours is not None
-attention = (kd.project_attention(projects, df_period_for_hours) if attention_checked
-             else pd.DataFrame())
+attention = (kd.project_attention(
+                 kd.not_carried_on(projects, kcache.build_project_lookup(), period["label"]),
+                 timelog[0])
+             if attention_checked else pd.DataFrame())
 ATTENTION_STYLE = {
     "not started": ("🚩", "Not started"),
     "quiet": ("⏳", "Quiet"),

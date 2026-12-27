@@ -58,9 +58,9 @@ snapshot exporter: [Dashboard/HOW_TO_RUN.md](Dashboard/HOW_TO_RUN.md).
 python generate_demo_data.py
 ```
 
-Rewrites everything under `Data/` from scratch (fixed random seed, so the output is the
-same every run unless you edit the script). Read it before adapting this dashboard to
-your own data — it doubles as a worked example of the exact shape (columns, sheet names,
+Rewrites everything under `Data/` from scratch, except `KPI_2025.xlsx`, the earlier sample
+year (fixed random seed, so the output is the same every run unless you edit the script).
+Read it before adapting this dashboard to your own data — it doubles as a worked example of the exact shape (columns, sheet names,
 JSON structure) `Dashboard/kpi_data.py` expects from each file.
 
 ### Starting fresh with your own data
@@ -74,6 +74,7 @@ python generate_demo_data.py --empty
 
 This writes every file with the right columns/sheets but **zero rows** — a real blank
 starting point for the current calendar year, not more fake content. It also removes the
+sample years' project trackers, the app's records of years it set up or closed, and the
 few files that have no meaningful "empty" state of their own (`special_project_tasks.json`,
 `beyond_projects.json`, `publications.json`, and their Excel mirrors): the dashboard
 recreates those correctly the moment it needs them, either empty or via a small generic
@@ -143,7 +144,9 @@ together instead of being scattered through one flat list.
 **Development**
 
 - **Special Projects** — goal-rating bubble chart, per-project cards, task checklists with
-  planned dates, and predicted timelines. A delivered project can be marked finished, which
+  planned dates, and predicted timelines, one year at a time: a project can belong to more
+  than one, and a year that is over can be closed into a read-only copy. A delivered
+  project can be marked finished, which
   gives its bubble a green ring and a ✓ and puts a finish date on its card. One that has
   become a reusable tool can be promoted from its card: it then has a tool on the Tools page
   too, under the same name, and the two count as one development.
@@ -250,9 +253,25 @@ flag, **not** authentication — anyone can remove it from the URL.
 
 Reporting periods are plain **calendar years** (Jan 1 – Dec 31), auto-discovered from
 sheet names inside every `Data/KPI*.xlsx`: a sheet named `2025_CALENDAR` (plus an optional
-`2025_CALENDAR_meetings`) becomes the selectable period "2025". A new year just needs new
-sheets — no code change. (The private original uses a different reporting-year convention
-tied to its own institution's fiscal calendar — see the note below.)
+`2025_CALENDAR_meetings`) becomes the selectable period "2025". (The private original uses a
+different reporting-year convention tied to its own institution's fiscal calendar — see the
+note below.)
+
+The first time the dashboard is opened on or after 1 January it sets up the new year itself:
+`Data/KPI_<year>.xlsx` with the previous year's headers, plus every project with no Closing Day
+(the two hours columns left blank). Unfinished Special Projects join the new year too, whether
+or not they are also tools: only finished and retired ones stay where they are. If you already
+made that workbook by hand, it is kept and only gets the projects it lacks. This happens once
+per year, so a project you take off the new year stays off; `Data/year_rollovers.json` records
+what was carried. The old workbook isn't changed, an existing file is never overwritten, and a
+read-only link or the snapshot export creates nothing. 2026 and earlier, the sample years, are
+never set up this way (`FIRST_PROJECT_YEAR` in `kpi_data.py`).
+
+Pages open on the current year, so on the sample data a new year starts out nearly empty: pick
+2026 in the period selector to see the sample activity. There is no limit on the number of
+projects in a year. A project's bars and size band use its hours from every year; a year's own
+totals count that year only. A project is matched across years by its tag, whatever its
+capitals.
 
 | File | Holds |
 | --- | --- |
@@ -261,6 +280,8 @@ tied to its own institution's fiscal calendar — see the note below.)
 | `Data/KPI_<year>.xlsx` | The project tracker — one `<year>_CALENDAR` sheet plus a `<year>_CALENDAR_meetings` sheet for consultations. |
 | `Data/Special_Projects_Ratings.xlsx` | Longer-running initiatives and their goal ratings. |
 | `Data/special_project_tasks.json` | Per-project task checklists (source of truth), mirrored to `Special_Projects_Tasks.xlsx` on every edit. |
+| `Data/special_projects_by_year.json` | One read-only copy of the special projects for each closed year, written once when the year is closed on the Special Projects page. |
+| `Data/year_rollovers.json` | What was carried into each new year, and the mark that it was done. Deleting it makes the dashboard carry the current year's missing projects again. |
 | `Data/beyond_projects.json` | "Beyond projects" cards (source of truth), mirrored to `Beyond_Projects.xlsx` on every save. |
 | `Data/publications.json` | Publications/preprints tagged by related project (source of truth), mirrored to `Publications.xlsx` on every save. |
 | `Data/cv_outputs.json` | Courses taken and taught, conference contributions, juries and outreach, per reporting period (source of truth), mirrored to `CV_Outputs.xlsx` on every save. A record's *kind* is what groups it on the page. |
@@ -292,9 +313,9 @@ institution-specific setup:
 - **Calendar-year periods instead of a fiscal year.** The private original runs reporting
   periods on its own institution's fiscal calendar; this demo uses plain Jan–Dec years
   instead, since there's no institutional date to anchor to here. That convention lives
-  entirely in `discover_periods()` in `kpi_data.py` (and the one matching month-range
-  calculation in `KPI_Report.py` / `export_snapshot.py`) — swap it for your own fiscal
-  convention if you have one.
+  in `kpi_data.py`: `discover_periods()`, `reporting_year_start()`, `reporting_year_label()`,
+  `year_period()`, `next_year()`, `_year_label()` and the file and sheet names in
+  `_create_year()`. Change them together for your own fiscal convention if you have one.
 - **Generic naming throughout.** The main file is `KPI_Report.py` (not a person's name),
   page titles read "KPI Report", and file-glob patterns look for `KPI*.xlsx` instead of a
   name-prefixed pattern.

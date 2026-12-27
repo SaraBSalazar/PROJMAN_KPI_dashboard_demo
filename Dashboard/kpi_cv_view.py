@@ -258,7 +258,7 @@ def _arrow(values, suffix=""):
     return " → ".join(str(p) for p in parts) + (f" {suffix}" if parts and suffix else "")
 
 
-def current_role(metrics, outputs, pubs, format_days, heading="Current role"):
+def current_role(metrics, outputs, pubs, format_days, heading="Current role", completed=()):
     """The live block: nothing here is written down anywhere, it is all computed from the
     tracker, the tools inventory and the output stores.
 
@@ -267,7 +267,9 @@ def current_role(metrics, outputs, pubs, format_days, heading="Current role"):
 
     `pubs` is the ADA-period publications, flattened the same way as `outputs`
     (kd.cv_outputs_flat on publications.json) -- publications.json predates cv_outputs.json
-    and never got a "kind", so it can't go through `kind()` below and needs its own card."""
+    and never got a "kind", so it can't go through `kind()` below and needs its own card.
+
+    `completed` is kd.completed_special_projects' (name, year) list."""
     periods = metrics["periods"]
     totals = metrics["totals"]
     if not periods:
@@ -294,6 +296,12 @@ def current_role(metrics, outputs, pubs, format_days, heading="Current role"):
         stat(value=totals["tools"],
              label="tools and AI skills built for projects and for internal project organisation"),
     ]
+
+    if completed:
+        cards.append(stat(
+            value=len(completed), wide=True,
+            label=f"special project{'' if len(completed) == 1 else 's'} completed, by reporting year",
+            mini=completed))
 
     taught = kind(["Course taught"])
     if taught:
@@ -394,7 +402,8 @@ def year_table(metrics, outputs_by_period, format_days):
     table = ('<div style="overflow-x:auto;padding-bottom:8px"><table class="yt">'
              + "".join(body) + "</table></div>")
     note = ('<p class="note">Medians leave out internal projects and any project whose dates '
-            "can't be read — the same basis as the Projects Review turnaround section.</p>")
+            "can't be read. A project carried into the next year is counted in both, but as "
+            "delivered only in the year its report was sent.</p>")
     return details(f'Year by year <span class="n">{esc(" vs ".join(labels))}</span>',
                    table + note)
 

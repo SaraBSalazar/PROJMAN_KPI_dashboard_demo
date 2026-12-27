@@ -98,6 +98,8 @@ def main():
         # Loading the Time Tracker records which time-log rows already agree with it.
         import kpi_data as kd
         kd.PUSH_RECORD_PATH = Path(tmp) / "time_log_sent.json"
+        # The router creates a missing reporting year; a test must never write a real workbook.
+        kd.create_current_year = lambda today=None: None
         return _run(fetches)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

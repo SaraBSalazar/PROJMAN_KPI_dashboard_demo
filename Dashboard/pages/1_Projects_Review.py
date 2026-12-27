@@ -27,25 +27,17 @@ if READONLY:
 ks.header("Projects Review",
           "Per-project detail from the tracker — complexity, definition, collaborations, impact")
 
-periods = kcache.discover_periods()
-if not periods:
-    st.error("No reporting-period sheets found in any KPI*.xlsx file in ../Data.")
-    st.stop()
-
-period_labels = [p["label"] for p in periods]
-default_period_label = st.session_state.get("selected_period", period_labels[0])
-if default_period_label not in period_labels:
-    default_period_label = period_labels[0]
-period_label = st.selectbox(
-    "Reporting period", period_labels, index=period_labels.index(default_period_label), key="selected_period",
-)
-period = next(p for p in periods if p["label"] == period_label)
+periods = ks.load_periods()
+period = ks.period_selector(periods)
+period_label = period["label"]
 st.caption("Driven by the project tracker sheet for this period.")
 
 df, *_ = kcache.load_timelog(dark=st.context.theme.type == "dark")
 df_period_for_hours = kd.filter_to_period(df, period)
 
 projects = kcache.load_projects(period["file"], period["sheet"])
+# A project's size and bars use its hours from every year; the year's own totals don't.
+all_years = kcache.project_hours_all_years()
 meetings = kcache.load_meetings(period["file"], period["meetings_sheet"])
 
 page_nav([
@@ -87,7 +79,12 @@ quiet_days = st.slider(
     "Flag an open project after this many days with no logged hours", 7, 60,
     kd.ATTENTION_QUIET_DAYS, step=7, key="attention_quiet_days",
 )
-attention = kd.project_attention(projects, df_period_for_hours, quiet_days=quiet_days)
+latest = kd.not_carried_on(projects, kcache.build_project_lookup(), period_label)
+attention = kd.project_attention(latest, df, quiet_days=quiet_days)
+n_carried = len(projects) - len(latest)
+if n_carried:
+    st.caption(f"Not checked here, because they continue in a newer year: {n_carried} "
+               f"project{'' if n_carried == 1 else 's'}.")
 
 if not len(attention):
     st.success("Nothing stalling — every open project has had hours logged recently, and "
@@ -177,9 +174,12 @@ with st.expander("ℹ️ How these numbers are calculated"):
   hours: a large project taking longer is expected, so the thing worth spotting is a small
   project sitting in a large project's range. Band edges are fixed round numbers, not this
   period's own terciles, so a band means the same thing from year to year.
-- **Hours** behind it come from the time log where it covers the period and the tracker's
-  Timesheet column otherwise — for any period that predates the time log, every hours figure
-  here is Timesheet. Projects with no hours on record sit it out.
+- **Hours** behind it are all the project's hours, added up over every year it was worked in,
+  so its band is the same whichever year is shown. Each year's hours come from the time log
+  where it covers the project and the tracker's Timesheet column otherwise. Projects with no
+  hours on record sit it out.
+- **Projects carried over from an earlier year** keep their whole history: the ◆, the pauses
+  and the forgiven weeks go back to when the project began, not to 1 January.
 """)
 pause_notes = ks.load_store(
     kd.load_pause_notes, kd.PAUSE_NOTES_PATH,
@@ -189,7 +189,8 @@ pauses_readable = pause_notes is not None
 pause_notes = pause_notes or {}
 contact_log = ks.load_store(kd.load_contact_log, kd.CONTACT_LOG_PATH,
                             "The turnaround chart is drawn without the update dots.") or {}
-lead_df = kd.lead_time_table(projects, df_period_for_hours, period_end=period["end"], pause_notes=pause_notes)
+lead_df = kd.lead_time_table(projects, df_period_for_hours, period_end=period["end"],
+                             pause_notes=pause_notes, all_years=all_years, timelog=df)
 lead_stats = kd.lead_time_summary(lead_df)
 
 lead_cov = kd.lead_time_coverage(projects, lead_df, lead_stats)
@@ -247,8 +248,8 @@ for col, band in zip(st.columns(len(size_bands)), size_bands):
                delta_color="off",
                help="Median total turnaround — first contact to final report — for "
                     f"delivered projects of **{band['range_label']}**.\n\n"
-                    "Hours come from the time log where it covers the period, and the "
-                    "tracker's Timesheet column otherwise. A project with no hours on record "
+                    "Hours are all the project's hours, from every year: the time log where "
+                    "it covers a year, and the tracker's Timesheet column otherwise. A project with no hours on record "
                     "can't be placed in a band and sits these out.")
 
 flagged = lead_df[lead_df["flag"] != ""] if len(lead_df) else lead_df
@@ -364,16 +365,17 @@ st.caption("Only projects the tracker has registered — the time log's other bu
            "(org and admin time, consulting, training, seminars) are real work but not "
            "projects, and they're counted in the Week/Month/Year views instead. Hours use "
            "the personal time log when a project has entries there, falling back to "
-           "Timesheet otherwise (hover a bar to see which).")
-st.plotly_chart(kc.fig_hours_by_project(projects, df_period_for_hours), width="stretch")
+           "Timesheet otherwise (hover a bar to see which). A project carried over shows its "
+           "hours from every year, so the bars can add up to more than the year's total.")
+st.plotly_chart(kc.fig_hours_by_project(projects, df_period_for_hours, all_years), width="stretch")
 
 if not READONLY:
-    if st.button("🔄 Write these hours into Excel as a 'Hours (auto)' column", key=f"sync_hours_{period_label}"):
+    if st.button(f"🔄 Write the {period_label} hours into Excel as a 'Hours (auto)' column", key=f"sync_hours_{period_label}"):
         kd.sync_auto_hours_column(period["file"], period["sheet"], projects, df_period_for_hours)
         st.success(f"Wrote '{kd.AUTO_HOURS_COL}' to {period['sheet']}. 'Hours in Timesheet' itself was not touched.")
         st.rerun()
 anchor("project-complexity")
-st.plotly_chart(kc.fig_project_complexity(projects, df_period_for_hours), width="stretch")
+st.plotly_chart(kc.fig_project_complexity(projects, df_period_for_hours, all_years), width="stretch")
 anchor("project-definition")
 st.plotly_chart(kc.fig_project_definition(projects), width="stretch")
 anchor("who-we-work-with")

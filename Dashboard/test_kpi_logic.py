@@ -163,8 +163,11 @@ def test_cv_role_trend():
          "bands": [{"label": "Small", "range_label": "under 10 h", "n": 1, "median_days": 7.0},
                    {"label": "Medium", "range_label": "10-30 h", "n": 0, "median_days": None},
                    {"label": "Large", "range_label": "over 30 h", "n": 1, "median_days": 40.0}]},
-    ]}
+    ], "totals": {"projects_total": 8}}  # one of the 5 + 4 is in both years
     trend = kd.cv_role_trend(metrics)
+    subtitle = kc.fig_cv_projects_trend(trend).layout.title.subtitle.text
+    results.append(check("fig_cv_projects_trend: a carried project counts once in the total",
+                          "5 delivered of 8" in subtitle, True))
 
     results.append(check("cv_role_trend: flips to oldest-first for a left-to-right trend",
                           trend["labels"], ["Y1", "Y2"]))
@@ -211,7 +214,8 @@ def test_cv_portfolio_promoted():
                     "tools": tools[i], "specials": specials[i]}
                    for i, label in enumerate(("Y1", "Y2"))]
         developments = pd.DataFrame({"Project": rows, "state": ["In use"] * len(rows)})
-        out = kd.cv_role_trend({"periods": periods[::-1], "promoted": promoted}, developments)
+        out = kd.cv_role_trend({"periods": periods[::-1], "promoted": promoted,
+                                "totals": {"projects_total": 2}}, developments)
         return [p["names"] for p in out["portfolio"]]
 
     pair = [("Pair", "Pair")]
@@ -4789,7 +4793,7 @@ def _rating_row(project, **fields):
            "Advantages": "", "Limitations": "", "Future gain": "", "Development": 3,
            "Impact": 3, "Maintenance": 1, "Visibility": 1, "Completed": "",
            "Last Updated": "", "Status": "", "Delivered": False, "Delivered to": "",
-           "Why deprecated": "", "Active": True}
+           "Why deprecated": "", "Active": True, "Years": ""}
     row.update(fields)
     return row
 
@@ -5843,7 +5847,7 @@ def test_promote_project_to_tool():
                 {"periods": [{"label": "Y", "projects_total": 0, "delivered": 0, "bands": [],
                               "tools": k.tools_built_by_period(tools).get("2026–2027", []),
                               "specials": k.specials_started_by_period(log, [period])["Y"]}],
-                 "promoted": k.promoted_pairs(tools)}, rows)
+                 "promoted": k.promoted_pairs(tools), "totals": {"projects_total": 0}}, rows)
             fig = kc.fig_hours_by_tool(log, promoted=k.promoted_pairs(tools))
             return (sorted(trend["portfolio"][0]["names"]),
                     {x: float(y) for t in fig.data for x, y in zip(t.x, t.y) if y})
@@ -7139,6 +7143,619 @@ def test_special_projects_page():
     return results
 
 
+def test_project_years():
+    """The "Years" column: how a cell is read, which year is current, and putting one year's
+    edited grid back into the whole sheet."""
+    results = []
+    with _Sandbox() as sb:
+        k = sb.imports("kpi_data")
+        results.append(check("goal_years: any spacing, or a number from Excel, reads as the same year, sorted",
+                              k.goal_years("2027;  2026.0 ; 2026"),
+                              ["2026", "2027"]))
+        results.append(check("unreadable_years: what isn't a year is kept and reported",
+                              (k.unreadable_years("2026–2027; 2026/27"), k.unreadable_years("")),
+                              (["2026/27", "2026–2027"], [])))
+
+        # A sheet written before the column existed.
+        old = pd.DataFrame([_rating_row("Alpha"), _rating_row("Beta")]).drop(columns="Years")
+        old.to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
+        results.append(check("load_goals: no Years column means every project is in the first year",
+                              list(k.load_goals()["Years"]), ["2026"] * 2))
+        # Typed in Excel a year is a number, and a blank cell makes the column 2026.0.
+        typed = pd.DataFrame([_rating_row("Alpha"), _rating_row("Beta"), _rating_row("Both")])
+        typed["Years"] = [2026, None, 2027]
+        typed.to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
+        results.append(check("load_goals: a year typed in Excel as a number is that year",
+                              list(k.load_goals()["Years"]), ["2026", "2026", "2027"]))
+        k.save_goals(pd.DataFrame([
+            _rating_row("Alpha", Years=""), _rating_row("Beta", Years="2027"),
+            _rating_row("Both", Years="2026;2027")]))
+        goals = k.load_goals()
+        results.append(check("load_goals: a blank Years cell is the first year",
+                              list(goals["Years"]),
+                              ["2026", "2027", "2026; 2027"]))
+        shown = k.goals_for_year(goals, "2027")
+        results.append(check("goals_for_year: that year's rows, keeping their labels; "
+                              "load_goals keeps all",
+                              (list(shown.index), list(shown["Project"]), len(goals),
+                               k.project_years(goals)),
+                              ([1, 2], ["Beta", "Both"], 3, ["2026", "2027"])))
+        # All three share one spot: a year's view spreads only its own.
+        results.append(check("goals_for_year: a project alone in its year sits on its stars",
+                              k.goals_for_year(goals, "2026").shape[0] == 2 and
+                              float(k.goals_for_year(goals.iloc[:2], "2027")["_x"].iloc[0]),
+                              3.0))
+
+        periods = [{"label": "2027", "start": pd.Timestamp("2027-01-01")},
+                   {"label": "2026", "start": pd.Timestamp("2026-01-01")}]
+        results.append(check("current_year: the newest period that has started",
+                              [k.current_year(periods, day) for day in
+                               ("2026-12-31", "2027-01-01", "2020-01-01")],
+                              ["2026", "2027", k.FIRST_PROJECT_YEAR]))
+
+        def gains():
+            out = k.load_expected_gains(k.load_goals(), k.load_tools(), {})
+            return {key: v.to_csv() if hasattr(v, "to_csv") else repr(v) for key, v in out.items()}
+
+        k.save_tools(pd.DataFrame([_tool_row(k, "Solo")]))
+        _write_test_gains_workbook(k.GAINS_PATH, [{"ID": "SP01", "Project": "Alpha"}], {})
+        old.to_excel(k.GOALS_PATH, sheet_name="Special Projects Ratings", index=False)
+        without = gains()
+        k.save_goals(k.load_goals())
+        results.append(check("load_expected_gains: the same with and without the Years column",
+                              ("Years" in pd.read_excel(k.GOALS_PATH).columns, gains() == without),
+                              (True, True)))
+
+        es = sb.imports("export_snapshot")
+        now = k.current_year(k.discover_periods())
+        k.save_goals(pd.DataFrame([_rating_row("Gamma", Years=now),
+                                   _rating_row("Delta", Years="2001")]))
+        html = es.special_panel()
+        results.append(check("Snapshot: the Special Projects tab says the year and shows only it",
+                              (f"Special projects · {now}" in html, "Gamma" in html,
+                               "Delta" in html), (True, True, False)))
+        k.save_goals(goals)
+
+        # Delete the last shown row and add one: the grid can hand the new row the old label.
+        view = goals.loc[[1, 2], k.GOALS_EDIT_COLS].reset_index(drop=True)
+        edited = pd.concat([view.iloc[[0]], pd.DataFrame(
+            [_rating_row("New", Years="2027")], index=[1])])
+        merged = k.merge_year_grid(goals, [1, 2], edited, deleted_rows=[1])
+        results.append(check("merge_year_grid: other years untouched, a new row never takes a "
+                              "deleted row's label", (list(merged.index), list(merged["Project"]),
+                                                      merged.loc[0].fillna("").tolist() ==
+                                                      goals.loc[0, k.GOALS_EDIT_COLS].fillna("").tolist()),
+                              ([0, 1, 3], ["Alpha", "Beta", "New"], True)))
+    return results
+
+
+def test_special_projects_years():
+    """Every save made from one year's view must leave the other year's rows as they were, in
+    each year, through AppTest on made-up projects in a sandbox."""
+    results = []
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    now, then = "2026", "2025"
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        _write_empty_timelog(k)
+        k.save_project_tasks({})
+
+        def reset(**years):
+            years = years or {"Old": then, "Older": then, "New": now, "Newer": now}
+            k.save_goals(pd.DataFrame([_rating_row(n, Years=y, Completed="TBD", Goal=f"g {n}")
+                                       for n, y in years.items()]))
+            k.save_tools(pd.DataFrame([_tool_row(k, "Solo")]))
+            _write_test_gains_workbook(k.GAINS_PATH, [
+                {"ID": f"SP0{i}", "Project": n} for i, n in enumerate(years, 1)], {})
+
+        def rows(year=None, but=()):
+            """The stored rows of `year` (all of them if None) by name, less those in `but`."""
+            goals = k.load_goals()
+            if year:
+                goals = goals[[year in k.goal_years(v) for v in goals["Years"]]]
+            return {r["Project"]: tuple(str(r[c]) for c in k.GOALS_EDIT_COLS)
+                    for _, r in goals.iterrows() if r["Project"] not in but}
+
+        def page(year=None, **state):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "2_Special_Projects.py"),
+                                   default_timeout=60)
+            if year:
+                at.session_state["sp_year"] = year
+            for key, value in state.items():
+                at.session_state[key] = value
+            return at.run()
+
+        def button(at, label):
+            return next(b for b in at.button if b.label == label)
+
+        def card(year, project, new_name=None, years=None):
+            at = page(year, selected_project_name=project)
+            at.toggle(key=f"edit_goal_toggle_{project}").set_value(True).run()
+            if new_name:
+                next(w for w in at.text_input if w.label == "Project name").set_value(new_name)
+            if years is not None:
+                next(w for w in at.multiselect if w.label == "Years").set_value(years)
+            next(w for w in at.text_input if w.label == "Advantages").set_value("card edit")
+            return button(at, "💾 Save project").click().run()
+
+        def grid(year, edited=None, added=(), deleted=()):
+            """What the grid returns, and leaves in session_state, after those edits."""
+            real = st.data_editor
+            edited, added, deleted = edited or {}, list(added), list(deleted)
+
+            def typed(df, **kwargs):
+                out = df.copy()
+                for pos, changes in edited.items():
+                    for col, value in changes.items():
+                        out.loc[pos, col] = value
+                # The rerun after a save draws a shorter table.
+                out = out.drop(index=[i for i in deleted if i in out.index])
+                if added:
+                    out = pd.concat([out, pd.DataFrame(added)], ignore_index=True)
+                st.session_state[kwargs["key"]] = {
+                    "edited_rows": edited, "added_rows": added, "deleted_rows": deleted}
+                return out
+
+            st.data_editor = typed
+            try:
+                return button(page(year, show_ratings_table=True),
+                              "💾 Save changes to Special_Projects_Ratings.xlsx").click().run()
+            finally:
+                st.data_editor = real
+
+        def said(at, text):
+            return any(text in e.value for e in at.error)
+
+        def names_shown(at):
+            box = [s for s in at.selectbox if s.label == "Select project"]
+            return list(box[0].options) if box else []
+
+        reset()
+        at = page()
+        results.append(check("Special Projects years: opens on the current year and shows only it",
+                              (len(at.exception), names_shown(at),
+                               [m.value for m in at.metric][:1], names_shown(page(then))),
+                              (0, ["New", "Newer"], ["2"], ["Old", "Older"])))
+        results.append(check("Special Projects years: the Planner's link opens the year the "
+                              "project is in",
+                              names_shown(page(sp_open_project="Older")), ["Old", "Older"]))
+
+        for year, other, first, second in ((now, then, "New", "Newer"),
+                                           (then, now, "Old", "Older")):
+            def untouched(action):
+                reset()
+                before = rows(other)
+                at = action()
+                return len(at.exception), [e.value for e in at.error], rows(other) == before
+
+            fine = (0, [], True)
+            results.append(check(f"Special Projects years ({year}): a card save keeps the other "
+                                  "year's rows", untouched(lambda: card(year, first)), fine))
+            results.append(check(f"Special Projects years ({year}): ...so does a card rename",
+                                  (untouched(lambda: card(year, first, new_name="Renamed")),
+                                   sorted(rows(year))), (fine, sorted(["Renamed", second]))))
+            results.append(check(f"Special Projects years ({year}): ...a table edit and rename",
+                                  (untouched(lambda: grid(year, edited={
+                                      0: {"Project": "Renamed"}, 1: {"Advantages": "x"}})),
+                                   sorted(rows(year))), (fine, sorted(["Renamed", second]))))
+            results.append(check(f"Special Projects years ({year}): ...and a delete with a new "
+                                  "row, which takes the year shown",
+                                  (untouched(lambda: grid(year, deleted=[1],
+                                                          added=[{"Project": "Added"}])),
+                                   sorted(rows(year))), (fine, sorted(["Added", first]))))
+
+        reset()
+        before = rows()
+        results.append(check("Special Projects years: another year's name is refused on the card "
+                              "and in the table, for a rename and a new row",
+                              (said(card(now, "New", new_name="old"), "already called"),
+                               said(grid(now, edited={0: {"Project": "OLD"}}), then),
+                               said(grid(now, added=[{"Project": "older"}]), then),
+                               rows() == before), (True, True, True, True)))
+        results.append(check("Special Projects years: a year that isn't one is refused",
+                              (said(grid(now, edited={0: {"Years": "2026/27"}}), "2026/27"),
+                               said(card(now, "New", years=[]), "at least one year"),
+                               rows() == before), (True, True, True)))
+
+        at = card(now, "New", years=[then, "2027"])
+        results.append(check("Special Projects years: the card changes a project's years and says "
+                              "where it went",
+                              (k.load_goals().set_index("Project").at["New", "Years"],
+                               names_shown(at), any("New" in i.value for i in at.info)),
+                              (f"{then}; 2027", ["Newer"], True)))
+        reset()
+        grid(now, edited={0: {"Years": "2025;2026"}, 1: {"Years": ""}})
+        results.append(check("Special Projects years: the table changes them, and "
+                              "a cleared cell takes the year shown",
+                              [k.load_goals().set_index("Project").at[n, "Years"]
+                               for n in ("New", "Newer")], [f"{then}; {now}", now]))
+
+        both = dict(Old=then, New=now, Both=f"{then}; {now}")
+        reset(**both)
+        before = rows()
+        at = grid(now, deleted=[1])
+        results.append(check("Special Projects years: a two-year project isn't deleted from one "
+                              "year's table", (said(at, "another year"), rows() == before),
+                              (True, True)))
+        card(now, "Both", new_name="Twice")
+        results.append(check("Special Projects years: ...and a rename renames it in both",
+                              (sorted(rows(then)), sorted(rows(now))),
+                              (["Old", "Twice"], ["New", "Twice"])))
+
+        # An empty year: the first project can be added, and nothing else moves.
+        for empty_state, years in (("a new year", {"Old": then}), ("an empty sheet", {})):
+            if years:
+                reset(**years)
+            else:
+                k.save_goals(pd.DataFrame(columns=k.GOALS_EDIT_COLS))
+                _write_test_gains_workbook(k.GAINS_PATH, [{"ID": "T01", "Project": "Solo"}], {})
+            before = rows()
+            # The real grid: the fake one below can't fail on a column's type.
+            opened = page(show_ratings_table=True)
+            at = grid(now, added=[{"Project": "First", "Development": 3.0}])
+            results.append(check(f"Special Projects years: {empty_state} can take its first "
+                                  "project",
+                                  (len(opened.exception), any(now in i.value for i in opened.info),
+                                   len(at.exception), [e.value for e in at.error],
+                                   sorted(rows(now)), rows(but=["First"]) == before),
+                                  (0, True, 0, [], ["First"], True)))
+
+        reset()
+        real, g.grid_has_unsaved_edits = g.grid_has_unsaved_edits, lambda _: True
+        try:
+            at = page()
+            next(w for w in at.button_group if w.label == "Year").set_value(then).run()
+        finally:
+            g.grid_has_unsaved_edits = real
+        results.append(check("Special Projects years: unsaved table edits keep the year where it "
+                              "is", (names_shown(at), any("unsaved" in w.value for w in at.warning)),
+                              (["New", "Newer"], True)))
+
+        # A promoted tool renamed on the Tools page takes its project with it, years and all.
+        reset(**both)
+        k.save_tools(pd.DataFrame([_tool_row(k, "Both", "Both")]))
+        before = rows(but=["Both"])
+        g.save_tool_sheet(k.load_tools().assign(Name="Renamed tool"), k.load_tools(),
+                          [(0, "Both", "Renamed tool")])
+        results.append(check("Special Projects years: a rename from the Tools page keeps years",
+                              (k.load_goals().set_index("Project").at["Renamed tool", "Years"],
+                               rows(but=["Renamed tool"]) == before), (f"{then}; {now}", True)))
+        # Deleting a promoted project: its own table, one year shown.
+        reset()
+        k.save_tools(pd.DataFrame([_tool_row(k, "Newer", "Newer")]))
+        before = rows(then)
+        at = grid(now, deleted=[1])
+        results.append(check("Special Projects years: deleting a promoted project keeps the other "
+                              "year, and the tool carries on",
+                              (len(at.exception), sorted(rows(now)), rows(then) == before,
+                               list(k.load_tools()["Name"])), (0, ["New"], True, ["Newer"])))
+    return results
+
+
+def test_close_year():
+    """Closing a year, in a sandbox with the clock and a 2027 period faked: what is
+    stored, what carries on, and that the closed year never changes afterwards."""
+    results = []
+    import os
+    import stat
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    old, new = "2026", "2027"
+    real_now = pd.Timestamp.__dict__["now"]
+
+    def clock(day):
+        pd.Timestamp.now = classmethod(lambda cls, tz=None: cls(f"{day} 10:00"))
+
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        periods = [{"label": label, "start": pd.Timestamp(f"{label}-01-01"),
+                    "end": pd.Timestamp(f"{int(label) + 1}-01-01")} for label in (new, old)]
+        k.discover_periods = lambda: periods
+        k.build_project_lookup = lambda *a, **kw: {}
+
+        rows = [_rating_row("Open", Years=old), _rating_row("Dropped", Years=old),
+                _rating_row("Done", Years=old, Completed="2026-06-01"),
+                _rating_row("Retired", Years=old, Status="Deprecated"),
+                _rating_row("Tooled", Years=old),
+                _rating_row("Already", Years=f"{old}; {new}"), _rating_row("Later", Years=new)]
+
+        def reset():
+            k.CLOSED_YEARS_PATH.unlink(missing_ok=True)
+            k.save_goals(pd.DataFrame(rows))
+            k.save_tools(pd.DataFrame([_tool_row(k, "Tooled", "Tooled")]))
+            _write_test_gains_workbook(k.GAINS_PATH, [
+                {"ID": f"SP0{i}", "Project": r["Project"]} for i, r in enumerate(rows, 1)], {})
+            k.save_project_tasks({"Open": [
+                k.new_task(text="done step", due="2026-03-10") | {"done": True},
+                k.new_task(text="late step", due="2026-04-10")]})
+            _write_empty_timelog(k)
+            with open(k.TIMELOG_PATH, "a", encoding="utf-8-sig") as f:
+                f.write("x;;Projects;2;Development;2;0;November;;;;Open;2nd week;GEN_1;2026;\n")
+            st.cache_data.clear()
+
+        def page(year=None, **state):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "2_Special_Projects.py"),
+                                   default_timeout=60)
+            if year:
+                at.session_state["sp_year"] = year
+            for key, value in state.items():
+                at.session_state[key] = value
+            return at.run()
+
+        def button(at, label):
+            return next(b for b in at.button if b.label == label)
+
+        def names(at):
+            box = [s for s in at.selectbox if s.label == "Select project"]
+            return list(box[0].options) if box else []
+
+        def said(at, text):
+            return any(text in e.value for e in at.error)
+
+        def drawn(at):
+            """Everything a closed year's view puts on screen."""
+            return ([m.value for m in at.markdown], [c.value for c in at.caption],
+                    [i.value for i in at.info], [(m.label, m.value) for m in at.metric],
+                    [c.proto.spec for c in at.get("plotly_chart")],
+                    [d.value.to_csv() for d in at.dataframe],
+                    [e.label for e in at.expander])
+
+        def closed_view():
+            st.cache_data.clear()
+            return {name: drawn(page(old, selected_project_name=name, show_ratings_table=True))
+                    for name in ("Open", "Tooled")}
+
+        def disk():
+            return tuple(p.read_bytes() if p.exists() else None
+                         for p in (k.GOALS_PATH, k.CLOSED_YEARS_PATH))
+
+        def years():
+            return dict(zip(*[k.load_goals()[c] for c in ("Project", "Years")]))
+
+        def gains():
+            out = k.load_expected_gains(k.load_goals(), k.load_tools(), {})["developments"]
+            return sorted(zip(out["Project"], out["state"].astype(str)))
+
+        try:
+            clock("2026-12-31")
+            reset()
+            goals = k.load_goals()
+            results.append(check("closable_year: not before the year is over, nor without the "
+                                  "next period, nor twice",
+                                  (k.closable_year(goals, {}, periods),
+                                   k.closable_year(goals, {}, periods[1:], "2027-01-06"),
+                                   k.closable_year(goals, {old: {}}, periods, "2027-01-06"),
+                                   k.closable_year(goals, {}, periods, "2027-01-01")),
+                                  (None, None, None, old)))
+            results.append(check("Close: not offered before the year is over",
+                                  [t.label for t in page().toggle if "Close" in t.label], []))
+
+            clock("2027-01-06")
+            st.cache_data.clear()
+            before_close = disk()
+            at = page(**{f"sp_close_{old}": True})
+            boxes = {c.label.split(" — ")[0]: c.value for c in at.checkbox
+                     if str(c.key).startswith("sp_carry_")}
+            results.append(check("Close: once projects have moved on, one that isn't in the new "
+                                  "year starts unticked; finished and retired have no tick, and "
+                                  "opening it writes nothing",
+                                  (len(at.exception), boxes, disk() == before_close),
+                                  (0, {"Open": False, "Dropped": False, "Tooled": False}, True)))
+            goals_before = k.load_goals()
+            k.save_goals(goals_before[goals_before["Project"] != "Already"])
+            st.cache_data.clear()
+            at = page(**{f"sp_close_{old}": True})
+            results.append(check("Close: nothing moved on yet, unfinished ones start ticked",
+                                  [c.value for c in at.checkbox
+                                   if str(c.key).startswith("sp_carry_")], [True] * 3))
+            k.GOALS_PATH.write_bytes(before_close[0])
+            st.cache_data.clear()
+            results.append(check("Close: an ended year can still be edited until it is closed",
+                                  any("Edit this project" in t.label
+                                      for t in page(old, selected_project_name="Open").toggle),
+                                  True))
+
+            # Locked files: the ratings sheet, the JSON, and the JSON failing part-way.
+            record = k.year_record(
+                goals, old, pd.Timestamp.now().date(), tasks=k.load_project_tasks(),
+                tools_df=k.load_tools(), overview=k.load_gains_sheets()["Overview"],
+                timelog_df=k.load_timelog()[0], retired={})
+
+            def attempt():
+                try:
+                    k.close_year(k.load_goals(), old, ["Open"], record)
+                except PermissionError:
+                    return "refused"
+                return "saved"
+
+            def locked(path):
+                os.chmod(path, stat.S_IREAD)
+                try:
+                    return attempt()
+                finally:
+                    os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+
+            results.append(check("Close: a locked ratings file changes nothing",
+                                  (locked(k.GOALS_PATH), disk() == before_close),
+                                  ("refused", True)))
+            k.CLOSED_YEARS_PATH.write_text("{}", encoding="utf-8")
+            empty = disk()
+            results.append(check("Close: a locked JSON changes nothing",
+                                  (locked(k.CLOSED_YEARS_PATH), disk() == empty),
+                                  ("refused", True)))
+            k.CLOSED_YEARS_PATH.unlink()
+            real_write = k.write_json_store
+
+            def fails(path, data):
+                raise PermissionError(13, "locked", str(path))
+
+            k.write_json_store = fails
+            try:
+                results.append(check("Close: the JSON failing after the sheet was written puts "
+                                      "the sheet back", (attempt(), disk() == before_close),
+                                      ("refused", True)))
+            finally:
+                k.write_json_store = real_write
+
+            gains_before = gains()
+            at = page(**{f"sp_close_{old}": True})
+            for name in ("Open", "Tooled"):
+                at.checkbox(key=f"sp_carry_{old}_open_{name}").set_value(True)
+            at = button(at, f"Close {old}").click().run()
+            results.append(check("Close: the ticked projects join the next year, the others stay",
+                                  (len(at.exception), [e.value for e in at.error], years()),
+                                  (0, [], {"Open": f"{old}; {new}", "Dropped": old, "Done": old,
+                                           "Retired": old, "Tooled": f"{old}; {new}",
+                                           "Already": f"{old}; {new}", "Later": new})))
+            stored = k.load_closed_years()[old]
+            one = next(p for p in stored["projects"] if p["row"]["Project"] == "Open")
+            results.append(check("Close: the copy has every column, the checklist, the closing "
+                                  "date and the projects as they were",
+                                  (stored["closed_on"], sorted(p["row"]["Project"]
+                                                               for p in stored["projects"]),
+                                   list(one["row"]) == k.GOALS_EDIT_COLS, one["row"]["Years"],
+                                   [t["text"] for t in one["tasks"]],
+                                   [r["Hours (exact)"] for r in stored["hours"]["rows"]]),
+                                  ("2027-01-06", ["Already", "Done", "Dropped", "Open", "Retired",
+                                                  "Tooled"], True, old,
+                                   ["done step", "late step"], [2.0])))
+            results.append(check("Close: Gains counts are the same before and after",
+                                  gains() == gains_before, True))
+            written = k.CLOSED_YEARS_PATH.read_bytes()
+            after = disk()
+            try:
+                k.close_year(k.load_goals(), old, ["Dropped"], record)
+                again = "written"
+            except ValueError:
+                again = "refused"
+            results.append(check("Close: a year is stored once", (again, disk() == after),
+                                  ("refused", True)))
+
+            at = page(old, selected_project_name="Open")
+            results.append(check("Closed year: all its projects, the closing date, and nothing "
+                                  "to edit",
+                                  (len(at.exception), names(at),
+                                   any("closed on 06 Jan 2027" in i.value for i in at.info),
+                                   [t.label for t in at.toggle], [b.label for b in at.button],
+                                   [c.disabled for c in at.checkbox]),
+                                  (0, ["Already", "Done", "Dropped", "Open", "Retired", "Tooled"],
+                                   True, ["Show the full ratings table"], [], [True, True])))
+            now_view = page(new)
+            results.append(check("Close: the new year has the carried and its own projects, "
+                                  "and no close offer is left",
+                                  (names(now_view),
+                                   [t.label for t in now_view.toggle if "Close" in t.label]),
+                                  (["Already", "Later", "Open", "Tooled"], [])))
+            results.append(check("Closed year: the Planner's link to a project left behind "
+                                  "opens it", names(page(sp_open_project="Done"))[:2],
+                                  ["Already", "Done"]))
+
+            frozen = closed_view()
+            results.append(check("Closed year: drawn with charts and checklist",
+                                  (len(frozen["Open"][4]) >= 7, len(frozen["Open"][6])),
+                                  (True, 2)))
+
+            clock("2030-01-01")
+            results.append(check("Closed year: the same years later, late tasks judged at the "
+                                  "closing date", closed_view() == frozen, True))
+            clock("2027-01-06")
+
+            # Years are locked, from the card and the table.
+            def card(project, new_name=None, picked=None, finish=False):
+                st.cache_data.clear()
+                at = page(new, selected_project_name=project)
+                at.toggle(key=f"edit_goal_toggle_{project}").set_value(True).run()
+                if new_name:
+                    next(w for w in at.text_input
+                         if w.label == "Project name").set_value(new_name)
+                if picked is not None:
+                    next(w for w in at.multiselect if w.label == "Years").set_value(picked)
+                if finish:
+                    next(w for w in at.checkbox
+                         if w.label == "✅ Project finished").set_value(True)
+                next(w for w in at.text_input if w.label == "Advantages").set_value("edited")
+                return button(at, "💾 Save project").click().run()
+
+            def grid(edited=None, added=(), deleted=()):
+                real = st.data_editor
+                edited, added, deleted = edited or {}, list(added), list(deleted)
+
+                def typed(df, **kwargs):
+                    out = df.copy()
+                    for pos, changes in edited.items():
+                        for col, value in changes.items():
+                            out.loc[pos, col] = value
+                    out = out.drop(index=[i for i in deleted if i in out.index])
+                    if added:
+                        out = pd.concat([out, pd.DataFrame(added)], ignore_index=True)
+                    st.session_state[kwargs["key"]] = {
+                        "edited_rows": edited, "added_rows": added, "deleted_rows": deleted}
+                    return out
+
+                st.cache_data.clear()
+                st.data_editor = typed
+                try:
+                    return button(page(new, show_ratings_table=True),
+                                  "💾 Save changes to Special_Projects_Ratings.xlsx").click().run()
+                finally:
+                    st.data_editor = real
+
+            before = disk()
+            results.append(check("Closed years: the card can't take one off or add one",
+                                  (said(card("Open", picked=[new]), "is closed"),
+                                   said(card("Later", picked=[old, new]), "is closed"),
+                                   disk() == before), (True, True, True)))
+            # The table's rows in the new year: Open (0), Tooled (1), Already (2), Later (3).
+            results.append(check("Closed years: nor can the table, edited or new row",
+                                  (said(grid(edited={0: {"Years": new}}), "is closed"),
+                                   said(grid(edited={3: {"Years": f"{old}; {new}"}}), "is closed"),
+                                   said(grid(added=[{"Project": "Z", "Years": old}]), "is closed"),
+                                   disk() == before), (True, True, True, True)))
+
+            at = card("Open", new_name="Renamed", finish=True)
+            results.append(check("Carried on: renamed, finished and edited from the new year",
+                                  (len(at.exception), [e.value for e in at.error],
+                                   years().get("Renamed")), (0, [], f"{old}; {new}")))
+            k.save_project_tasks({"Renamed": [k.new_task(text="other")]})
+            sheets = k.load_gains_sheets()
+            sheets["Overview"][k.GAIN_COLLAB_COL] = "Collaborative"
+            k.save_gains_sheets(sheets)
+            k.save_tools(pd.DataFrame(columns=k.TOOLS_COLS))
+            _write_empty_timelog(k)
+            results.append(check("Closed year: later edits to the project, gains, tools and the "
+                                  "time log don't change what it shows", closed_view() == frozen,
+                                  True))
+            positions = {n: i for i, n in enumerate(years()) if n in ("Renamed", "Already")}
+            at = grid(deleted=[0, 2])
+            results.append(check("Carried on: can be deleted, the closed year not counting as "
+                                  "another year",
+                                  (len(at.exception), [e.value for e in at.error],
+                                   sorted(positions), "Renamed" in years(), "Already" in years()),
+                                  (0, [], ["Already", "Renamed"], False, False)))
+            results.append(check("Closed year: the stored file is byte-identical after all that",
+                                  k.CLOSED_YEARS_PATH.read_bytes() == written, True))
+
+            k.save_goals(k.load_goals().query("Project == 'Later'"))
+            st.cache_data.clear()
+            results.append(check("Closed year: still offered when no live row has that year",
+                                  (k.project_years(k.load_goals()), names(page(old))[:2]),
+                                  ([new], ["Already", "Done"])))
+
+            k.CLOSED_YEARS_PATH.write_text("not json", encoding="utf-8")
+            st.cache_data.clear()
+            at = page(new, show_ratings_table=True)
+            results.append(check("Closed years unreadable: said, view-only, file left alone",
+                                  (len(at.exception), said(at, "view-only"),
+                                   [b.label for b in at.button],
+                                   k.CLOSED_YEARS_PATH.read_text(encoding="utf-8")),
+                                  (0, True, [], "not json")))
+        finally:
+            pd.Timestamp.now = real_now
+            st.cache_data.clear()
+    return results
+
+
 def test_reuse_count_and_repeat_development():
     results = []
     with _Sandbox() as sb:
@@ -7234,6 +7851,24 @@ def test_blank_project_tag():
     return results
 
 
+@contextmanager
+def _server_already_running():
+    """AppTest forgets between runs that st.navigation is in use, which a server never does, so
+    ks.inject would restart the page on every run, and a restart drops the button click."""
+    from streamlit.runtime.pages_manager import PagesManager
+    real = PagesManager.__init__
+
+    def init(self, *args, **kwargs):
+        PagesManager.uses_pages_directory = False
+        real(self, *args, **kwargs)
+
+    PagesManager.__init__ = init
+    try:
+        yield
+    finally:
+        PagesManager.__init__ = real
+
+
 def test_saved_grids_do_not_reapply_edits():
     """A save that reorders a grid's rows gives it a new key, so the edit just saved isn't
     applied again to whichever row now sits in its place."""
@@ -7242,7 +7877,7 @@ def test_saved_grids_do_not_reapply_edits():
     from streamlit.testing.v1 import AppTest
     today = pd.Timestamp.now().normalize()
     label = str(today.year)
-    with _Sandbox() as sb:
+    with _Sandbox() as sb, _server_already_running():
         k = _tracker_and_planner_sandbox(sb)
         with pd.ExcelWriter(k.DATA_DIR / f"KPI_{label}.xlsx") as writer:
             pd.DataFrame([{
@@ -7553,6 +8188,18 @@ def test_fig_all_projects_timeline():
     results.append(check(
         "fig_all_projects_timeline: a late FIRST task starts where the bar does, not mid-month",
         (str(pd.Timestamp(box.base[0]).date()), box.x[0] / 86_400_000), ("2001-03-01", 40)))
+    # The bar ends on 30 April, the latest due date; two late tasks only have a later start.
+    past_end = kc.fig_all_projects_timeline(
+        {"P": [_task(start="2001-04-01", due="2001-04-30", done=True), _task(due="2001-04-30"),
+               _task(start="2001-04-30"), _task(start="2001-05-03")]})
+    track = past_end.data[0]
+    end = pd.Timestamp(track.base[0]) + pd.Timedelta(milliseconds=track.x[0])
+    box = next(t for t in past_end.data if t.name == "Late task" and t.type == "bar")
+    results.append(check(
+        "fig_all_projects_timeline: a late box never passes the bar's end, over its label",
+        (str(end.date()), sorted({str((pd.Timestamp(lo) + pd.Timedelta(milliseconds=w)).date())
+                                  for lo, w in zip(box.base, box.x)})),
+        ("2001-04-30", ["2001-04-30"])))
     return results
 
 
@@ -8452,6 +9099,15 @@ def test_hours_promoted_project_time():
          [t.marker.color for t in fig.data if t.name == "Not on the tools list"]),
         (["Pair", "Other"], {"Build / development": {"Pair": 2.0},
                              "Not on the tools list": {"Other": 9.0}}, [kc.TL_INK_MUTED])))
+    stray = pd.DataFrame({"Special project name": ["Plan", "Listed", ""],
+                          "Hours (exact)": [9.0, 2.0, 1.0], "Project": ["p"] * 3})
+    fig = kc.fig_hours_by_special_project(stray, listed=["listed"])
+    results.append(check(
+        "hours by special project: a tag that is no listed project is grey and last",
+        (list(fig.data[0].x), {n: v for n, v in bars(fig).items() if v},
+         [t.marker.color for t in fig.data if t.name == "Not on the projects list"]),
+        (["Listed", "Plan"], {"Build / development": {"Listed": 2.0},
+                              "Not on the projects list": {"Plan": 9.0}}, [kc.TL_INK_MUTED])))
     upkeep = pd.concat([log, pd.DataFrame([["Other", "Pair", 0.5, "p", "Maintenance"]],
                                           columns=cols)])  # repeats index 0
     fig = kc.fig_hours_by_tool(upkeep, promoted=pairs)
@@ -8583,7 +9239,8 @@ def test_retired_not_counted():
     band = {"label": "b", "range_label": "r", "median_days": 1, "n": 1}
     year = {"label": "Y1", "projects_total": 1, "delivered": 1, "bands": [band],
             "tools": ["Live"], "specials": ["Gone special"]}
-    row = kd.cv_role_trend({"periods": [year]}, developments)["portfolio"][0]
+    row = kd.cv_role_trend({"periods": [year], "totals": {"projects_total": 1}},
+                           developments)["portfolio"][0]
     results.append(check("cv_role_trend: retired developments are not in the portfolio",
                          (row["names"], row["delivered"], row["in_use"], row["potential"]),
                          (["Live"], 1, 0, 0)))
@@ -8631,6 +9288,668 @@ def test_retired_not_counted():
         results.append(check("Gains page: nor in the sentence under the grid",
                              any("/1)" in c.value and "Efficiency gains" in c.value
                                  for c in at.caption), True))
+    return results
+
+
+# --- The reporting year that creates itself, the unlimited project sheet, all-year hours ------
+
+_YEAR_COLS = ["Project tag", "Short Description", "Grupo", "Register Project", "Begining",
+              "Final Report Sent", "Closing Day", "Hours in Timesheet", "Number of Meetings",
+              "Hours (auto)"]
+# What the pages' charts read besides, for the test that runs them.
+_PAGE_FIELDS = {"User Type": "Lab", "User Location": "Oeiras", "User": "X", "Type of Data": "RNA",
+                "Project Outputs": "Report", "Project Trigger": "User-Requested",
+                "First User Meeting/Shared Data": datetime(2026, 11, 2), "Number of Reports": 1,
+                "Price Charged": 0, "Non-quantifiable outputs": "", "Notas": ""}
+
+
+def _write_year(k, y1, rows):
+    """A KPI workbook for the year `y1`, in the sandbox's Data/."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"{y1}_CALENDAR"
+    cols = _YEAR_COLS + [c for c in _PAGE_FIELDS if any(c in row for row in rows)]
+    ws.append(cols)
+    ws["A1"].font = openpyxl.styles.Font(bold=True)
+    ws.column_dimensions["B"].width = 42
+    for row in rows:
+        ws.append([row.get(c) for c in cols])
+    wb.create_sheet(f"{y1}_CALENDAR_meetings").append(["Grupo", "Time", "Meeting Outputs"])
+    path = k.DATA_DIR / f"KPI_{y1}.xlsx"
+    wb.save(path)
+    return path
+
+
+def test_create_current_year():
+    results = []
+    day = datetime(2026, 11, 2)
+    closed = {"Project tag": "GEN_001", "Grupo": "A", "Register Project": day, "Begining": day,
+              "Final Report Sent": day, "Closing Day": datetime(2026, 12, 1), "Hours in Timesheet": 4}
+    open_ = {"Project tag": "GEN_002", "Short Description": "open", "Grupo": "B",
+             "Register Project": day, "Hours in Timesheet": "=-5", "Number of Meetings": "=2+1",
+             "Hours (auto)": 9}
+    sent = {"Project tag": "GEN_003", "Register Project": day, "Final Report Sent": day}
+    with _sandboxed_kd() as k:
+        old = _write_year(k, 2026, [closed, open_, sent])
+        before = old.read_bytes()
+        new = k.DATA_DIR / "KPI_2027.xlsx"
+        files = lambda: sorted(f.name for f in k.DATA_DIR.iterdir()
+                               if f.name != k.ROLLOVER_PATH.name)
+
+        results.append(check("new year: nothing on 31 December",
+                              (k.create_current_year("2026-12-31"), files()), (None, [old.name])))
+
+        owner = old.with_name(f"~${old.name}")
+        owner.write_bytes(b"")
+        try:
+            k.create_current_year("2027-01-01")
+            refused = False
+        except PermissionError:
+            refused = True
+        owner.unlink()
+        results.append(check("new year: old workbook open in Excel, nothing created",
+                              (refused, files()), (True, [old.name])))
+
+        real_publish = k._publish_new_file
+
+        def fail(tmp, target):
+            raise OSError("disk full")
+
+        k._publish_new_file = fail
+        try:
+            k.create_current_year("2027-01-01")
+        except OSError:
+            pass
+        k._publish_new_file = real_publish
+        results.append(check("new year: a failed write leaves nothing behind",
+                              (files(), k.ROLLOVER_PATH.exists()), ([old.name], False)))
+
+        real_discover = k.discover_periods
+        known = real_discover()  # read before the junk file is there
+        new.write_bytes(b"not a workbook")
+        k.discover_periods = lambda: known  # the name is taken by a file without the sheet
+        try:
+            k.create_current_year("2027-01-01")
+            refused = False
+        except FileExistsError:
+            refused = True
+        k.discover_periods = real_discover
+        results.append(check("new year: an existing file is never overwritten",
+                              (refused, new.read_bytes(), files()),
+                              (True, b"not a workbook", [old.name, new.name])))
+        new.unlink()
+
+        k.discover_periods = lambda: known  # both sessions saw no 2027 sheet
+        made = k.create_current_year("2027-01-01")
+        stamp = new.read_bytes()
+        second = iter([known, real_discover()])
+        k.discover_periods = lambda: next(second)
+        late = k.create_current_year("2027-01-01")
+        k.discover_periods = real_discover
+        results.append(check("new year: two sessions at once make one file",
+                              (late, new.read_bytes() == stamp, files()),
+                              (None, True, [old.name, new.name])))
+
+        results.append(check("new year: open and report-sent projects are carried",
+                              (made["label"], made["carried"]),
+                              ("2027", ["GEN_002", "GEN_003"])))
+        results.append(check("new year: a second load changes nothing",
+                              (k.create_current_year("2027-01-01"), new.read_bytes() == stamp),
+                              (None, True)))
+        results.append(check("new year: the old workbook is byte-identical",
+                              old.read_bytes() == before, True))
+        wb = openpyxl.load_workbook(new)
+        ws = wb["2027_CALENDAR"]
+        row = dict(zip(_YEAR_COLS, [c.value for c in ws[2]]))
+        results.append(check("new year: headers, style, width and the meetings headers",
+                              (wb.sheetnames, [c.value for c in ws[1]] == _YEAR_COLS,
+                               ws["A1"].font.bold, ws.column_dimensions["B"].width,
+                               [c.value for c in wb["2027_CALENDAR_meetings"][1]]),
+                              (["2027_CALENDAR", "2027_CALENDAR_meetings"], True, True, 42.0,
+                               ["Grupo", "Time", "Meeting Outputs"])))
+        results.append(check("new year: a carried row keeps its details, hours columns blank",
+                              (row["Short Description"], row["Grupo"], row["Register Project"],
+                               row["Number of Meetings"], row["Hours in Timesheet"], row["Hours (auto)"]),
+                              ("open", "B", day, "=2+1", None, None)))
+        wb.close()
+
+        newest_first = k.discover_periods()
+        results.append(check("new year: a future year isn't the current one",
+                              (newest_first[0]["label"],
+                               k.current_year(newest_first, "2026-12-27")),
+                              ("2027", "2026")))
+    return results
+
+
+def test_new_year_carries_special_projects():
+    results = []
+    with _sandboxed_kd() as k:
+        _write_year(k, 2026, [{"Project tag": "GEN_001"}])
+        k.save_goals(pd.DataFrame([
+            _rating_row("Open", Years="2026"),
+            _rating_row("Handed", Years="", Delivered=True),       # delivered, still unfinished
+            _rating_row("Done", Years="2026", Completed="2026-11-24"),
+            _rating_row("Dropped", Years="2026", Status="Deprecated"),
+            _rating_row("Replaced", Years="2026", Status="Evolved to other tool"),
+            _rating_row("Promoted", Years="2026"),            # a tool, still unfinished
+            _rating_row("Shelved", Years="2026"),             # so is this; its tool is retired
+            _rating_row("Older", Years="2025"),
+        ]))
+        k.save_tools(pd.DataFrame([_tool_row(k, "Promoted", source="Promoted"),
+                                   _tool_row(k, "Shelved", source="Shelved", Status="Deprecated")]))
+        before = k.GOALS_PATH.read_bytes()
+        new = k.DATA_DIR / "KPI_2027.xlsx"
+
+        owner = k.GOALS_PATH.with_name(f"~${k.GOALS_PATH.name}")
+        owner.write_bytes(b"")
+        try:
+            k.create_current_year("2027-01-01")
+            refused = False
+        except PermissionError:
+            refused = True
+        owner.unlink()
+        results.append(check("new year: ratings open in Excel, neither file is written",
+                              (refused, new.exists(), k.GOALS_PATH.read_bytes() == before),
+                              (True, False, True)))
+
+        real_publish = k._publish_new_file
+
+        def fail(tmp, target):
+            raise OSError("disk full")
+
+        k._publish_new_file = fail
+        try:
+            k.create_current_year("2027-01-01")
+        except OSError:
+            pass
+        k._publish_new_file = real_publish
+        results.append(check("new year: a failed workbook write puts the ratings back",
+                              (new.exists(), k.GOALS_PATH.read_bytes() == before), (False, True)))
+
+        made = k.create_current_year("2027-01-01")
+        years = dict(zip(k.load_goals()["Project"], k.load_goals()["Years"]))
+        both = "2026; 2027"
+        results.append(check("new year: only unfinished, unretired Special Projects move on",
+                              (made["special"], years["Open"], years["Handed"],
+                               years["Promoted"],
+                               years["Shelved"],
+                               [years[n] for n in ("Done", "Dropped", "Replaced")],
+                               years["Older"]),
+                              (["Open", "Handed", "Promoted", "Shelved"], both, both, both, both,
+                               ["2026"] * 3, "2025")))
+
+        goals = k.load_goals()
+        goals.loc[goals["Project"] == "Open", "Years"] = "2026"
+        k.save_goals(goals)
+        k.create_current_year("2027-01-02")
+        results.append(check("new year: a project taken off the new year stays off",
+                              k.load_goals().set_index("Project").at["Open", "Years"], "2026"))
+    return results
+
+
+def test_new_year_made_by_hand():
+    """A workbook made by hand gets what it lacks, once, and nothing in it is changed."""
+    results = []
+    day = datetime(2026, 11, 2)
+    last_year = [{"Project tag": "GEN_001", "Register Project": day, "Grupo": "A"},
+                 {"Project tag": "GEN_002", "Register Project": day, "Grupo": "B", "Hours in Timesheet": 3}]
+    sheet = "2027_CALENDAR"
+    with _sandboxed_kd() as k:
+        _write_year(k, 2026, last_year)
+        k.save_goals(pd.DataFrame([_rating_row("Open", Years="2026"),
+                                   _rating_row("Other", Years="2026")]))
+        new = _write_year(k, 2027, [{"Project tag": "gen_001", "Grupo": "mine"},
+                                    {"Project tag": "GEN_009", "Grupo": "new"}])
+        before = new.read_bytes()
+
+        real_write = k.write_json_store
+
+        def fail(path, data):
+            raise OSError("disk full")
+
+        k.write_json_store = fail
+        try:
+            k.create_current_year("2027-01-01")
+        except OSError:
+            pass
+        k.write_json_store = real_write
+        results.append(check("hand-made year: a failure part-way puts both files back",
+                              (new.read_bytes() == before, set(k.load_goals()["Years"])),
+                              (True, {"2026"})))
+
+        made = k.create_current_year("2027-01-01")
+        rows = k.load_projects(new, sheet)
+        results.append(check("hand-made year: only what it lacks is added, its own rows stay",
+                              (made["created"], made["carried"], made["special"],
+                               rows[["Project tag", "Grupo"]].values.tolist(),
+                               rows["Hours in Timesheet"].isna().all()),
+                              (False, ["GEN_002"], ["Open", "Other"],
+                               [["gen_001", "mine"], ["GEN_009", "new"], ["GEN_002", "B"]], True)))
+
+        goals = k.load_goals()
+        goals["Years"] = "2026"  # every project taken off the new year again
+        k.save_goals(goals)
+        stamp = new.read_bytes()
+        results.append(check("hand-made year: it happens once",
+                              (k.create_current_year("2027-01-02"), new.read_bytes() == stamp,
+                               set(k.load_goals()["Years"]), k.load_rollovers()["2027"]["carried"]),
+                              (None, True, {"2026"}, ["GEN_002"])))
+
+    with _sandboxed_kd() as k:  # a sheet with nothing in it, not even headers
+        _write_year(k, 2026, last_year)
+        wb = openpyxl.Workbook()
+        wb.active.title = sheet
+        wb.save(k.DATA_DIR / "KPI_2027.xlsx")
+        k.create_current_year("2027-01-01")
+        results.append(check("hand-made year: a blank sheet gets the headers and the projects",
+                              list(k.load_projects(k.DATA_DIR / "KPI_2027.xlsx",
+                                                   sheet)["Project tag"]), ["GEN_001", "GEN_002"]))
+
+    with _sandboxed_kd() as k:  # the sample years: up to FIRST_PROJECT_YEAR nothing is filled in
+        _write_year(k, 2025, last_year)
+        _write_year(k, 2026, [])
+        k.save_goals(pd.DataFrame([_rating_row("Open", Years="2025")]))
+        stored = lambda: {f.name: f.read_bytes() for f in k.DATA_DIR.iterdir()}
+        before = stored()
+        results.append(check("sample years: 2025 and 2026 are left alone, every file unchanged",
+                              (k.FIRST_PROJECT_YEAR,
+                               [k.create_current_year(day) for day in ("2025-06-01", "2026-12-31")],
+                               stored() == before), ("2026", [None, None], True)))
+        made = k.create_current_year("2027-01-01")
+        results.append(check("sample years: the first set-up is 2027's, and only reads 2026's sheet",
+                              (made["label"], made["from"], made["carried"],
+                               [stored()[f"KPI_{y}.xlsx"] == before[f"KPI_{y}.xlsx"]
+                                for y in (2025, 2026)]), ("2027", "2026", [], [True, True])))
+    return results
+
+
+def test_new_year_closing_day_typos():
+    day = datetime(2026, 11, 2)
+    with _sandboxed_kd() as k:
+        _write_year(k, 2026, [
+            {"Project tag": "CLOSED", "Register Project": day, "Closing Day": datetime(2027, 1, 5)},
+            {"Project tag": "TYPO", "Register Project": day, "Closing Day": datetime(2026, 1, 5)},
+            {"Project tag": "TEXT", "Register Project": day, "Closing Day": "see email"},
+            {"Project tag": "OPEN", "Register Project": day}])
+        made = k.create_current_year("2027-01-01")
+    return [check("new year: a closing date typed too early is closed, text isn't; both are named",
+                  (made["carried"], made["check"]), (["TEXT", "OPEN"], ["TYPO", "TEXT"]))]
+
+
+def test_new_year_two_servers():
+    """Two server processes creating the year at the same moment: one does it, all of it."""
+    import subprocess
+    import time
+    child = ("import sys, time, kpi_data as kd\n"
+             "while time.time() < float(sys.argv[1]): time.sleep(0.0005)\n"
+             "print(bool(kd.create_current_year('2027-01-01')))\n")
+    with _sandboxed_kd() as k:
+        _write_year(k, 2026, [{"Project tag": "GEN_001"}])
+        k.save_goals(pd.DataFrame([_rating_row("Open", Years="2026")]))
+        start = str(time.time() + 4)
+        servers = [subprocess.Popen([sys.executable, "-c", child, start], text=True,
+                                    cwd=Path(k.__file__).parent, stdout=subprocess.PIPE)
+                   for _ in range(2)]
+        said = sorted(p.communicate()[0].strip() for p in servers)
+        return [check("new year: two servers at once, one creates it and the projects move",
+                      (said, k.load_goals().at[0, "Years"]),
+                      (["False", "True"], "2026; 2027"))]
+
+
+def test_add_data_keeps_years_apart():
+    """A carried project has the same tag in two years: saving one must not write the other."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    day = datetime(2026, 11, 2)
+    with _Sandbox() as sb:
+        k, _ = sb.imports("kpi_data", "kpi_cache")
+        y1 = k.reporting_year_start().year
+        base = {**_PAGE_FIELDS, "Project tag": "GEN_001", "Register Project": day, "Begining": day}
+        old = _write_year(k, y1 - 1, [{**base, "Short Description": "old", "Number of Meetings": 1,
+                                       "Grupo": "A", "Notas": "old note"}])
+        _write_year(k, y1, [{**base, "Short Description": "new", "Number of Meetings": 9,
+                             "Grupo": "B", "Notas": "new note", "Number of Reports": 7,
+                             "Price Charged": 240}])
+        before = k.load_projects(old, f"{y1 - 1}_CALENDAR").astype(str)
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "4_Add_Data.py"), default_timeout=60).run()
+        at.selectbox(key="selected_period").set_value(f"{y1 - 1}").run()
+        [b for b in at.button if "Save changes" in b.label][0].click().run()
+        after = k.load_projects(old, f"{y1 - 1}_CALENDAR").astype(str)
+        results.append(check("Add Data: switching year, then saving untouched, changes nothing",
+                              (len(at.exception), after.equals(before)), (0, True)))
+        kept = []
+        k.update_project_row(old, f"{y1 - 1}_CALENDAR", "GEN_001", {"Number of Meetings": None})
+        for typed in (None, 0):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "4_Add_Data.py"), default_timeout=60)
+            at.session_state["selected_period"] = f"{y1 - 1}"
+            at.run()
+            at.number_input(key=f"edit_meetings_{y1 - 1}_GEN_001").set_value(typed)
+            [b for b in at.button if "Save changes" in b.label][0].click().run()
+            count = k.load_projects(old, f"{y1 - 1}_CALENDAR")["Number of Meetings"].iloc[0]
+            kept.append((len(at.exception), None if pd.isna(count) else int(count)))
+        results.append(check("Add Data: a blank meeting count stays blank, 0 is saved as 0",
+                              kept, [(0, None), (0, 0)]))
+        at.text_input(key="new_project_tag").set_value(" gen_001 ")
+        [b for b in at.button if "Add project" in b.label][0].click().run()
+        results.append(check("Add Data: a tag already in the year is refused",
+                              (any("already in" in e.value for e in at.error),
+                               len(k.load_projects(old, f"{y1 - 1}_CALENDAR"))), (True, 1)))
+
+        # Typed twice in Excel, with no hours in the time log.
+        k.append_project_row(old, f"{y1 - 1}_CALENDAR", {**base, "Grupo": "A", "Hours in Timesheet": 4})
+        _write_empty_timelog(k)
+        broken = []
+        for year in (f"{y1 - 1}", f"{y1}"):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / "1_Projects_Review.py"), default_timeout=60)
+            at.session_state["selected_period"] = year
+            broken += [e.message for e in at.run().exception]
+        results.append(check("Projects Review: a tag on two rows breaks neither year", broken, []))
+    return results
+
+
+def test_pages_without_the_workbooks():
+    """Every page through the router, first request to the server, with a workbook locked."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, _ = sb.imports("kpi_data", "kpi_cache")
+        _write_empty_timelog(k)
+        k.save_tools(pd.DataFrame([_tool_row(k, "Alpha")]))
+        k.save_goals(pd.DataFrame([_rating_row("Alpha")]))
+        year = k.reporting_year_start().year
+        _write_year(k, year - 1, [{"Project tag": "GEN_001"}])
+
+        def open_page(name, readonly=False):
+            at = AppTest.from_file(str(sb.dashboard / "KPI_Report.py"), default_timeout=60)
+            if readonly:
+                at.query_params["readonly"] = "true"
+            return at.switch_page(f"pages/{name}.py").run()
+
+        at = open_page("8_Time_Tracker", readonly=True)
+        results.append(check("first request, a read-only link to Time Tracker: not offered",
+                              ("Time Tracker" in [t.value for t in at.title],
+                               any("Start" in b.label for b in at.button),
+                               len(list(k.DATA_DIR.glob("KPI*.xlsx")))), (False, False, 1)))
+        open_page("3_Tools")
+        results.append(check("first request, a link to one page: the year is still created",
+                              len(list(k.DATA_DIR.glob("KPI*.xlsx"))), 2))
+
+        def locked():
+            raise PermissionError(13, "locked", "KPI_x.xlsx")
+
+        import streamlit as st
+        st.cache_data.clear()
+        k.discover_periods = locked
+        broken = {}
+        for path in sorted((sb.dashboard / "pages").glob("*.py")):
+            at = open_page(path.stem)
+            if at.exception or not any("can't be read" in w.value for w in at.warning):
+                broken[path.stem] = [e.message for e in at.exception]
+        results.append(check("a locked workbook: every page says so and none crashes", broken, {}))
+        st.cache_data.clear()
+    return results
+
+
+def test_project_sheet_has_no_limit():
+    results = []
+    day = datetime(2026, 11, 2)
+    with _sandboxed_kd() as k:
+        rows = [{"Project tag": f"PROT_{n:03d}", "Register Project": day, "Hours in Timesheet": 1}
+                for n in range(1, 34)]
+        rows.insert(10, {})                                            # an empty row
+        rows += [{"Grupo": "C", "Register Project": day},              # blank tag, real row
+                 {"Number of Meetings": 1}]                            # a stray count
+        path = _write_year(k, 2026, rows)
+        sheet = "2026_CALENDAR"
+        projects = k.load_projects(path, sheet)
+        results.append(check("project sheet: 34 projects; empty and number-only rows skipped",
+                              (len(projects), list(projects["Project tag"]).count(""),
+                               projects.index[-1] + 2), (34, 1, 36)))
+        k.append_project_row(path, sheet, {"Project tag": "PROT_034", "Grupo": "D"})
+        first_empty = openpyxl.load_workbook(path)[sheet]["A12"].value
+        k.append_project_row(path, sheet, {"Project tag": "PROT_035", "Grupo": "D"})
+        ws = openpyxl.load_workbook(path)[sheet]
+        results.append(check("project sheet: adding fills the empty row, then the end",
+                              (first_empty, ws["A38"].value, ws["I37"].value),
+                              ("PROT_034", "PROT_035", 1)))
+        k.update_project_row(path, sheet, "PROT_035", {"Short Description": "last"})
+        projects = k.load_projects(path, sheet)
+        k.sync_auto_hours_column(path, sheet, projects)
+        projects = k.load_projects(path, sheet)
+        last = projects[projects["Project tag"] == "PROT_035"].iloc[0]
+        results.append(check("project sheet: edit and Hours (auto) reach the last row",
+                              (len(projects), last["Short Description"], last["Hours (auto)"]),
+                              (36, "last", 0.0)))
+    return results
+
+
+def test_project_hours_all_years():
+    results = []
+    periods = [{"label": f"{y}", "file": y, "sheet": "s",
+                "start": pd.Timestamp(y, 1, 1), "end": pd.Timestamp(y + 1, 1, 1)}
+               for y in (2027, 2026, 2025)]
+    books = {2025: [("A", 5), ("B", 3)], 2026: [("A", -5), ("B", None)], 2027: [("A", None)]}
+
+    def load(year, sheet):
+        return pd.DataFrame(books[year], columns=["Project tag", "Hours in Timesheet"])
+
+    log = pd.DataFrame({"Project": ["A"], "Hours (exact)": [21.5],
+                        "_week_sort": [pd.Timestamp("2026-11-02")]})
+    years = kd.project_hours_all_years(periods, log, load)
+    results.append(check("all-year hours: each year's own rule, added by tag",
+                          years, {"A": {"2025": (5.0, "Timesheet"), "2026": (21.5, "time log")},
+                                  "B": {"2025": (3.0, "Timesheet")}}))
+    shown = [kd.project_hours_overall(load(y, "s"), kd.filter_to_period(log, p), years)
+             for y, p in zip((2027, 2026, 2025), periods)]
+    results.append(check("all-year hours: the same total whichever year is shown",
+                          [h["A"] for h, _, _ in shown], [26.5, 26.5, 26.5]))
+    results.append(check("all-year hours: the split, only for more than one year",
+                          shown[0][2], {"A": "26h30min: 5h in 2025, 21h30min in 2026"}))
+
+    books[2026][0] = ("a", 7)
+    years = kd.project_hours_all_years(periods, None, load)
+    results.append(check("all-year hours: a tag typed in other capitals is the same project",
+                          (years["A"], kd.project_hours_overall(load(2026, "s"), None, years)[0]["a"]),
+                          ({"2025": (5, "Timesheet"), "2026": (7, "Timesheet")}, 12)))
+    books[2026][0] = ("A", -5)
+
+    def locked(year, sheet):
+        if year == 2025:
+            raise PermissionError("locked")
+        return load(year, sheet)
+
+    results.append(check("all-year hours: a locked workbook is skipped",
+                          sorted(kd.project_hours_all_years(periods, log, locked)), ["A"]))
+    return results
+
+
+def test_carried_project_keeps_its_history():
+    """In the new year a carried project shows its hours, pauses and forgiven weeks from before."""
+    results = []
+    real_now = pd.Timestamp.now
+    monday = pd.Timestamp("2026-11-23")
+    log = pd.DataFrame({"Project": ["A"] * 3, "Hours (exact)": [2.0, 3.0, 1.0],
+                        "_week_sort": [monday, monday + pd.Timedelta(21, "D"),
+                                       pd.Timestamp("2027-01-04")]})
+    log["_week_end"] = log["_week_sort"] + pd.Timedelta(6, "D")
+    old = {"start": pd.Timestamp("2026-01-01"), "end": pd.Timestamp("2027-01-01")}
+    new = {"start": pd.Timestamp("2027-01-01"), "end": pd.Timestamp("2028-01-01")}
+    projects = pd.DataFrame({"Project tag": ["A"], "Register Project": [monday],
+                             "First User Meeting/Shared Data": [monday], "Begining": [monday],
+                             "Final Report Sent": [pd.NaT], "Closing Day": [pd.NaT],
+                             "Hours in Timesheet": [0]})
+    notes = {"A": {"2026-11-30": {"note": "", "forgive_working": True, "forgive_total": True}}}
+
+    def row(period, timelog):
+        return kd.lead_time_table(projects, kd.filter_to_period(timelog, period),
+                                  period_end=period["end"], pause_notes=notes,
+                                  timelog=timelog).iloc[0]
+
+    pd.Timestamp.now = classmethod(lambda cls, tz=None: cls("2027-01-06 10:00"))
+    try:
+        r = row(new, log)
+        results.append(check("carried project: first hours, pauses and forgiven days from last year",
+                              (r["real_start"], r["weeks_active"], [g["weeks"] for g in r["gaps"]],
+                               r["working_days"] - r["working_days_counted"]),
+                              (monday, 3, [2, 2], 7)))
+        r = row(new, log.iloc[:2])
+        results.append(check("carried project: the same before any hours in the new year",
+                              (r["real_start"], r["weeks_active"],
+                               r["working_days"] - r["working_days_counted"]), (monday, 2, 7)))
+        results.append(check("carried project: the old year doesn't see the new year's hours",
+                              row(old, log)["weeks_active"], 2))
+    finally:
+        pd.Timestamp.now = real_now
+    results.append(check("needs attention: worked last week, last year, is not 'not started'",
+                          len(kd.project_attention(projects, log.iloc[:2],
+                                                   today=pd.Timestamp("2027-01-01"))), 0))
+    quiet = kd.project_attention(projects, log.iloc[:2], today=pd.Timestamp("2027-02-01"))
+    results.append(check("needs attention: later it is 'quiet', from its real last hours",
+                          quiet[["kind", "days"]].values.tolist(), [["quiet", 43]]))
+
+    books = {"new": pd.DataFrame({"Project tag": ["A"], "Closing Day": [monday]}),
+             "old": pd.DataFrame({"Project tag": ["a", "B", ""], "Closing Day": [pd.NaT] * 3})}
+    lookup = kd.build_project_lookup([{"label": y, "file": y, "sheet": "s"} for y in books],
+                                     lambda path, sheet: books[path])
+    results.append(check("needs attention: a project with a newer row is only checked there",
+                          [list(kd.not_carried_on(books[y], lookup, y)["Project tag"])
+                           for y in books], [["A"], ["B", ""]]))
+    return results
+
+
+def test_cv_counts_a_carried_project_once():
+    results = []
+    d = pd.Timestamp
+    cols = ["Project tag", "Project Trigger", "First User Meeting/Shared Data", "Begining",
+            "Final Report Sent", "Closing Day"]
+    sent = ["Sent", "User-Requested", d("2026-03-01"), d("2026-03-01"), d("2026-03-11"), pd.NaT]
+    blank = ["", "User-Requested", pd.NaT, pd.NaT, pd.NaT, pd.NaT]
+    late = ["Late", "User-Requested", d("2026-11-01"), d("2026-11-01")]
+    consult = ["Advice", "Consulting", pd.NaT, pd.NaT, pd.NaT, pd.NaT]
+    books = {2026: [sent, [*late, pd.NaT, pd.NaT], consult, blank],
+             2027: [sent, [*late, d("2027-01-10"), pd.NaT], consult, blank]}
+    periods = [{"label": f"{y}", "file": y, "sheet": "s", "meetings_sheet": "m",
+                "start": d(y, 1, 1), "end": d(y + 1, 1, 1)} for y in (2027, 2026)]
+
+    def load(year, sheet):
+        return pd.DataFrame(books[year], columns=cols).assign(**{"Hours in Timesheet": 5})
+
+    def metrics():
+        return kd.cv_role_metrics(periods, load, lambda *a: pd.DataFrame())
+
+    m = metrics()
+    results.append(check("cv: per year, the report counts in the year it was sent",
+                          [(p["label"], p["projects_total"], p["delivered"], p["median_working_days"])
+                           for p in m["periods"]],
+                          [("2027", 4, 1, 70.0), ("2026", 4, 1, 10.0)]))
+    results.append(check("cv: totals count a tag once, and each row with no tag",
+                          [m["totals"][c] for c in ("projects_total", "delivered", "consulting")],
+                          [5, 2, 1]))
+    books[2027][0] = ["SENT", *sent[1:]]
+    results.append(check("cv: other capitals in the new year are still one project",
+                          [metrics()["totals"][c] for c in ("projects_total", "delivered")], [5, 2]))
+    books[2026][1] = [*late, d("2027-01-10"), pd.NaT]  # the date typed in both workbooks
+    results.append(check("cv: a report date in both sheets still counts in its own year",
+                          [p["delivered"] for p in metrics()["periods"]], [1, 1]))
+    books[2027] = [consult]                            # never carried
+    results.append(check("cv: a late report whose project has no row in that year isn't lost",
+                          [p["delivered"] for p in metrics()["periods"]], [0, 2]))
+
+    with _sandboxed_kd() as k:
+        k.save_goals(pd.DataFrame([_rating_row("Open"), _rating_row("First", Completed="2026-12-31"),
+                                   _rating_row("Second", Completed="2027-01-01")]))
+        done = k.completed_special_projects(k.load_goals())
+    results.append(check("cv: completed Special Projects, with the reporting year",
+                          done, [("Second", "2027"), ("First", "2026")]))
+    import kpi_cv_view as cvv
+    card = cvv.current_role(m, [], [], str, completed=done)
+    results.append(check("cv: the card names each one and its year",
+                          ("special projects completed" in card,
+                           "<span>First</span><b>2026</b>" in card,
+                           "completed" in cvv.current_role(m, [], [], str)), (True, True, False)))
+    return results
+
+
+def test_reporting_year_pages():
+    """The router creates the year (never read-only) and the selector opens on the current one."""
+    results = []
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, _ = sb.imports("kpi_data", "kpi_cache")
+        _write_empty_timelog(k)
+        k.save_tools(pd.DataFrame([_tool_row(k, "Alpha")]))
+        k.save_goals(pd.DataFrame([_rating_row("Alpha")]))
+        now = k.reporting_year_start().year
+        day = datetime(2026, 11, 2)
+        _write_year(k, now - 1, [{**_PAGE_FIELDS, "Project tag": "GEN_001", "Grupo": "A",
+                                  "Short Description": "d", "Register Project": day, "Begining": day,
+                                  "Number of Meetings": 1, "Hours in Timesheet": 2}])
+        files = lambda: sorted(f.name for f in k.DATA_DIR.glob("KPI*.xlsx"))
+
+        def router(readonly=False):
+            at = AppTest.from_file(str(sb.dashboard / "KPI_Report.py"), default_timeout=60)
+            if readonly:
+                at.query_params["readonly"] = "1"
+            return at
+
+        at = router(readonly=True).run()
+        results.append(check("router: a read-only link creates nothing",
+                              (len(at.exception), len(files())), (0, 1)))
+        at = router().run()
+        message = " ".join(s.value for s in at.success)
+        results.append(check("router: the first load creates the year and names what it carried",
+                              (len(files()), f"KPI_{now}.xlsx" in message,
+                               "GEN_001" in message), (2, True, True)))
+        at.run()
+        real_discover = k.discover_periods
+
+        def unreadable():
+            raise PermissionError(13, "locked", "KPI_old.xlsx")
+
+        st.cache_data.clear()
+        k.discover_periods = unreadable
+        warned = [w.value for w in router().run().warning]
+        k.discover_periods = real_discover
+        st.cache_data.clear()
+        results.append(check("router: an unreadable workbook isn't reported as a year not created",
+                              (any("can't be read" in w and "KPI_old.xlsx" in w for w in warned),
+                               any("wasn't created" in w for w in warned)), (True, False)))
+        _, kcache = sb.imports("kpi_data", "kpi_cache")
+        kcache.discover_periods()  # cached, then the workbooks are locked
+        k.discover_periods = unreadable
+        try:
+            hours = kcache.project_hours_all_years()
+        except OSError:
+            hours = "raised"
+        k.discover_periods = real_discover
+        results.append(check("kcache.project_hours_all_years: uses the cached list of years",
+                              hours, {"GEN_001": {f"{now - 1}": (2.0, "Timesheet")}}))
+        said = lambda: any("Created Data" in s.value for s in at.success)
+        still = said()
+        at.button(key="new_year_seen").click().run()
+        gone = said()
+        at.run()
+        results.append(check("router: the message stays until it is dismissed",
+                              (still, gone, said()), (True, False, False)))
+
+        _write_year(k, now + 1, [])  # a year made before it starts
+        current = f"{now}"
+        previous = f"{now - 1}"
+        shown = []
+        for page in ("0_Overview", "1_Projects_Review", "4_Add_Data", "6_Publications_Courses",
+                     "9_Data_Health"):
+            at = router()
+            at.switch_page(f"pages/{page}.py")
+            at.run()
+            shown.append((len(at.exception), at.selectbox(key="selected_period").value))
+        results.append(check("selector: all five pages open on the current year",
+                              shown, [(0, current)] * 5))
+        at.selectbox(key="selected_period").set_value(previous).run()
+        at.switch_page("pages/3_Tools.py").run()
+        at.switch_page("pages/1_Projects_Review.py").run()
+        results.append(check("selector: a picked year stays picked across pages",
+                              at.selectbox(key="selected_period").value, previous))
     return results
 
 
@@ -8725,6 +10044,9 @@ def main():
     all_results += test_promote_project_to_tool()
     all_results += test_shared_names()
     all_results += test_promotion_pages()
+    all_results += test_project_years()
+    all_results += test_special_projects_years()
+    all_results += test_close_year()
     all_results += test_delivered_while_developing()
     all_results += test_retirement_rules()
     all_results += test_promotion_copy_and_parents()
@@ -8758,6 +10080,18 @@ def main():
     all_results += test_fig_all_projects_timeline()
     all_results += test_fig_tools_counts_and_special_project_hours()
     all_results += test_place_bubble_labels_returns_one_candidate_per_point()
+    all_results += test_create_current_year()
+    all_results += test_new_year_carries_special_projects()
+    all_results += test_new_year_made_by_hand()
+    all_results += test_new_year_closing_day_typos()
+    all_results += test_new_year_two_servers()
+    all_results += test_add_data_keeps_years_apart()
+    all_results += test_pages_without_the_workbooks()
+    all_results += test_project_sheet_has_no_limit()
+    all_results += test_project_hours_all_years()
+    all_results += test_carried_project_keeps_its_history()
+    all_results += test_cv_counts_a_carried_project_once()
+    all_results += test_reporting_year_pages()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

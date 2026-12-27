@@ -15,6 +15,9 @@ page with ?readonly=true on it needs this same check to have run for that page a
 
 import streamlit as st
 
+import kpi_cache as kcache
+import kpi_data as kd
+
 # A link with ?readonly=true hides every editing control on every page (session_state keeps
 # it in effect across page navigation even if the URL's query string itself gets dropped by
 # the sidebar's client-side routing; re-checking query_params each page still lets a direct
@@ -56,4 +59,39 @@ pg = st.navigation({
         st.Page("pages/9_Data_Health.py", title="Data Health", icon=":material/health_and_safety:"),
     ],
 })
+# The first load of a new calendar year sets that year up. Never from a read-only link.
+if not st.session_state.get("readonly", False):
+    year = kd.reporting_year_label()
+    try:
+        periods = kcache.discover_periods()
+    except Exception as exc:
+        periods = None
+        st.warning("A KPI workbook in Data/ can't be read, so parts of the dashboard are "
+                   f"missing: {exc}. Close it if it's open in Excel, then reload.", icon="⚠️")
+    try:
+        if periods is not None and not kd.year_is_set_up(periods, kcache.load_rollovers()):
+            new_year = kd.create_current_year()
+            if new_year:
+                st.session_state["new_year_note"] = new_year
+    except kd.PartialSaveError:
+        st.warning(f"A file was locked while {year} was being set up, so it is only partly done. "
+                   "The next load finishes it; there is nothing to restore.", icon="⚠️")
+    except Exception as exc:  # whatever is wrong with a workbook, the pages must still open
+        st.warning(f"{year} wasn't set up: {exc}. It's tried again on the next load.", icon="⚠️")
+
+    note = st.session_state.get("new_year_note")
+    if note:
+        name = note["file"].name
+        lines = [f"Created Data/{name} for {note['label']}." if note["created"] else
+                 f"Data/{name} was already there, so only what it lacked was added.",
+                 f"Projects carried over: {', '.join(note['carried']) or 'none'}.",
+                 f"Special Projects carried over: {', '.join(note['special']) or 'none'}."]
+        if note["check"]:
+            lines.append(f"Check the Closing Day in {note['from']} of: {', '.join(note['check'])}. "
+                         "Those with a date before Register Project weren't carried over; those "
+                         "with text instead of a date were.")
+        st.success("  \n".join(lines), icon="🗓️")
+        st.button("Got it", key="new_year_seen",
+                  on_click=lambda: st.session_state.pop("new_year_note", None),
+                  help=f"Hides this message. The lists stay in Data/{kd.ROLLOVER_PATH.name}.")
 pg.run()

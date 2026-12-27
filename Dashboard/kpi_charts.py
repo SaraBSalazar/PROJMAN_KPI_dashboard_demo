@@ -17,7 +17,7 @@ from kpi_data import (
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
     _name_variants, effective_received_date, effective_workload_start, format_days, format_hm,
-    format_week_label, predicted_end, project_hours_with_source, project_lookup_label,
+    format_week_label, predicted_end, project_hours_overall, project_lookup_label,
 )
 
 # --- Light/dark theming ---------------------------------------------------------------------
@@ -620,17 +620,19 @@ def fig_category_weekly_distribution(df_period, category_order, category_colors,
 
 # --- Year tab: project-tracker charts -------------------------------------------------------
 
-def fig_hours_by_project(projects, df_period=None):
+def fig_hours_by_project(projects, df_period=None, all_years=None):
     """Hours per project, preferring the personal time log (`df_period`, already filtered
     to this reporting period) for any project it covers -- updates live as hours get
     logged -- and falling back to the project tracker's own 'Hours in Timesheet' column
     (clipped at 0: it can show a stale negative/blank value for a just-registered project
     before Timesheet settles) for a project the time log doesn't cover, e.g. one from a period
-    that predates the time log entirely."""
-    project_desc = (projects[projects["Project tag"] != ""].set_index("Project tag")["Short Description"]
+    that predates the time log entirely. With `all_years` (kd.project_hours_all_years) a bar
+    holds the project's hours from every year, and the hover gives the split."""
+    project_desc = (projects[projects["Project tag"] != ""].drop_duplicates("Project tag")
+                    .set_index("Project tag")["Short Description"]
                     if "Short Description" in projects.columns else pd.Series(dtype=str))
 
-    hours, source = project_hours_with_source(projects, df_period)
+    hours, source, split = project_hours_overall(projects, df_period, all_years)
     project_hours = pd.Series(hours, dtype=float)
     project_hours = project_hours[project_hours > 0].sort_values(ascending=False)
 
@@ -645,6 +647,7 @@ def fig_hours_by_project(projects, df_period=None):
             textfont=dict(color=TL_INK_SECONDARY, size=11), cliponaxis=False,
             hovertext=[
                 f"<b>{p}</b> ({source[p]})"
+                + (f"<br>{split[p]}" if p in split else "")
                 + (f"<br>{project_desc[p]}" if p in project_desc.index and pd.notna(project_desc[p]) else "")
                 for p in project_hours.index
             ],
@@ -660,7 +663,7 @@ def fig_hours_by_project(projects, df_period=None):
 
 
 def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), subtitle=None,
-                  from_project=None, also_on=None, unlisted=()):
+                  from_project=None, also_on=None, unlisted=(), unlisted_label=None):
     """Shared by fig_hours_by_tool and fig_hours_by_special_project: hours summed from the
     time log's `tag_col` tag (Tool/AI name or Special project name), one slot per tag value,
     descending. Hover names which logged Project tag(s) that time came from.
@@ -679,7 +682,8 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
     drawn as their own segment under the build bar. `also_on` is {(slot, is Maintenance):
     {other bar: hours}} for the part of that time drawn on another bar too, for the hover.
 
-    `unlisted` names the tags that are no tool on record: grey, and last of all."""
+    `unlisted` names the tags that are nothing on record: grey, last of all, and
+    `unlisted_label` in the legend."""
     inherited, from_project, also_on = inherited or {}, from_project or {}, also_on or {}
     tags = df[tag_col] if tag_col in df.columns else pd.Series("", index=df.index)
     tagged = df[tags != ""]
@@ -785,7 +789,7 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
                  for flag, label, color in segments]
         if is_unlisted.any():
             drawn[0] = (*drawn[0][:4], build.where(~is_unlisted, 0.0))
-            drawn.append((False, "Not on the tools list", TL_INK_MUTED, "Build / development",
+            drawn.append((False, unlisted_label, TL_INK_MUTED, "Build / development",
                           build.where(is_unlisted, 0.0)))
         for flag, label, color, offsetgroup, seg_hours in drawn:
             inside = [flag is False and stacked[n] for n in hours.index]
@@ -917,9 +921,7 @@ def fig_hours_by_tool(df, retired=None, overlap_note=True, promoted=(), listed=N
 
     `listed` is the names in tools.xlsx: a tag that is none of them (`Plan`) is drawn grey, at
     the right end. Without it every tag counts as a tool."""
-    known = None if listed is None else set().union(*(_name_variants(n) for n in listed))
-    unlisted = [] if known is None or "Tool/AI name" not in df.columns else [
-        t for t in df["Tool/AI name"].unique() if t and not _name_variants(t) & known]
+    unlisted = _unlisted_tags(df, "Tool/AI name", listed)
     inherited, rollups, elsewhere = {}, ["Evolved", "Deprecated"], _on_both_hours_charts(df)
     # A plain 0..n index, so that the copies added below never disturb the rows found here.
     from_project, also_on, df = {}, {}, df.reset_index(drop=True)
@@ -955,16 +957,28 @@ def fig_hours_by_tool(df, retired=None, overlap_note=True, promoted=(), listed=N
         inherited, rollups,
         "Overlaps Hours by special project: don't add the two"
         if elsewhere and overlap_note else None,
-        from_project=from_project, also_on=also_on, unlisted=unlisted)
+        from_project=from_project, also_on=also_on, unlisted=unlisted,
+        unlisted_label="Not on the tools list")
 
 
-def fig_hours_by_special_project(df, retired=None, promoted=()):
+def _unlisted_tags(df, tag_col, listed):
+    """The `tag_col` tags that are none of the names in `listed`; none if `listed` is None."""
+    if listed is None or tag_col not in df.columns:
+        return []
+    known = set().union(*(_name_variants(n) for n in listed))
+    return [t for t in df[tag_col].unique() if t and not _name_variants(t) & known]
+
+
+def fig_hours_by_special_project(df, retired=None, promoted=(), listed=None):
     """Hours spent on each special project, from the time log's 'Special project name' tag,
     with Maintenance time beside build time.
 
     `retired` (kd.retired_tool_lineage) adds a retired tool's time under the project it evolved
     into. Only its rows with no special project of their own: the rest are already here.
-    `promoted` (kd.promoted_pairs) only decides the subtitle: that time is on both charts."""
+    `promoted` (kd.promoted_pairs) only decides the subtitle: that time is on both charts.
+
+    `listed` is the project names on the ratings sheet, every year's: a tag that is none of
+    them (`Plan`) is drawn grey, at the right end. Without it every tag counts as a project."""
     inherited = {}
     if "Special project name" in df.columns:
         for name, info, rows in _retired_time(df, retired):
@@ -980,7 +994,9 @@ def fig_hours_by_special_project(df, retired=None, promoted=()):
         df, "Special project name", "Hours by special project", "No special-project time logged yet",
         inherited,
         subtitle="Overlaps Hours by tool: don't add the two"
-        if inherited or _on_both_hours_charts(df) or _project_time(df, promoted) else None)
+        if inherited or _on_both_hours_charts(df) or _project_time(df, promoted) else None,
+        unlisted=_unlisted_tags(df, "Special project name", listed),
+        unlisted_label="Not on the projects list")
 
 
 def _project_bullets(projects, mask, empty_text="(none)"):
@@ -1137,14 +1153,14 @@ def fig_received_vs_finished(projects, period_months, period_start, truncate_at)
     return fig
 
 
-def fig_project_complexity(projects, df_period=None):
+def fig_project_complexity(projects, df_period=None, all_years=None):
     """Plots a project as soon as it has EITHER Number of Reports or Number of Meetings
     recorded -- not both -- since a project commonly gets one of the two before the other.
     A metric that's genuinely missing (not just zero) is plotted as 0 on that axis but
     flagged as "not yet recorded" in the hover, so a real zero and "not tracked yet" still
     read differently on inspection even though they share a position. Bubble size and the
-    hover's hours line use the same time-log-preferring hours as "Hours by project" and
-    "year at a glance" (see project_hours_with_source), not the raw Timesheet column alone."""
+    hover's hours line use the same hours as "Hours by project" (see project_hours_overall):
+    every year's when `all_years` is given."""
     bubble = projects.copy()
     bubble["Number of Reports"] = pd.to_numeric(bubble.get("Number of Reports"), errors="coerce")
     bubble["Number of Meetings"] = pd.to_numeric(bubble.get("Number of Meetings"), errors="coerce")
@@ -1157,7 +1173,7 @@ def fig_project_complexity(projects, df_period=None):
         bubble["Number of Reports"] = bubble["Number of Reports"].fillna(0)
         bubble["Number of Meetings"] = bubble["Number of Meetings"].fillna(0)
 
-        hours_by_tag, hours_source = project_hours_with_source(projects, df_period)
+        hours_by_tag, hours_source, split = project_hours_overall(projects, df_period, all_years)
         has_desc = "Short Description" in bubble.columns
         bubble_size = bubble["Project tag"].map(hours_by_tag).fillna(1).clip(lower=1)
 
@@ -1174,6 +1190,7 @@ def fig_project_complexity(projects, df_period=None):
                     if r["Project tag"] in hours_by_tag and hours_by_tag[r["Project tag"]] > 0
                     else "Hours: n/a"
                 )
+                + (f"<br>{split[r['Project tag']]}" if r["Project tag"] in split else "")
                 + (f"<br>{r['Short Description']}" if has_desc and pd.notna(r.get("Short Description")) else "")
             )
             for i, r in bubble.iterrows()
@@ -1856,7 +1873,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     A span too short to see at this zoom is widened to MIN_BAR_SPAN (tooltips keep the real
     figure), so a project delivered in a day still shows up instead of vanishing.
     Rows are ordered by Register Project, earliest first. `period_start` (the reporting
-    year's own 15 Oct boundary), when given and inside the drawn span, gets a dotted vline
+    year's own 1 January boundary), when given and inside the drawn span, gets a dotted vline
     alongside the dashed "today" one."""
     fig = go.Figure()
     clean = lead_df[lead_df["flag"] == ""] if len(lead_df) else lead_df
@@ -2142,7 +2159,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
                 hovertext=ctext, hoverinfo="text",
             ))
 
-    # The reporting year's own start (15 Oct) -- only when it actually falls inside the
+    # The reporting year's own start (1 January) -- only when it actually falls inside the
     # span being drawn, same reasoning as "today" below.
     if period_start is not None and clean["first_contact"].min() <= period_start <= right_edge:
         fig.add_vline(x=period_start, line=dict(color=TL_BASELINE, width=1, dash="dot"))
@@ -2192,7 +2209,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         # bookkeeping, so every week's own segment stays independently hoverable.
         barmode="overlay", bargap=0.35, margin=dict(l=10, r=30, t=80, b=40),
         # y=1.12, not 1.04: at 1.04 the legend's own bottom row sat close enough to the plot's
-        # top edge to read as crowding it (and the "15 Oct"/"today" labels just below, at
+        # top edge to read as crowding it (and the "01 Jan"/"today" labels just below, at
         # y=1.02, made that gap feel smaller still) -- this is purely the legend-to-PLOT gap,
         # separate from the title-to-legend gap the automargin/yref fix above already handles.
         legend=dict(orientation="h", yanchor="bottom", y=1.12, xanchor="right", x=1),
@@ -2257,7 +2274,7 @@ def fig_tools_counts(series, title, color, names=None, empty_text="No tools yet"
 
 def fig_all_projects_timeline(all_tasks, project_names=None,
                                title="Predicted timeline — all special projects",
-                               axis_range=None):
+                               axis_range=None, as_of=None):
     """Overview companion to fig_task_timeline: one bar per special project, spanning its
     first planned task date to its predicted completion (`kd.predicted_end` -- the same
     figure the project card itself shows), labelled with done/total TOP-LEVEL tasks. Status (complete /
@@ -2267,8 +2284,9 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     "Overdue" means past the PREDICTED END, so a project can be on track with a task that has
     slipped: each late top-level task also gets a red box on the bar over its own dates, and
     heads the hover's task list.
-    Projects with no dated tasks are skipped, since there is nothing to place on a date axis."""
-    today = pd.Timestamp.now().normalize()
+    Projects with no dated tasks are skipped, since there is nothing to place on a date axis.
+    `as_of` (a closed year's closing date) judges "late" then instead of today."""
+    today = pd.Timestamp(as_of) if as_of else pd.Timestamp.now().normalize()
     names = list(project_names) if project_names is not None else list(all_tasks)
 
     def month_start(ts):
@@ -2300,12 +2318,10 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             lo = min(lo, hi - week)
         if (start if start is not None else due) == first:
             lo, hi = bar_start, max(hi, bar_start + week)
-        width = hi - lo
-        if lo < bar_start:
-            lo, hi = bar_start, bar_start + width
-        elif lo < bar_end < hi:
-            lo, hi = bar_end - width, bar_end
-        return lo, hi
+        # A start date can fall on or past the bar's end, which only due dates set.
+        width = min(hi - lo, bar_end - bar_start)
+        lo = min(max(lo, bar_start), bar_end - width)
+        return lo, lo + width
 
     rows = []
     for name in names:
@@ -2461,7 +2477,7 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
             bordercolor=TL_BASELINE, borderwidth=1))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
-    fig.add_annotation(x=today, y=1.02, yref="paper", text="today", showarrow=False,
+    fig.add_annotation(x=today, y=1.02, yref="paper", text="closed" if as_of else "today", showarrow=False,
                         font=dict(color=TL_INK_MUTED, size=11), yanchor="bottom")
 
     # Whole-month axis: a gridline and a label on the 1st of each month (the label marks
@@ -2507,14 +2523,15 @@ def fig_all_projects_timeline(all_tasks, project_names=None,
     return fig
 
 
-def fig_task_timeline(tasks, project_name):
+def fig_task_timeline(tasks, project_name, as_of=None):
     """Predicted timeline for one special project, one row per dated task (soonest first).
 
     A task with both a planned start and a planned finish is drawn as a bar spanning them;
     one with only a single date stays a milestone dot, so a half-planned checklist still
     reads. Status is encoded as done / planned / overdue -- reserved status colors plus a
-    marker symbol or a bar, never color alone -- with a dashed 'today' line."""
-    today = pd.Timestamp.now().normalize()
+    marker symbol or a bar, never color alone -- with a dashed 'today' line. `as_of` (a closed
+    year's closing date) takes today's place, and the line says "closed"."""
+    today = pd.Timestamp(as_of) if as_of else pd.Timestamp.now().normalize()
 
     def ts(value):
         parsed = pd.to_datetime(value, errors="coerce")
@@ -2621,7 +2638,7 @@ def fig_task_timeline(tasks, project_name):
         ))
 
     fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
-    fig.add_annotation(x=today, y=1.02, yref="paper", text="today", showarrow=False,
+    fig.add_annotation(x=today, y=1.02, yref="paper", text="closed" if as_of else "today", showarrow=False,
                         font=dict(color=TL_INK_MUTED, size=11), yanchor="bottom")
 
     # type="date" is required: the bars carry numeric day-lengths in `x` with their dates in
@@ -2631,11 +2648,15 @@ def fig_task_timeline(tasks, project_name):
     fig.update_yaxes(autorange="reversed", showgrid=True, gridcolor=TL_GRID,
                       tickfont=dict(size=11, color=TL_INK_SECONDARY))
     height = max(260, 110 + 30 * len(rows))
+    # A closing date sits at the right edge, under the legend, so a closed year's chart leaves
+    # its label a line of its own.
+    headroom = 18 if as_of else 0
     fig.update_layout(
-        **base_layout(f"Predicted timeline — {project_name}", width=950, height=height),
+        **base_layout(f"Predicted timeline — {project_name}", width=950, height=height + headroom),
         barmode="overlay", bargap=0.4,
-        margin=dict(l=10, r=30, t=70, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.04, xanchor="right", x=1),
+        margin=dict(l=10, r=30, t=70 + headroom, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.04 + headroom / (height - 110),
+                    xanchor="right", x=1),
     )
     return fig
 
@@ -3793,7 +3814,7 @@ def fig_cv_projects_trend(trend):
     colors = TL_PALETTE_DARK if _DARK else TL_PALETTE
     fig = go.Figure()
     if labels:
-        subtitle = f"{sum(trend['delivered'])} delivered of {sum(trend['projects_total'])} across {len(labels)} years"
+        subtitle = f"{sum(trend['delivered'])} delivered of {trend['projects_distinct']} across {len(labels)} years"
         for key, name, color in (("projects_total", "Projects in the period", colors[0]),
                                   ("delivered", "Delivered with a final report", colors[2])):
             fig.add_trace(go.Bar(

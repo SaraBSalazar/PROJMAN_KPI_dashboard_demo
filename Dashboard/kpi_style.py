@@ -7,9 +7,14 @@ pill-style in-page navigation, and heading rhythm -- plus the small page helpers
 anchor, page_nav) that every page shares. Call inject() once per page, right after
 st.set_page_config, with the same dark flag handed to kpi_charts.set_theme."""
 
+import zipfile
 from pathlib import Path
 
 import streamlit as st
+from streamlit.runtime.pages_manager import PagesManager
+
+import kpi_cache as kcache
+import kpi_data as kd
 
 # Images that belong to the app itself (not exported charts, which live in ../Images). The
 # demo ships none: the CV page asks for a mark by name and simply leaves it out when the
@@ -32,6 +37,14 @@ DARK = dict(card="#232321", ink2="#d0cec7", ink3="#938f87", line="#3c3b38",
 
 def inject(dark: bool):
     """Load the webfont and apply the page polish for the active (light/dark) theme."""
+    # When the first request a server gets is a link to one page, Streamlit runs that file from
+    # pages/ by itself and KPI_Report.py never runs: no read-only menu, no new year.
+    # st.navigation turns that mode off for good, but only once it has run, so turn it off and
+    # start over. (AppTest forgets it between runs: there, every run of a page reached with
+    # switch_page restarts, which drops a button click.)
+    if PagesManager.uses_pages_directory:
+        PagesManager.uses_pages_directory = False
+        st.rerun()
     t = DARK if dark else LIGHT
     # Light mode only: a switch that is OFF draws its track at 15% alpha of a grey-blue, which
     # on the near-white page is almost the page colour, so its white knob has nothing to sit
@@ -111,6 +124,33 @@ h2, h3 {{ font-weight: 650 !important; letter-spacing: -0.01em; }}
 {light_switch}
 </style><div></div>""",
     )
+
+
+def load_periods(needed=True):
+    """The reporting years, newest first. Stops the page, saying why, when a workbook can't be
+    read, or when there are none and the page has nothing to show without one (`needed`)."""
+    try:
+        periods = kcache.discover_periods()
+    except (OSError, zipfile.BadZipFile) as exc:
+        st.error(f"This page needs every KPI workbook in Data/, and one can't be read: "
+                 f"`{exc}`. Close it if it's open in Excel, then reload.")
+        st.stop()
+    if needed and not periods:
+        st.error("No reporting-year sheet found in any KPI*.xlsx file in Data/ (expected a "
+                 "name like 2026_CALENDAR).")
+        st.stop()
+    return periods
+
+
+def period_selector(periods):
+    """The "Reporting period" selector the pages share. It opens on the current year, and a
+    year picked on one page stays picked on the others. Returns the period."""
+    labels = [p["label"] for p in periods]
+    current = kd.current_year(periods)
+    label = st.selectbox("Reporting period", labels,
+                         index=labels.index(current) if current in labels else 0,
+                         key="selected_period", persist_state="session")
+    return next(p for p in periods if p["label"] == label)
 
 
 def header(title, subtitle=None):

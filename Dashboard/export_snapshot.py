@@ -438,7 +438,7 @@ def publications_body(period_label, all_pubs, all_outputs):
 # ================================================================================================
 
 def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_category, today,
-                  all_pubs, all_outputs):
+                  all_pubs, all_outputs, all_years):
     """Every panel belonging to one reporting period, keyed so the period picker can swap
     the whole set at once (as choosing another period in the dashboard would). `all_pubs`/
     `all_outputs` are publications.json/cv_outputs.json loaded once in build() -- neither
@@ -460,8 +460,8 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     out = []
 
     # ---- Overview ------------------------------------------------------------------------
-    # The reporting year runs Oct->Oct, so every count on this page is "this window", not a
-    # calendar year -- spelled out here and again on the Turnaround tiles.
+    # Every count on this page is "this window": spelled out here and again on the
+    # Turnaround tiles.
     window = (f'{period["start"].strftime("%d %b %Y")} → '
               f'{(period["end"] - pd.Timedelta(1, "D")).strftime("%d %b %Y")}')
     out.append(panel("overview", (
@@ -593,7 +593,7 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     # while the live dashboard (which does pass it) showed something different.
     pause_notes = kd.load_pause_notes()
     lead_df = kd.lead_time_table(projects, df_period, period_end=period["end"],
-                                 pause_notes=pause_notes)
+                                 pause_notes=pause_notes, all_years=all_years, timelog=df)
     stats = kd.lead_time_summary(lead_df)
     cov = kd.lead_time_coverage(projects, lead_df, stats)
     effort = kd.lead_time_effort(lead_df)
@@ -692,8 +692,10 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
 # ================================================================================================
 
 def special_panel():
+    """The current year's special projects only."""
+    year = kd.current_year(kd.discover_periods())
     try:
-        goals_df = kd.load_goals()
+        goals_df = kd.goals_for_year(kd.load_goals(), year)
     except (FileNotFoundError, PermissionError):
         goals_df = pd.DataFrame()
     all_tasks = kd.load_project_tasks()
@@ -702,9 +704,9 @@ def special_panel():
         tools_df = kd.load_tools()
     except (FileNotFoundError, PermissionError):
         tools_df = None
-    body = ['<h2>Special projects</h2>']
+    body = [f'<h2>Special projects · {esc(year)}</h2>']
     if not len(goals_df):
-        body.append(note("No special projects rated yet."))
+        body.append(note(f"No special projects rated for {esc(year)} yet."))
         return panel("special", "".join(body))
 
     def project_card(row, with_timeline=False):
@@ -1080,13 +1082,16 @@ def build():
     all_pubs = kd.load_publications()
     all_outputs = kd.load_cv_outputs()
 
+    all_years = kd.project_hours_all_years(periods, df)
+    current = kd.current_year(periods)
+
     panels, period_options = [], []
     for i, period in enumerate(periods):
         pkey = f"p{i}"
-        period_options.append(f'<option value="{pkey}"{" selected" if i == 0 else ""}>'
+        period_options.append(f'<option value="{pkey}"{" selected" if period["label"] == current else ""}>'
                               f'{esc(period["label"])}</option>')
         panels.extend(period_panels(pkey, period, df, raw_df, category_order, cat_colors,
-                                    task_category, today, all_pubs, all_outputs))
+                                    task_category, today, all_pubs, all_outputs, all_years))
     panels.append(special_panel())
     panels.append(tools_panel(tl_palette, df))
     panels.append(gains_panel())
