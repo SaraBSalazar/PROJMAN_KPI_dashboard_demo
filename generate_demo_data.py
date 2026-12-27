@@ -212,6 +212,31 @@ def _week_label(d):
     return month_name, f"{ordinal}{suffix} {month_name}"
 
 
+# (major task to pick rows from, column to fill, names to cycle through, step) -- every
+# step-th row of that major task is tagged, and every third tagged row of a name becomes
+# Maintenance, so the two "Hours by ..." charts have something to show.
+TIME_LOG_TAGS = [
+    ("Tools", "Tool/AI name", ["QC Dashboard", "Report Builder"], 1),
+    ("AI Skills", "Tool/AI name", ["variant-highlighter-skill", "intake-formatter-agent"], 1),
+    ("Internal org", "Special project name",
+     ["Open Analysis Toolkit", "Dataset Browser", "Template Library"], 3),
+]
+
+
+def tag_time_log(df):
+    """Tag some rows with a tool or Special Project. By position rather than at random, so it
+    leaves the seeded sequence, and everything generated after it, unchanged."""
+    major = "Major task name (chart)"
+    picks = [(df.index[df[major] == task][::step], column, names)
+             for task, column, names, step in TIME_LOG_TAGS]
+    for rows, column, names in picks:
+        for i, row in enumerate(rows):
+            df.loc[row, column] = names[i % len(names)]
+            if (i // len(names)) % 3 == 2:
+                df.loc[row, major] = "Maintenance"
+    return df
+
+
 def build_time_log(projects):
     """Mostly-continuous weekly logging per project across its own Begining -> report/
     today window (an occasional genuine pause, not one scattered into almost every week),
@@ -249,7 +274,7 @@ def build_time_log(projects):
             "Category": category, "Hours (exact)": hrs + mins / 60, "Major task name (chart)": major_task,
             "Hrs": hrs, "Min": mins, "Month": month_name,
             "Month and year (chart)": f"{month_name} {monday.year}",
-            "Notes": "", "Week": week_label, "Weekly entry name (chart)": tag, "Year": monday.year,
+            "Notes": "", "Tool/AI name": "", "Special project name": "", "Week": week_label, "Weekly entry name (chart)": tag, "Year": monday.year,
             "Unnamed: 13": "",
         })
         entry_id += 1
@@ -351,7 +376,7 @@ def build_time_log(projects):
             guard += 1
         monday += timedelta(days=7)
 
-    df = pd.DataFrame(rows)
+    df = tag_time_log(pd.DataFrame(rows, columns=TIMELOG_COLS))
     path = DATA_DIR / "track_time.csv"
     df.to_csv(path, sep=";", index=False, encoding="utf-8-sig")
     print(f"wrote {path} ({len(df)} rows across {YEAR}, "
@@ -488,18 +513,19 @@ def build_special_projects():
     df["Completed"] = [finished_on[p].isoformat() if p in finished_on else ""
                        for p in df["Project"]]
 
-    # Status/Delivered to -- independent of "Completed" above, same as the Tools page's own
-    # shape: Request Triage Tool shows BOTH an explicit Deprecated (it's the parent half of
-    # this workbook's own evolved-into edge, Request Triage Tool -> Template Library) AND a
-    # Delivered to, at once -- the two are unrelated facts, neither gates the other. Hands-on
+    # Status, Delivered and Delivered to -- independent of "Completed" above, same as the Tools
+    # page's own shape: Request Triage Tool shows BOTH an explicit Deprecated (it's the parent
+    # half of this workbook's own evolved-into edge, Request Triage Tool -> Template Library) AND
+    # a delivery, at once -- the two are unrelated facts, neither gates the other. Hands-on
     # Workshop shows the other real combination: already finished above AND separately marked
-    # Delivered, since "Completed" and Status track different things (an internal milestone
+    # Delivered, since "Completed" and Delivered track different things (an internal milestone
     # vs. who it was handed to).
-    status = {"Request Triage Tool": "Deprecated", "Hands-on Workshop": "Delivered"}
+    status = {"Request Triage Tool": "Deprecated"}
     why_deprecated = {"Request Triage Tool": "Superseded by Template Library"}
     delivered_to = {"Request Triage Tool": "Intake Team", "Hands-on Workshop": "New hires (onboarding)"}
     df["Status"] = [status.get(p, "") for p in df["Project"]]
     df["Why deprecated"] = [why_deprecated.get(p, "") for p in df["Project"]]
+    df["Delivered"] = [p in delivered_to for p in df["Project"]]
     df["Delivered to"] = [delivered_to.get(p, "") for p in df["Project"]]
 
     path = DATA_DIR / "Special_Projects_Ratings.xlsx"
@@ -1186,7 +1212,8 @@ PROJECT_COLS = [
 MEETING_COLS = ["Project tag", "User Type", "Date", "User Location", "Grupo", "User",
                 "Meeting Outputs", "Time"]
 TIMELOG_COLS = ["Entry", "Category", "Hours (exact)", "Major task name (chart)",
-                 "Hrs", "Min", "Month", "Month and year (chart)", "Notes", "Week",
+                 "Hrs", "Min", "Month", "Month and year (chart)", "Notes",
+                 "Tool/AI name", "Special project name", "Week",
                  "Weekly entry name (chart)", "Year", "Unnamed: 13"]
 GOALS_COLS = ["Goal", "Project", "Description", "Advantages", "Limitations", "Future gain",
               "Development", "Impact", "Maintenance", "Visibility", "Completed"]
