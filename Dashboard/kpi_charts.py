@@ -11,7 +11,7 @@ from plotly.subplots import make_subplots
 
 from kpi_data import (
     BASELINE, FINISHED_COLOR, GAIN_ADA_FLAG_COL, GAIN_AUDIENCE_FLAGS, GAIN_COLLAB_COL,
-    GAIN_COLLAB_LEVELS, GAIN_GROUPS,
+    GAIN_COLLAB_LEVELS, GAIN_GROUPS, LINEAGE_LED_TO, LINEAGE_REPLACED,
     GAIN_STATE_COLORS, GAIN_STATE_COLORS_DARK, GAIN_STATE_LABELS, GRID, INK, MUTED, NO_TAG_LABEL,
     drawn_minutes, pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
@@ -659,7 +659,8 @@ def fig_hours_by_project(projects, df_period=None):
     return fig
 
 
-def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), subtitle=None):
+def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), subtitle=None,
+                  from_project=None, also_on=None, unlisted=()):
     """Shared by fig_hours_by_tool and fig_hours_by_special_project: hours summed from the
     time log's `tag_col` tag (Tool/AI name or Special project name), one slot per tag value,
     descending. Hover names which logged Project tag(s) that time came from.
@@ -672,8 +673,14 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
     `inherited` is {slot: [(retired tool, hours to add, hours already on this chart)]}, drawn
     as one segment UNDER that slot's build bar. A slot named in `rollups` has no tag of its own
     and goes last. Tag order (x-axis) is otherwise by TOTAL hours descending, inherited time
-    included, unaffected by the split."""
-    inherited = inherited or {}
+    included, unaffected by the split.
+
+    `from_project` is {slot: time-log rows} a promoted tool takes from its special project,
+    drawn as their own segment under the build bar. `also_on` is {(slot, is Maintenance):
+    {other bar: hours}} for the part of that time drawn on another bar too, for the hover.
+
+    `unlisted` names the tags that are no tool on record: grey, and last of all."""
+    inherited, from_project, also_on = inherited or {}, from_project or {}, also_on or {}
     tags = df[tag_col] if tag_col in df.columns else pd.Series("", index=df.index)
     tagged = df[tags != ""]
     tags = tags[tags != ""]
@@ -681,10 +688,15 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
     own = tagged.groupby(tags)["Hours (exact)"].sum()
     added = pd.Series({slot: sum(h for _, h, _ in parts) for slot, parts in inherited.items()},
                       dtype=float)
-    hours = own.add(added, fill_value=0.0).sort_values(ascending=False)
-    order = ([n for n in hours.index if n not in rollups] + [n for n in rollups if n in hours.index])
+    borrowed = pd.Series({slot: rows["Hours (exact)"].sum() for slot, rows in from_project.items()},
+                         dtype=float)
+    hours = own.add(added, fill_value=0.0).add(borrowed, fill_value=0.0).sort_values(ascending=False)
+    order = ([n for n in hours.index if n not in rollups and n not in unlisted]
+             + [n for n in rollups if n in hours.index]
+             + [n for n in hours.index if n in unlisted and n not in rollups])
     hours = hours.reindex(order)
     added = added.reindex(order, fill_value=0.0)
+    borrowed = borrowed.reindex(order, fill_value=0.0)
 
     fig = go.Figure()
     if len(hours):
@@ -698,6 +710,10 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
             # "9h57", not "9h57min", on a paired chart: the full form is wider than a
             # half-width bar and runs into the taller bar beside it.
             return format_hm(h).removesuffix("min") if paired else format_hm(h)
+
+        def also_on_text(slot, flag):
+            return "".join(f"<br>{format_hm(h)} of it is also on the {other} bar"
+                           for other, h in also_on.get((slot, flag), {}).items())
 
         segments = [(False, "Build / development", palette[0])]
         if paired:
@@ -713,8 +729,9 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
             ).reindex(hours.index, fill_value=[])
         build = seg_hours_by_flag[False]
         maint = seg_hours_by_flag.get(True, build * 0)
-        stacked = (added > 0) & (build > 0)
-        tallest = max((added + build).max(), maint.max())
+        below = added + borrowed
+        stacked = (added > 0).astype(int) + (borrowed > 0).astype(int) + (build > 0).astype(int) > 1
+        tallest = max((below + build).max(), maint.max())
         # A segment thinner than its own label keeps the number in its tooltip only.
         fits_inside = tallest * 0.06
 
@@ -731,7 +748,7 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
                 hovertext=hover, hoverinfo="text", **kwargs,
             ))
 
-        # First, so it is the bottom of the stack; ranked last in the legend.
+        # The first traces are the bottom of the stack; ranked last in the legend.
         if added.any():
             def inherited_hover(slot):
                 parts = inherited.get(slot, [])
@@ -746,10 +763,31 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
                  for n, v in added.items()],
                 ["inside" if stacked[n] else "outside" for n in hours.index],
                 [inherited_hover(n) for n in hours.index],
-                "From retired tools", palette[3], "Build / development", legendrank=1001)
+                "From retired tools", palette[3], "Build / development", legendrank=1002)
 
-        for flag, label, color in segments:
-            seg_hours = seg_hours_by_flag[flag]
+        if borrowed.any():
+            def borrowed_hover(slot):
+                if slot not in from_project:
+                    return ""
+                tags = sorted({p for p in from_project[slot]["Project"].astype(str).str.strip() if p})
+                return (f"<b>{slot}</b> — from its special project ({format_hm(borrowed[slot])})"
+                        f"<br>Project: {', '.join(tags) or '—'}" + also_on_text(slot, False))
+
+            bar(borrowed.values,
+                [label_for(v) if v > 0 and (not stacked[n] or v >= fits_inside) else ""
+                 for n, v in borrowed.items()],
+                ["inside" if stacked[n] else "outside" for n in hours.index],
+                [borrowed_hover(n) for n in hours.index],
+                "From its special project", palette[2], "Build / development", legendrank=1001)
+
+        is_unlisted = hours.index.isin(list(unlisted)) & ~hours.index.isin(list(rollups))
+        drawn = [(flag, label, color, label, seg_hours_by_flag[flag])
+                 for flag, label, color in segments]
+        if is_unlisted.any():
+            drawn[0] = (*drawn[0][:4], build.where(~is_unlisted, 0.0))
+            drawn.append((False, "Not on the tools list", TL_INK_MUTED, "Build / development",
+                          build.where(is_unlisted, 0.0)))
+        for flag, label, color, offsetgroup, seg_hours in drawn:
             inside = [flag is False and stacked[n] for n in hours.index]
             bar(seg_hours.values,
                 [label_for(v) if v > 0 and (not i or v >= fits_inside) else ""
@@ -757,8 +795,9 @@ def _hours_by_tag(df, tag_col, title, empty_text, inherited=None, rollups=(), su
                 ["inside" if i else "outside" for i in inside],
                 [f"<b>{name}</b> — {label} ({format_hm(h)})<br>Project: "
                  + (", ".join(seg_sources[flag].get(name, []) or []) or "—")
+                 + (also_on_text(name, True) if flag else "")
                  for name, h in seg_hours.items()],
-                label, color, label)
+                label, color, offsetgroup)
         fig.update_layout(showlegend=len(fig.data) > 1, legend_traceorder="normal")
 
         # A slot with more than one segment also gets its sum above it, clear of the taller
@@ -821,33 +860,111 @@ def _slot_for(name, tags):
     return next((t for t in tags.unique() if t and wanted & _name_variants(t)), name)
 
 
-def fig_hours_by_tool(df, retired=None):
+def _on_both_hours_charts(df):
+    """Whether any logged time is tagged with both a tool and a special project, so that it
+    shows on fig_hours_by_tool and on fig_hours_by_special_project."""
+    if not {"Tool/AI name", "Special project name"} <= set(df.columns):
+        return False
+    both = (df["Tool/AI name"] != "") & (df["Special project name"] != "")
+    return df.loc[both, "Hours (exact)"].sum() > 0
+
+
+def _bar_name(tool, retired):
+    """The fig_hours_by_tool bar that `tool`'s time is drawn on: its own, or for a retired one
+    its successor's or a roll-up."""
+    wanted = _name_variants(tool)
+    info = next((i for n, i in (retired or {}).items() if wanted & _name_variants(n)), None)
+    if info is None:
+        return tool
+    return info["tool"] or (
+        "Evolved" if info["status"] == "Evolved to other tool" else "Deprecated")
+
+
+def _project_time(df, promoted, retired=None):
+    """-> [(promoted tool, its special project's time-log rows)] for [(tool, project)]
+    `promoted`, without the rows whose own tool tag already puts them on that tool's bar."""
+    if not promoted or not {"Tool/AI name", "Special project name"} <= set(df.columns):
+        return []
+    projects = df["Special project name"].astype(str).str.strip().str.lower()
+    bars = df["Tool/AI name"].map(lambda t: _name_variants(_bar_name(t, retired)) if t else set())
+    unclaimed = pd.Series(True, index=df.index)
+    found = []
+    for tool, project in promoted:
+        home = _name_variants(_bar_name(tool, retired))
+        mine = (unclaimed & projects.isin(_name_variants(project))
+                & bars.map(home.isdisjoint).astype(bool))
+        unclaimed &= ~mine
+        if df.loc[mine, "Hours (exact)"].sum() > 0:
+            found.append((tool, df[mine]))
+    return found
+
+
+def fig_hours_by_tool(df, retired=None, overlap_note=True, promoted=(), listed=None):
     """Hours spent on each tool/AI Skill, from the time log's 'Tool/AI name' tag, with
     Maintenance time beside build time.
 
     `retired` (kd.retired_tool_lineage) takes each retired tool's own bar away: its time goes
     under the active tool it evolved into, or failing that into an "Evolved" or "Deprecated"
-    bar, by its retirement tag."""
-    inherited, rollups, elsewhere = {}, ["Evolved", "Deprecated"], False
+    bar, by its retirement tag.
+
+    `overlap_note=False` drops the subtitle naming Hours by special project, for the snapshot,
+    which doesn't draw that chart.
+
+    `promoted` (kd.promoted_pairs) gives each promoted tool all its special project's time:
+    Maintenance in its Maintenance bar, the rest as a segment of its own. An hour that names
+    another tool stays on that tool's bar as well, and the hover says so. A retired one's goes
+    wherever the rest of its time goes.
+
+    `listed` is the names in tools.xlsx: a tag that is none of them (`Plan`) is drawn grey, at
+    the right end. Without it every tag counts as a tool."""
+    known = None if listed is None else set().union(*(_name_variants(n) for n in listed))
+    unlisted = [] if known is None or "Tool/AI name" not in df.columns else [
+        t for t in df["Tool/AI name"].unique() if t and not _name_variants(t) & known]
+    inherited, rollups, elsewhere = {}, ["Evolved", "Deprecated"], _on_both_hours_charts(df)
+    # A plain 0..n index, so that the copies added below never disturb the rows found here.
+    from_project, also_on, df = {}, {}, df.reset_index(drop=True)
+    for tool, rows in _project_time(df, promoted, retired):
+        elsewhere = True
+        shared = rows["Tool/AI name"] != ""
+        maint = (rows["Major task name (chart)"] == "Maintenance"
+                 if "Major task name (chart)" in rows.columns
+                 else pd.Series(False, index=rows.index))
+        gone = tool in (retired or {})
+        slot = tool if gone else _slot_for(tool, df["Tool/AI name"])
+        tag_as_tool = maint | gone
+        df.loc[rows.index[tag_as_tool & ~shared], "Tool/AI name"] = slot
+        copies = rows[tag_as_tool & shared]
+        if len(copies):
+            df = pd.concat([df, copies.assign(**{"Tool/AI name": slot})], ignore_index=True)
+        if gone:
+            continue
+        for at, row in rows[shared].iterrows():
+            others = also_on.setdefault((slot, bool(maint[at])), {})
+            bar = _bar_name(row["Tool/AI name"], retired)
+            others[bar] = others.get(bar, 0.0) + row["Hours (exact)"]
+        if rows.loc[~maint, "Hours (exact)"].sum() > 0:
+            from_project[slot] = rows[~maint]
     for name, info, rows in _retired_time(df, retired):
         slot = (_slot_for(info["tool"], df["Tool/AI name"]) if info["tool"]
-                else "Evolved" if info["status"] == "Evolved to other tool" else "Deprecated")
+                else _bar_name(name, retired))
         inherited.setdefault(slot, []).append((name, rows["Hours (exact)"].sum(), 0.0))
         df = df.drop(rows.index)
         elsewhere = elsewhere or bool(info["project"])
     return _hours_by_tag(
         df, "Tool/AI name", "Hours by tool / AI Skill", "No tool/AI time logged yet",
         inherited, rollups,
-        "Some retired-tool time also shows on Hours by special project: don't add the two"
-        if elsewhere else None)
+        "Overlaps Hours by special project: don't add the two"
+        if elsewhere and overlap_note else None,
+        from_project=from_project, also_on=also_on, unlisted=unlisted)
 
 
-def fig_hours_by_special_project(df, retired=None):
+def fig_hours_by_special_project(df, retired=None, promoted=()):
     """Hours spent on each special project, from the time log's 'Special project name' tag,
     with Maintenance time beside build time.
 
     `retired` (kd.retired_tool_lineage) adds a retired tool's time under the project it evolved
-    into. Only its rows with no special project of their own: the rest are already here."""
+    into. Only its rows with no special project of their own: the rest are already here.
+    `promoted` (kd.promoted_pairs) only decides the subtitle: that time is on both charts."""
     inherited = {}
     if "Special project name" in df.columns:
         for name, info, rows in _retired_time(df, retired):
@@ -862,8 +979,8 @@ def fig_hours_by_special_project(df, retired=None):
     return _hours_by_tag(
         df, "Special project name", "Hours by special project", "No special-project time logged yet",
         inherited,
-        subtitle="Time from retired tools is also counted on Hours by tool: don't add the two"
-        if inherited else None)
+        subtitle="Overlaps Hours by tool: don't add the two"
+        if inherited or _on_both_hours_charts(df) or _project_time(df, promoted) else None)
 
 
 def _project_bullets(projects, mask, empty_text="(none)"):
@@ -3130,27 +3247,27 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
 
 
 # --- Lineage tree (development -> development evolution only; see fig_lineage_tree) -----------
-# Single flat edge colour -- fig_lineage_tree draws exactly one relationship ("evolved into"),
+# fig_lineage_tree draws exactly one relationship ("grew out of"),
 # unlike the old combined fig_lineage it replaces (which needed 3: "built from user work" and
 # "benefits" now live only in fig_reuse_both_directions, never here -- the whole point of the
-# split is that nothing else competes with this one relationship on this chart). Same palette slot as the old chart's "evolved into" line (TL_PALETTE[6], its
+# split is that nothing else competes with this one relationship on this chart). The "replaced by" arrow takes the old chart's "evolved into" palette slot (TL_PALETTE[6], its
 # most saturated of the three -- GAIN_GROUP_COLORS and ADA_PERSONAL_COLOR don't touch it).
-_LINEAGE_EVOLVED_EDGE_COLOR = TL_PALETTE[6]
-_LINEAGE_EVOLVED_EDGE_COLOR_DARK = TL_PALETTE_DARK[6]
-# The second kind of lineage edge: the parent didn't become the child, it PRODUCED it and
-# carried on (SP01 -> SP11). A clearly different hue from the evolution violet -- sienna,
+_LINEAGE_REPLACED_EDGE_COLOR = TL_PALETTE[6]
+_LINEAGE_REPLACED_EDGE_COLOR_DARK = TL_PALETTE_DARK[6]
+# The other arrow: the parent isn't retired, so it carries on and only LED TO the child
+# (SP01 -> SP11). A clearly different hue from the violet -- sienna,
 # TL_PALETTE[1], free on this chart (node fills here are the Delivered/In use/Potential
 # palette; the only other use of this slot, fig_audience_outputs' ADA orange, never appears
 # in the same picture) -- AND a different arrowhead, so the two don't rely on colour alone.
-_LINEAGE_OUTPUT_EDGE_COLOR = TL_PALETTE[1]
-_LINEAGE_OUTPUT_EDGE_COLOR_DARK = TL_PALETTE_DARK[1]
+_LINEAGE_LED_TO_EDGE_COLOR = TL_PALETTE[1]
+_LINEAGE_LED_TO_EDGE_COLOR_DARK = TL_PALETTE_DARK[1]
 # Plotly annotation arrows cannot be dashed (there is no arrowdash), and these have to stay
 # annotations for the pixel standoffs that keep them clear of the node markers and labels --
 # so the two relations differ by hue and by ARROWHEAD SHAPE, and the legend swatches are
 # solid lines in those same hues rather than promising a dash that isn't drawn.
 _LINEAGE_EDGE_STYLE = {
-    "evolved": dict(label="evolved into", arrowhead=2),
-    "output": dict(label="output of", arrowhead=5),
+    LINEAGE_REPLACED: dict(label="replaced by", arrowhead=2),
+    LINEAGE_LED_TO: dict(label="led to", arrowhead=5),
 }
 # Marker shape = kind, independent of both the edge colour above and the state fill below. No
 # "User project" entry -- this chart never draws a user-project node (see fig_lineage_tree).
@@ -3198,8 +3315,7 @@ def _depth_col_label(depth):
     "Developments"; every column past it says how far down the chain it sits rather than
     naming a number, so it still reads correctly whether there's 1, 2, or 5 development
     columns. It deliberately does NOT name the relationship any more: a column can hold both
-    a child that evolved out of its parent and one that is an output of a parent still
-    running, and the arrows themselves are what say which (see _LINEAGE_EDGE_STYLE)."""
+    a child that replaced its parent and one whose parent is still running, and the arrows themselves are what say which (see _LINEAGE_EDGE_STYLE)."""
     if depth == 0:
         return "Developments"
     if depth == 1:
@@ -3279,12 +3395,10 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     All three are spelled out in the legend, in titled groups ("Shape = kind" / "Marker =
     collaboration" / "Fill = state"), with only the states/levels actually present in the tree
     listed.
-    Edges carry the third encoding: ARROW COLOUR + HEAD = how the child came about --
-    "evolved into" (the parent became the child and is usually retired: Request Triage Tool
-    -> Template Library) or "output of" (the parent produced it and carries on:
-    variant-highlighter-skill -> Dataset Browser). Which one an edge is comes from the parent token
-    itself ("SP01 (output)", see kd.split_lineage_relation); a token with nothing in brackets
-    is an evolution. Both are spelled out in a third legend group, and they differ in head
+    Edges carry the third encoding: ARROW COLOUR + HEAD = what happened to the parent --
+    "replaced by" (it is retired: Request Triage Tool -> Template Library) or "led to" (it
+    carries on: QC Dashboard -> Dataset Browser). kd works that out from
+    the parent's retirement tag (the Reuse frame's came_from_relations). Both are spelled out in a third legend group, and they differ in head
     shape as well as colour so the distinction survives without colour.
 
     Edges are drawn as a real annotation ARROW (not
@@ -3303,13 +3417,9 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
 
     `parent_status` (kd.load_expected_gains's "lineage_parent_status", or None) is a
     ready-to-render explanation for why a parent with no row in this workbook has no
-    Delivered/In use/Potential state of its own -- an explicit tools.xlsx Status (today only
-    ever "Deprecated") when that cell was actually filled in, or, when it's blank, kd's own
-    inference that a parent which evolved INTO one of its children is itself proof the parent
-    is done. Either way it's the normal, healthy end state for a parent that got folded into
-    its own child (Request Triage Tool -> Template Library), not a data gap, so the node says
-    which case it is rather than leaving a reader to guess from a hollow dot. kd builds the
-    full phrase already; this chart just drops it into the hover text.
+    Delivered/In use/Potential state of its own -- its retirement tag, and who it was
+    delivered to. A hollow dot alone wouldn't say which case it is, so the node does. kd
+    builds the full phrase already; this chart just drops it into the hover text.
 
     `parent_state` (kd.load_expected_gains's "lineage_parent_state", or None) is the one case
     where an untracked parent gets a real FILL instead of staying hollow: its live Status
@@ -3341,7 +3451,7 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
 
     parents_by_id = {}   # dev ID -> [resolved parent node ids] (development/tool parents only)
     parent_info = {}     # resolved parent node id -> (display name, kind, state)
-    edge_relation = {}   # (parent node id, child dev ID) -> "evolved" / "output"
+    edge_relation = {}   # (parent node id, child dev ID) -> LINEAGE_REPLACED / LINEAGE_LED_TO
     for dev_id, row in dev_by_id.items():
         reuse_row = reuse_by_id.get(dev_id)
         if reuse_row is None:
@@ -3359,9 +3469,8 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
                 state = (parent_state or {}).get(_norm(name))
             resolved.append(node_id)
             # Relations are keyed by the same label came_from_developments carries (kpi_data
-            # builds both in one pass); an older workbook with no relations column at all
-            # falls back to "evolved", which is what every token meant before this existed.
-            edge_relation[(node_id, dev_id)] = (relations or {}).get(label, "evolved")
+            # builds both); with nothing to say the parent is retired, it led to the child.
+            edge_relation[(node_id, dev_id)] = (relations or {}).get(label, LINEAGE_LED_TO)
             parent_info.setdefault(node_id, (name, kind, state))
         parents_by_id[dev_id] = resolved
 
@@ -3392,7 +3501,7 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
 
     fig = go.Figure()
     if not all_node_ids:
-        _empty(fig, "No development has evolved into another yet.<br>"
+        _empty(fig, "No development has grown out of another yet.<br>"
                      "Add a development id (e.g. <b>SP01</b>) or a tool/Special-Project name "
                      "under another development's <b>Came from</b> column on the Reuse sheet "
                      "to populate this tree.")
@@ -3409,8 +3518,8 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             row = dev_by_id[node_id]
             kind = "Special Project" if row["Category"] == "Special Project" else "Tool / AI Skill"
             # A TRACKED node (its own row in this workbook) still draws HOLLOW when kd's
-            # "retired" column says the LIVE tracker considers it retired (Deprecated,
-            # Active=False, or evolved into something else) -- same treatment an untracked
+            # "retired" column says the LIVE tracker tags it retired (Deprecated or
+            # Evolved to other tool) -- same treatment an untracked
             # lineage parent already gets, and for the same reason: its own "state" can read
             # "In use" purely because something else named it as a parent (_decide_state's
             # is_parent rule treats spawning a successor as proof of past use, regardless of
@@ -3473,8 +3582,10 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     # same as every other theme-dependent constant in this file (e.g. output_colors) -- not a
     # dict-identity check against the caller's state_colors, which would be fragile.
     edge_colors = {
-        "evolved": _LINEAGE_EVOLVED_EDGE_COLOR_DARK if _DARK else _LINEAGE_EVOLVED_EDGE_COLOR,
-        "output": _LINEAGE_OUTPUT_EDGE_COLOR_DARK if _DARK else _LINEAGE_OUTPUT_EDGE_COLOR,
+        LINEAGE_REPLACED: _LINEAGE_REPLACED_EDGE_COLOR_DARK if _DARK
+        else _LINEAGE_REPLACED_EDGE_COLOR,
+        LINEAGE_LED_TO: _LINEAGE_LED_TO_EDGE_COLOR_DARK if _DARK
+        else _LINEAGE_LED_TO_EDGE_COLOR,
     }
     ARROW_HEAD_STANDOFF = 14    # px clear of the target marker's own radius+line (markers are
     # size=16, same clearance LABEL_XSHIFT below uses for the same reason)
@@ -3485,7 +3596,7 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     # it at the identical height. 120px comfortably clears a label wrapped at _wrap_label's
     # 16-character width in this chart's 10pt font even at its longest.
     for src, dst in edges:
-        relation = edge_relation.get((src, dst), "evolved")
+        relation = edge_relation.get((src, dst), LINEAGE_LED_TO)
         style = _LINEAGE_EDGE_STYLE[relation]
         fig.add_annotation(
             x=depth_memo[dst], y=y_pos[dst], ax=depth_memo[src], ay=y_pos[src],
@@ -3618,9 +3729,8 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     if None in states_present:
         # "Deprecated / not tracked", not just "not tracked": most hollow nodes here are a
         # parent that was retired once its child took over (that's what an evolution chain
-        # usually ENDS with), which is a result, not a missing row -- whether that retirement
-        # was ticked by hand in tools.xlsx or only inferred from the evolution itself. Hovering
-        # the node says which of the three it is (live status, inferred, or genuinely untracked).
+        # usually ENDS with), which is a result, not a missing row. Hovering the node says
+        # which it is: its retirement tag, or genuinely untracked.
         fig.add_trace(go.Scatter(
             x=[None], y=[None], mode="markers", name="Deprecated / not tracked",
             showlegend=True, legendgroup="state", legendgrouptitle_text="Fill = state",
@@ -3632,13 +3742,13 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     # actually drawn, same rule the state half of the legend follows: never advertise an
     # encoding that isn't on screen. The swatch is a short line in the edge's own colour --
     # a marker swatch would say nothing about an arrow.
-    relations_present = [r for r in ("evolved", "output")
-                         if any(edge_relation.get(e, "evolved") == r for e in edges)]
+    relations_present = [r for r in (LINEAGE_REPLACED, LINEAGE_LED_TO)
+                         if any(edge_relation.get(e, LINEAGE_LED_TO) == r for e in edges)]
     for relation in relations_present:
         style = _LINEAGE_EDGE_STYLE[relation]
         fig.add_trace(go.Scatter(
             x=[None], y=[None], mode="lines", name=style["label"], showlegend=True,
-            legendgroup="edge", legendgrouptitle_text="Arrow = how it came about",
+            legendgroup="edge", legendgrouptitle_text="Arrow: older → newer",
             line=dict(color=edge_colors[relation], width=2.5),
         ))
 

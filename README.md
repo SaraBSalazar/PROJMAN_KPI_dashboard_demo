@@ -144,19 +144,23 @@ together instead of being scattered through one flat list.
 
 - **Special Projects** — goal-rating bubble chart, per-project cards, task checklists with
   planned dates, and predicted timelines. A delivered project can be marked finished, which
-  gives its bubble a green ring and a ✓ and puts a finish date on its card.
+  gives its bubble a green ring and a ✓ and puts a finish date on its card. One that has
+  become a reusable tool can be promoted from its card: it then has a tool on the Tools page
+  too, under the same name, and the two count as one development.
 - **Tools & AI Skills** — inventory of tools and automations built, with a breakdown by
-  type, use, and project origin.
+  type, use, and project origin. A tool can also say whether internal users can get it,
+  and how.
 - **Gains & Outputs** — what those projects and tools are expected to deliver, and how much
   of it is landing already. Each one is **Delivered**, **In use & developing**, or
   **Potential** — and that is read off the live data rather than taken on trust, so marking
-  a special project finished (or a tool deprecated) moves its gains here by itself. Holds
+  a special project finished or delivered, or a tool delivered or deprecated, moves its
+  gains here by itself. Holds
   a developments × gains matrix with totals on both margins, audience and outputs, a
   value-potential table of researched market-equivalent prices, reuse drawn in both
   directions (what a development was built out of, and what benefits from it), and a lineage
-  tree of which developments grew out of which. A lineage edge also says *how* the child came
-  about: **evolved into** (the parent became it and is usually retired) or **output of** (the
-  parent produced it and carries on), drawn as two different arrows. The audience and reuse
+  tree of which developments grew out of which. A lineage arrow reads **replaced by** when
+  the older one is retired (Request Triage Tool → Template Library) and **led to** when it
+  carries on (QC Dashboard → Dataset Browser). The audience and reuse
   charts each say underneath how much of the development set they actually speak for — both
   draw a subset, since a development with no audience flag, or no reuse in either direction,
   is drawn as nothing rather than as an empty row. The charts are read-only, but what they

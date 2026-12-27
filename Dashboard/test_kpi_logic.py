@@ -2,9 +2,8 @@
 kpi_charts.py (also Streamlit-free -- it only takes already-filtered data and builds Plotly
 figures, so its own non-rendering logic, like fig_cv_skill_matrix's eras union, is just as
 testable here), plus the handful of helpers in kpi_gains_editor.py that decide WHAT an editor
-writes before any widget is involved (_parent_carryover, _save_delivered). Five exceptions
-run a page on made-up data in a sandbox: test_special_projects_page, test_tools_page,
-test_time_tracker_delete, test_planner_delete and test_pages_with_an_unreadable_store.
+writes before any widget is involved (_parent_carryover, _save_delivered). The
+exceptions are the tests that use a _Sandbox: most of them run a page on made-up data.
 
 Different job from test_dashboard.py: that one is a smoke test -- it loads the real ../Data
 and checks every page still runs, but says nothing about whether any particular number or
@@ -23,6 +22,7 @@ prints OK/FAIL, a main() that calls it, sys.exit(main()) at the bottom.
 import importlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
@@ -53,7 +53,7 @@ def check(name, got, want):
 def test_decide_state():
     results = []
 
-    # Delivered only ever comes from a Special Project's own Completed date (goals_by_name).
+    # A Special Project's own Completed date (goals_by_name) makes it Delivered.
     state = kd._decide_state("Special Project", "SP01", "In development",
                               goals_by_name={"sp01": True}, tools_by_name=None,
                               served_ids=[], is_parent=False)
@@ -191,7 +191,87 @@ def test_cv_role_trend():
         "unmatched name -> Potential",
         [(p["delivered"], p["in_use"], p["potential"]) for p in joined["portfolio"]],
         [(0, 0, 1), (1, 1, 1)]))
+    results.append(check(
+        "cv_role_trend: a time-log project name with no gains row is left out",
+        kd.cv_role_trend(metrics, gains_developments[
+            gains_developments["Project"] != "SpecialX"])["portfolio"][1]["names"],
+        ["ToolA", "ToolUnknown"]))
 
+    return results
+
+
+def test_cv_portfolio_promoted():
+    """A promoted project is one development in the CV's by-year portfolio."""
+    results = []
+    band = {"label": "b", "range_label": "r", "median_days": 1, "n": 1}
+
+    def portfolio(promoted, tools, specials, rows):
+        """tools / specials / rows are Y1 and Y2 name lists, and the gains rows' names."""
+        periods = [{"label": label, "projects_total": 1, "delivered": 1, "bands": [band],
+                    "tools": tools[i], "specials": specials[i]}
+                   for i, label in enumerate(("Y1", "Y2"))]
+        developments = pd.DataFrame({"Project": rows, "state": ["In use"] * len(rows)})
+        out = kd.cv_role_trend({"periods": periods[::-1], "promoted": promoted}, developments)
+        return [p["names"] for p in out["portfolio"]]
+
+    pair = [("Pair", "Pair")]
+    results.append(check("cv portfolio: not promoted, each listed in its own year",
+                         portfolio([], ([], ["Tool"]), (["Proj"], []), ["Proj", "Tool"]),
+                         [["Proj"], ["Tool"]]))
+    results.append(check("cv portfolio: promoted counts once, in the year the project started",
+                         portfolio(pair, ([], ["Pair"]), (["Pair"], []), ["Pair"]),
+                         [["Pair"], []]))
+    results.append(check("cv portfolio: ... even when the tool is dated earlier",
+                         portfolio(pair, (["Pair"], []), ([], ["Pair"]), ["Pair"]),
+                         [[], ["Pair"]]))
+    results.append(check("cv portfolio: promoted with no hours counts in the Built in year",
+                         portfolio(pair, ([], ["Pair"]), ([], []), ["Pair"]),
+                         [[], ["Pair"]]))
+    results.append(check("cv portfolio: promoted then renamed, the old name is not a second one",
+                         portfolio([("New", "New")], ([], ["New"]), (["Old"], []), ["New"]),
+                         [[], ["New"]]))
+    results.append(check("cv portfolio: a tool renamed by hand still counts once, under its tag",
+                         portfolio([("Gadget", "Pair")], ([], ["Gadget"]), (["Pair"], []), ["Pair"]),
+                         [["Pair"], []]))
+
+    results.append(check("cv portfolio: a deleted project's tool, renamed since, counts once, "
+                         "under the name its gains row has",
+                         portfolio([("Gadget", "Pair")], ([], ["Gadget"]), (["Pair"], []),
+                                   ["Gadget"]),
+                         [["Gadget"], []]))
+
+    tools = pd.DataFrame({"Name": ["Gadget", "Plain", "Alone"], "Built in": ["", "", ""],
+                          kd.PROMOTED_FROM_COL: ["Pair", "", ""],
+                          kd.HOURS_FROM_COL: ["", "", "Deleted"]})
+    metrics = kd.cv_role_metrics([], tools_df=tools, all_pubs=[], all_outputs={})
+    results.append(check("cv_role_metrics: lists the promoted pairs, project deleted or not",
+                         metrics["promoted"], [("Gadget", "Pair"), ("Alone", "Deleted")]))
+    return results
+
+
+def test_hours_charts_shared_time_note():
+    """Both hours charts warn when the same time is on each of them."""
+    results = []
+    cols = ["Tool/AI name", "Special project name", "Hours (exact)", "Project",
+            "Major task name (chart)"]
+
+    def subtitles(rows):
+        log = pd.DataFrame(rows, columns=cols)
+        return [fig(log).layout.title.subtitle.text
+                for fig in (kc.fig_hours_by_tool, kc.fig_hours_by_special_project)]
+
+    results.append(check("hours charts: no row tagged with both -> no note",
+                         subtitles([["T", "", 1.0, "p", ""], ["", "S", 1.0, "p", ""]]),
+                         [None, None]))
+    results.append(check(
+        "hours charts: a row tagged with both -> each names the other",
+        subtitles([["T", "S", 1.0, "p", ""]]),
+        ["Overlaps Hours by special project: don't add the two",
+         "Overlaps Hours by tool: don't add the two"]))
+    both = pd.DataFrame([["T", "S", 1.0, "p", ""]], columns=cols)
+    results.append(check("hours charts: the snapshot's tools chart names no chart it lacks",
+                         kc.fig_hours_by_tool(both, overlap_note=False).layout.title.subtitle.text,
+                         None))
     return results
 
 
@@ -974,30 +1054,20 @@ def test_split_and_format_hm():
     return results
 
 
-# --- split_lineage_relation: parsing a "Came from" cell's relation word ------------------
+# --- strip_lineage_relation: a "Came from" cell written while the relation was typed -----------
 
-def test_split_lineage_relation():
-    results = []
+def test_strip_lineage_relation():
+    return [
+        check("strip_lineage_relation: an old relation word is dropped",
+              [kd.strip_lineage_relation(t) for t in ("SP01 (output)", "SP01 (evolved)", "SP01")],
+              ["SP01", "SP01", "SP01"]),
+        # "templates" is part of the development's own NAME -- stripping it would break the
+        # name match that resolves this token to a node.
+        check("strip_lineage_relation: any other bracket stays part of the name",
+              kd.strip_lineage_relation("Snippet Library (templates)"),
+              "Snippet Library (templates)"),
+    ]
 
-    results.append(check("split_lineage_relation: explicit (output) relation",
-                          kd.split_lineage_relation("SP01 (output)"), ("SP01", "output")))
-    results.append(check("split_lineage_relation: no bracket -> defaults to evolved",
-                          kd.split_lineage_relation("SP01"), ("SP01", "evolved")))
-    # "Cookiecutter" is part of the development's own NAME, not a relation word -- stripping
-    # it would break the name match that resolves this token to a node, so it must survive
-    # completely untouched (including the brackets) rather than being parsed as a relation.
-    results.append(check(
-        "split_lineage_relation: unrecognised bracket word stays part of the name",
-        kd.split_lineage_relation("Project Starter (Cookiecutter)"),
-        ("Project Starter (Cookiecutter)", "evolved")))
-
-    return results
-
-
-# --- load_expected_gains: an "evolved" lineage parent counts as retired even with a BLANK
-# tools.xlsx Status cell -- "output" does not (the parent is still alive). Reproduced with a
-# throwaway workbook instead of ../Data since load_expected_gains reads gains.xlsx straight
-# off kd.GAINS_PATH with no DataFrame seam to inject into. -------------------------------
 
 def _write_test_gains_workbook(path, overview_rows, came_from_by_id, status_by_id=None,
                                 use_pattern_by_id=None, served_list_by_id=None,
@@ -1053,20 +1123,16 @@ def _write_test_gains_workbook(path, overview_rows, came_from_by_id, status_by_i
         notes.to_excel(writer, sheet_name="Notes", index=False)
 
 
-def test_load_expected_gains_evolved_parent_counts_as_deprecated():
-    results = []
-
+# --- load_expected_gains: growing out of something never retires it, only its tag does -------
+def test_load_expected_gains_only_a_tag_retires_a_parent():
     overview_rows = [
-        {"ID": "SP01", "Project": "Child Dev A"},   # came from an EVOLVED parent
-        {"ID": "SP02", "Project": "Child Dev B"},   # came from an OUTPUT parent
+        {"ID": "SP01", "Project": "Child Dev A"},
+        {"ID": "SP02", "Project": "Child Dev B"},
     ]
-    came_from_by_id = {
-        "SP01": "ghost-tool-evolved",              # no bracket -> defaults to evolved
-        "SP02": "ghost-tool-output (output)",
-    }
+    came_from_by_id = {"SP01": "ghost-tool-retired", "SP02": "ghost-tool-live (evolved)"}
     tools_df = pd.DataFrame({
-        "Name": ["ghost-tool-evolved", "ghost-tool-output"],
-        "Status": ["", ""],   # neither has ever been ticked Deprecated by hand
+        "Name": ["ghost-tool-retired", "ghost-tool-live"],
+        "Status": ["Deprecated", ""],
     })
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -1079,36 +1145,22 @@ def test_load_expected_gains_evolved_parent_counts_as_deprecated():
         finally:
             kd.GAINS_PATH = old_path
 
-    # Evolved-from, blank Status: never flagged as "missing a gains row" -- the evolution
-    # itself is the retirement.
-    results.append(check(
-        "load_expected_gains: blank-Status EVOLVED-from parent is not unmatched",
-        "ghost-tool-evolved" in result["unmatched_tools"], False))
-    # ... and gets an inferred lineage_parent_status entry, since nobody ticked one by hand.
-    results.append(check(
-        "load_expected_gains: blank-Status EVOLVED-from parent gets an inferred status",
-        result["lineage_parent_status"].get("ghost-tool-evolved"),
-        "Evolved into Child Dev A -- treated as retired"))
-
-    # Output-from, blank Status: the parent is still alive by definition (it just produced
-    # something) -- blank Status still means "needs a gains row", same as any other live tool.
-    results.append(check(
-        "load_expected_gains: blank-Status OUTPUT-from parent is still unmatched",
-        "ghost-tool-output" in result["unmatched_tools"], True))
-    results.append(check(
-        "load_expected_gains: blank-Status OUTPUT-from parent gets no inferred status",
-        "ghost-tool-output" in result["lineage_parent_status"], False))
-
-    return results
+    return [
+        check("load_expected_gains: a retired parent was replaced, a live one led to its child",
+              list(result["reuse"]["came_from_relations"]),
+              [{"ghost-tool-retired": "replaced"}, {"ghost-tool-live": "led to"}]),
+        check("load_expected_gains: the live parent still needs its own gains row",
+              result["unmatched_tools"], ["ghost-tool-live"]),
+        check("load_expected_gains: ...and is not described as retired",
+              "ghost-tool-live" in result["lineage_parent_status"], False),
+    ]
 
 
 # --- load_expected_gains: the independent Delivered flag (handed off externally) is
-# independent of the retirement tag -- a lineage parent can be BOTH evolved-into-a-child (still
-# inferred as retired) AND delivered to someone outside this workflow at the same time -- the
-# same shape as Request Triage Tool (believed to have evolved into Template Library, and
-# separately delivered to its own external recipient). Also covers Special Projects' own Status
-# column now getting the same explicit-retirement-tag treatment tools.xlsx's always has, and
-# the NEW "Evolved to other tool" tag read directly (not just inferred from lineage). ---------
+# independent of the retirement tag -- a lineage parent can have a child AND have been delivered
+# to someone outside this workflow without either one retiring it. Also covers Special
+# Projects' own Status column getting the same retirement-tag treatment as tools.xlsx's, and
+# the "Evolved to other tool" tag. ----------------------------------------------------------
 
 def test_load_expected_gains_delivered_is_independent_of_retirement():
     results = []
@@ -1146,20 +1198,15 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
         finally:
             kd.GAINS_PATH = old_path
 
-    # The evolved-into inference survives even though the tool's own Delivered flag is True,
-    # with Status left blank -- Delivered never counts as a retirement reason -- and the
-    # independent "Delivered to" fact is appended onto it rather than replacing it.
+    # Delivered never counts as a retirement reason: with no tag, only the "Delivered to" fact
+    # is said, and the tool still needs a gains row.
     results.append(check(
-        "load_expected_gains: Delivered tool that also evolved keeps the evolved inference",
+        "load_expected_gains: a Delivered parent with no tag only says who it went to",
         result["lineage_parent_status"].get("ghost-tool-evolved-delivered"),
-        "Evolved into Child Dev A -- treated as retired · Delivered to Intake Team -- Example Contact"))
-
-    # And it's exempt from unmatched_tools despite its Delivered flag -- having evolved into
-    # something else is enough on its own; there's nothing left to track going forward
-    # regardless of what else is independently true about the tool.
+        "Delivered to Intake Team -- Example Contact"))
     results.append(check(
-        "load_expected_gains: Delivered tool that also evolved is exempt from unmatched_tools",
-        "ghost-tool-evolved-delivered" in result["unmatched_tools"], False))
+        "load_expected_gains: ...and is still missing its gains row",
+        "ghost-tool-evolved-delivered" in result["unmatched_tools"], True))
 
     # A Special Project's own explicit Deprecated gets the same lineage_parent_status
     # treatment a Tool's always has, and the same unmatched_projects exemption.
@@ -1171,10 +1218,8 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
         "load_expected_gains: explicit Deprecated Special Project is exempt from unmatched_projects",
         "ghost-sp-deprecated" in result["unmatched_projects"], False))
 
-    # A tool tagged "Evolved to other tool" directly (the new retirement tag) reads just like
-    # an explicit Deprecated -- its own text, and the same unmatched_tools exemption -- with no
-    # need for the lineage-inference fallback at all (that fallback is only for a parent
-    # nobody tagged by hand).
+    # A tool tagged "Evolved to other tool" reads just like an explicit Deprecated -- its own
+    # text, and the same unmatched_tools exemption.
     results.append(check(
         "load_expected_gains: explicit Evolved-to-other-tool tag gets its own lineage_parent_status",
         result["lineage_parent_status"].get("ghost-tool-tagged-evolved"),
@@ -1185,8 +1230,8 @@ def test_load_expected_gains_delivered_is_independent_of_retirement():
 
     # "lineage_parent_state" is what lets the lineage chart FILL an untracked node instead of
     # leaving it hollow -- only ever when the independent Delivered flag is True (a plain-enough
-    # fact to trust with no reuse computation at all). A retirement tag is NOT in here -- that
-    # stays hollow, same as always, so it must NOT appear in this dict.
+    # fact to trust with no reuse computation at all). A retirement tag stays hollow, same as
+    # always, so it must NOT appear in this dict.
     results.append(check(
         "load_expected_gains: Delivered tool gets a lineage_parent_state of Delivered",
         result["lineage_parent_state"].get("ghost-tool-evolved-delivered"), "Delivered"))
@@ -1330,6 +1375,39 @@ def test_load_tools_and_goals_never_return_float64_status_columns():
                 f"load_goals: all-blank {col!r} column is never float64",
                 goals_df[col].dtype == object, True))
 
+    return results
+
+
+# --- load_tools: "Available internally" / "How to get it" ---------------------------------
+
+def test_load_tools_available_internally():
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        old_tools_path, kd.TOOLS_PATH = kd.TOOLS_PATH, Path(tmp) / "tools_test.xlsx"
+        try:
+            pd.DataFrame({"Name": ["ToolA", "ToolB"]}).to_excel(kd.TOOLS_PATH, index=False)
+            df = kd.load_tools()
+            results.append(check(
+                "load_tools: a sheet without the availability columns defaults to not available",
+                (list(df["Available internally"]), df["Available internally"].dtype == bool,
+                 list(df["How to get it"]), df["How to get it"].dtype == object),
+                ([False, False], True, ["", ""], True)))
+            df.loc[0, "Available internally"] = True
+            df.loc[0, "How to get it"] = "shared folder"
+            df.loc[1, "How to get it"] = "planned: repo"
+            kd.save_tools(df)
+            df = kd.load_tools()
+            results.append(check(
+                "save_tools: availability round-trips, and the text is kept when unticked",
+                (list(df["Available internally"]), list(df["How to get it"])),
+                ([True, False], ["shared folder", "planned: repo"])))
+            df["How to get it"] = ""
+            kd.save_tools(df)
+            results.append(check(
+                "load_tools: an all-blank 'How to get it' column is never float64",
+                kd.load_tools()["How to get it"].dtype == object, True))
+        finally:
+            kd.TOOLS_PATH = old_tools_path
     return results
 
 
@@ -4644,7 +4722,7 @@ def test_timed_item_starts_here_agrees_with_the_grid():
 
 # --- Special Projects data layer: task store, ratings sheet, and their charts -------------
 # Everything that reads or writes a file runs inside a _Sandbox, so no path constant is patched
-# by hand. Entering one purges kpi_* from sys.modules, so these run LAST in main().
+# by hand. Entering one purges the app's modules from sys.modules, so these run LAST in main().
 
 class _Sandbox:
     """A temporary copy of Dashboard/ next to an EMPTY Data/, deleted on exit.
@@ -4668,7 +4746,7 @@ class _Sandbox:
 
     @staticmethod
     def _purge():
-        for name in [n for n in sys.modules if n.startswith("kpi_")]:
+        for name in [n for n in sys.modules if n.startswith(("kpi_", "export_snapshot"))]:
             del sys.modules[name]
 
     def imports(self, *names):
@@ -5265,10 +5343,9 @@ def test_tools_page():
 
         g.rename_development = locked
         at = rename_alpha("Alpha 2")
-        advice = " ".join(w.value for w in at.warning)
-        results.append(check("Tools page: a rename gains.xlsx missed says how to fix it",
-                              (stored(), "by hand in the Project column of its Overview sheet" in advice),
-                              ((["Alpha 2", "Beta"], ["Alpha", "Beta"]), True)))
+        results.append(check("Tools page: a rename gains.xlsx blocks saves nothing and says so",
+                              (stored(), any("nothing was changed" in e.value for e in at.error)),
+                              ((["Alpha", "Beta"], ["Alpha", "Beta"]), True)))
         g.rename_development = real
         k.save_tools(tools)
         rename_alpha("ALPHA")
@@ -5309,6 +5386,33 @@ def test_tools_page():
         results.append(check("Tools page: no hand-off line on a tool that isn't Delivered",
                               any("Lab Y" in c.value for c in at.caption), False))
 
+        def card_bit(at):
+            return [c.value for c in at.caption if "Available to internal users" in c.value]
+
+        k.save_tools(tools)
+        at = open_alpha()
+        widget(at, "text_input", "thow_").set_value("shared folder")
+        save_card(at)
+        at.run()
+        unticked = (cell("How to get it"), card_bit(at))
+        widget(at, "checkbox", "tavail_").check()
+        save_card(at)
+        at.run()
+        results.append(check("Tools page: the availability line shows only once ticked",
+                              (unticked, bool(cell("Available internally")), card_bit(at)),
+                              (("shared folder", []), True,
+                               ["🔑 Available to internal users — shared folder"])))
+
+        es = sb.imports("export_snapshot")
+        row = k.load_tools().iloc[0]
+        off = row.copy()
+        off["Available internally"] = False
+        results.append(check("snapshot: the tool card carries the availability line only when ticked",
+                              ("🔑 Available to internal users — shared folder" in es.tool_card(row),
+                               "Available to internal users" in es.tool_card(off)),
+                              (True, False)))
+        change("Description", "changed elsewhere")
+
         real, g.grid_has_unsaved_edits = g.grid_has_unsaved_edits, lambda _: True
         try:
             at = open_alpha()
@@ -5341,6 +5445,454 @@ def test_tools_page():
                               "not told to hold it back",
                               (any("empty name" in e.value for e in at.error), len(k.load_tools()),
                                bool(config["Name"].get("required"))), (True, 2, False)))
+    return results
+
+
+def test_promote_project_to_tool():
+    """The promotion form, renames from all four places with each file locked in turn, and
+    deleting a promoted project, run through AppTest on made-up data in a sandbox."""
+    results = []
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        _write_empty_timelog(k)
+        files = [k.GOALS_PATH, k.TOOLS_PATH, k.GAINS_PATH, k.TASKS_PATH]
+
+        def reset():
+            k.save_goals(pd.DataFrame([
+                _rating_row("Alpha", Description="does a; does b", Limitations="slow",
+                            Status="Deprecated", Active=False, Delivered=True,
+                            **{"Future gain": "faster", "Delivered to": "Lab X",
+                               "Why deprecated": "old"}),
+                _rating_row("Beta"), _rating_row("Gamma")]))
+            k.save_tools(pd.DataFrame([_tool_row(
+                k, "Solo", **{"Type of tool": "Tool", "Built in": "2026/2027", "Use": "User"})]))
+            _write_test_gains_workbook(k.GAINS_PATH, [
+                {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Beta"},
+                {"ID": "T01", "Project": "Solo"}], {})
+            k.write_json_store(k.TASKS_PATH, {"Alpha": [_task("alpha task")],
+                                              "Beta": [_task("beta task")]})
+
+        def on_disk():
+            return [p.read_bytes() for p in files]
+
+        def state():
+            """(projects, [(tool, tag)], gains rows, checklists) as the files have them."""
+            tools = k.load_tools()
+            return (list(k.load_goals()["Project"]),
+                    list(zip(tools["Name"], tools[k.PROMOTED_FROM_COL])),
+                    list(k.load_gains_sheets()["Overview"]["Project"]),
+                    sorted(k.load_project_tasks()))
+
+        def developments():
+            data = k.load_expected_gains(k.load_goals(), k.load_tools(), {})
+            return (data["developments"],
+                    (data["unmatched_tools"], data["rowless_tools"]))
+
+        @contextmanager
+        def locked(path):
+            os.chmod(path, stat.S_IREAD)
+            try:
+                yield
+            finally:
+                os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+
+        def page(name, **session):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / name), default_timeout=60)
+            for key, value in session.items():
+                at.session_state[key] = value
+            return at.run()
+
+        def press(at, label):
+            return next(b for b in at.button if b.label == label).click().run()
+
+        def said(at, text):
+            return any(text in e.value for e in at.error)
+
+        def project_card(name):
+            at = page("2_Special_Projects.py", selected_project_name=name)
+            return at.toggle(key=f"edit_goal_toggle_{name}").set_value(True).run()
+
+        def tool_card_of(name):
+            at = page("3_Tools.py", tools_selected=name)
+            next(t for t in at.toggle if (t.key or "").startswith("edit_tool_toggle_")).set_value(True)
+            return at.run()
+
+        def grid(name, toggle, save, edited=None, deleted=()):
+            """What the grid returns, and leaves in session_state, after those edits."""
+            real, edited = st.data_editor, edited or {}
+
+            def typed(df, **kwargs):
+                out = df.copy()
+                for pos, changes in edited.items():
+                    for col, value in changes.items():
+                        out.loc[pos, col] = value
+                st.session_state[kwargs["key"]] = {
+                    "edited_rows": edited, "added_rows": [], "deleted_rows": list(deleted)}
+                return out.drop(index=list(deleted), errors="ignore")  # drawn again after the save
+
+            st.data_editor = typed
+            try:
+                return press(page(name, **{toggle: True}), save)
+            finally:
+                st.data_editor = real
+
+        def project_grid(**edits):
+            return grid("2_Special_Projects.py", "show_ratings_table",
+                        "💾 Save changes to Special_Projects_Ratings.xlsx", **edits)
+
+        def tool_grid(**edits):
+            return grid("3_Tools.py", "show_tools_table", "💾 Save changes to tools.xlsx", **edits)
+
+        def promote(name, fill=("Tool", "2026/2027", "User"), prefilled=False, **optional):
+            """Unless `prefilled`, the tool is left undelivered whatever its project says."""
+            if not prefilled:
+                optional = {"delivered": False, "delto": "", **optional}
+            at = project_card(name)
+            at.checkbox(key=f"gpromote_{name}").check().run()
+            for col, value in zip(("Type of tool", "Built in", "Use"), fill):
+                if value:
+                    at.selectbox(key=f"gpromote_{col}_{name}").set_value(value)
+            for key, value in optional.items():
+                kind = at.checkbox if isinstance(value, bool) else at.text_input
+                kind(key=f"gpromote_{key}_{name}").set_value(value)
+            return press(at, "Create the tool")
+
+        # --- The form -----------------------------------------------------------------------
+        reset()
+        untouched = on_disk()
+        at = project_card("Alpha")
+        at.checkbox(key="gpromote_Alpha").check().run()
+        results.append(check(
+            "promotion: ticking alone saves nothing; the form starts empty but for Delivered, as on "
+            "the project, and Active",
+            (len(at.exception), on_disk() == untouched,
+             [at.selectbox(key=f"gpromote_{c}_Alpha").value
+              for c in ("Type of tool", "Built in", "Use")],
+             [at.checkbox(key=f"gpromote_{c}_Alpha").value
+              for c in ("delivered", "active", "avail")],
+             at.text_input(key="gpromote_delto_Alpha").value),
+            (0, True, [None, None, None], [True, True, False], "Lab X")))
+        at = promote("Alpha", fill=("Tool", "", "User"))
+        results.append(check("promotion: a missing required field saves nothing",
+                              (said(at, "fill in Built in."), on_disk() == untouched), (True, True)))
+
+        ratings = k.GOALS_PATH.read_bytes()
+        gains = k.GAINS_PATH.read_bytes()
+        at = promote("Alpha", prefilled=True)
+        blank = dict.fromkeys(k.TOOLS_COLS, "")
+        results.append(check(
+            "promotion, minimum: only the descriptive text is copied from the project",
+            (len(at.exception), k.load_tools().iloc[-1].to_dict()),
+            (0, {**blank, "Name": "Alpha", "Description": "does a; does b", "Limitations": "slow",
+                 "Future gain": "faster", "Type of tool": "Tool", "Built in": "2026/2027",
+                 "Use": "User", "Delivered": True, "Delivered to": "Lab X", "Active": True,
+                 "Available internally": False, k.PROMOTED_FROM_COL: "Alpha"})))
+        results.append(check(
+            "promotion: the ratings sheet stays byte-identical, and a gains row that exists is "
+            "left alone", (k.GOALS_PATH.read_bytes() == ratings, k.GAINS_PATH.read_bytes() == gains),
+            (True, True)))
+        box = at.checkbox(key="gpromoted_Alpha")
+        results.append(check("promotion: the box then shows ticked and can't be unticked",
+                              (box.value, box.disabled, "retire it" in box.help), (True, True, True)))
+        results.append(check("promotion: the project card says it is also a tool",
+                              any("Also a tool" in c.value for c in at.caption), True))
+        rows, missing = developments()
+        results.append(check("promotion: still one development for the pair",
+                              (int((rows["Project"] == "Alpha").sum()), missing), (1, ([], []))))
+
+        at = promote("Gamma", fill=("Tool", "2026/2027", "User"), delivered=True, delto="Lab G",
+                     active=False, avail=True, how="shared folder")
+        tool = k.load_tools().iloc[-1]
+        overview = k.load_gains_sheets()["Overview"]
+        results.append(check(
+            "promotion, every field: saved as typed, and a project with no gains row gets one",
+            (len(at.exception),
+             [tool[c] for c in ("Delivered", "Delivered to", "Active", "Available internally",
+                                "How to get it")],
+             overview.loc[overview["Project"] == "Gamma", ["ID", "Category"]].values.tolist(),
+             k.GOALS_PATH.read_bytes() == ratings),
+            (0, [True, "Lab G", False, True, "shared folder"], [["SP03", "Special Project"]], True)))
+
+        at = page("3_Tools.py", tools_selected="Alpha")
+        results.append(check("Tools card: the same name is left out of \"From special project\"",
+                              [c.value for c in at.caption if "From special project" in c.value],
+                              ["📦 Delivered to Lab X · From special project"]))
+        es = sb.imports("export_snapshot")
+        row = k.load_tools().set_index("Name", drop=False).loc["Alpha"]
+        drifted = row.copy()
+        drifted["Name"] = "Drifted"
+        solo = k.load_tools().iloc[0]
+        results.append(check(
+            "snapshot: the tool card carries the tag, with the project's name only if it differs",
+            ("From special project<" in es.tool_card(row),
+             "From special project Alpha<" in es.tool_card(drifted),
+             "From special project" in es.tool_card(solo)), (True, True, False)))
+        results.append(check("snapshot: both promoted project cards say so, the other doesn't",
+                              es.special_panel().count("Also a tool"),
+                              # "All projects" plus each project's own view
+                              4))
+
+        for label, setup, said_so in (
+                ("a tool already has the name",
+                 lambda: k.save_tools(pd.concat([k.load_tools(), pd.DataFrame([_tool_row(k, "beta")])])),
+                 "already has a tool"),
+                ("a promoted tool's project is missing and this one has no gains row",
+                 lambda: k.save_tools(pd.concat([k.load_tools(),
+                                                 pd.DataFrame([_tool_row(k, "Old", "Old")])])),
+                 "Fix the link")):
+            reset()
+            setup()
+            name = "Beta" if "name" in label else "Gamma"
+            at = project_card(name)
+            at.checkbox(key=f"gpromote_{name}").check().run()
+            results.append(check(f"promotion: refused when {label}",
+                                  ([b for b in at.button if b.label == "Create the tool"],
+                                   any(said_so in w.value for w in at.warning)), ([], True)))
+
+        for path in (k.TOOLS_PATH, k.GAINS_PATH):
+            reset()
+            untouched = on_disk()
+            with locked(path):
+                # Gamma has no gains row, so the save writes both files.
+                at = promote("Gamma")
+                got = (len(at.exception), said(at, path.name), on_disk() == untouched)
+            results.append(check(f"promotion: nothing saved while {path.name} is locked", got,
+                                  (0, True, True)))
+
+        # --- Renames ------------------------------------------------------------------------
+        def card_rename(card, label, save):
+            def rename(old, new):
+                at = card(old)
+                next(w for w in at.text_input if w.label == label).set_value(new)
+                return press(at, save)
+            return rename
+
+        places = (
+            ("project card", card_rename(project_card, "Project name", "💾 Save project")),
+            ("tool card", card_rename(tool_card_of, "Name", "💾 Save tool")),
+            ("ratings table", lambda old, new: project_grid(edited={0: {"Project": new}})),
+            ("tools table", lambda old, new: tool_grid(edited={1: {"Name": new}})))
+        for where, rename in places:
+            reset()
+            promote("Alpha")
+            paired = state()
+            for path in files:
+                untouched = on_disk()
+                with locked(path):
+                    at = rename("Alpha", "Delta")
+                    got = (len(at.exception), said(at, path.name), on_disk() == untouched)
+                results.append(check(f"rename on the {where}: nothing changes while {path.name} "
+                                      "is locked, and it is named", got, (0, True, True)))
+            at = rename("Alpha", "Delta")
+            results.append(check(
+                f"rename on the {where}: project, tool, tag, gains row and checklist all follow",
+                (len(at.exception), len(at.error), paired, state()),
+                (0, 0,
+                 (["Alpha", "Beta", "Gamma"], [("Solo", ""), ("Alpha", "Alpha")],
+                  ["Alpha", "Beta", "Solo"], ["Alpha", "Beta"]),
+                 (["Delta", "Beta", "Gamma"], [("Solo", ""), ("Delta", "Delta")],
+                  ["Delta", "Beta", "Solo"], ["Beta", "Delta"]))))
+
+        for where, kwargs, key, new in (
+                ("project card", {"selected_project_name": "Alpha", "tools_selected": "Alpha"},
+                 "tools_selected", "Delta"),
+                ("tool card", {"selected_project_name": "Alpha", "tools_selected": "Alpha"},
+                 "selected_project_name", "Delta")):
+            reset()
+            promote("Alpha")
+            if where == "project card":
+                at = page("2_Special_Projects.py", **kwargs)
+                at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+                next(w for w in at.text_input if w.label == "Project name").set_value(new)
+                at = press(at, "💾 Save project")
+                pending = at.session_state["_renamed_tool"]
+            else:
+                at = page("3_Tools.py", **kwargs)
+                next(t for t in at.toggle
+                     if (t.key or "").startswith("edit_tool_toggle_")).set_value(True)
+                at.run()
+                next(w for w in at.text_input if w.label == "Name").set_value(new)
+                at = press(at, "💾 Save tool")
+                pending = at.session_state["_renamed_to"]
+            results.append(check(f"rename on the {where}: the other page's selected card follows",
+                                  pending, new))
+
+        for where, rename, expected in (
+                ("an ordinary tool", lambda: tool_grid(edited={0: {"Name": "Solo 2"}}),
+                 (["Alpha", "Beta", "Gamma"], [("Solo 2", "")], ["Alpha", "Beta", "Solo 2"],
+                  ["Alpha", "Beta"])),
+                ("an ordinary project", lambda: project_grid(edited={1: {"Project": "Beta 2"}}),
+                 (["Alpha", "Beta 2", "Gamma"], [("Solo", "")], ["Alpha", "Beta 2", "Solo"],
+                  ["Alpha", "Beta 2"]))):
+            reset()
+            rename()
+            results.append(check(f"rename: {where} takes its gains row and checklist along",
+                                  state(), expected))
+        reset()
+        k.GAINS_PATH.unlink()
+        at = places[0][1]("Beta", "Beta 2")
+        results.append(check("rename: still works with no gains.xlsx, and doesn't create one",
+                              (len(at.exception), list(k.load_goals()["Project"])[1],
+                               sorted(k.load_project_tasks()), k.GAINS_PATH.exists()),
+                              (0, "Beta 2", ["Alpha", "Beta 2"], False)))
+
+        reset()
+        promote("Alpha")
+        untouched = on_disk()
+        import ctypes
+        for path, save in (
+                (k.TOOLS_PATH, lambda: g.save_project_sheet(
+                    k.load_goals()[k.GOALS_EDIT_COLS], [("Alpha", "Delta")])),
+                (k.GAINS_PATH, lambda: g.save_project_sheet(
+                    k.load_goals()[k.GOALS_EDIT_COLS], [("Alpha", "Delta")]))):
+            create = ctypes.windll.kernel32.CreateFileW
+            create.restype = ctypes.c_void_p
+            handle = create(str(path), 0x80000000, 0, None, 3, 0, None)  # no sharing at all
+            try:
+                save()
+                got = None
+            except PermissionError as exc:
+                got = [p.name for p in getattr(exc, "files", [])]
+            finally:
+                ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+            results.append(check(f"a rename with {path.name} unreadable raises FilesLockedError "
+                                  "naming it, and writes nothing", (got, on_disk() == untouched),
+                                  ([path.name], True)))
+
+        # --- Deleting a promoted project ----------------------------------------------------
+        for path in (k.GOALS_PATH, k.TOOLS_PATH, k.GAINS_PATH):
+            reset()
+            promote("Alpha")
+            untouched = on_disk()
+            with locked(path):
+                at = project_grid(deleted=[0])
+                got = (len(at.exception), said(at, path.name), on_disk() == untouched)
+            results.append(check(f"delete: nothing changes while {path.name} is locked", got,
+                                  (0, True, True)))
+
+        for tool_name in ("Alpha", "Drifted"):
+            reset()
+            promote("Alpha")
+            tools = k.load_tools()
+            tools.loc[1, "Name"] = tool_name
+            k.save_tools(tools)
+            before, _ = developments()
+            at = project_grid(deleted=[0])
+            after, missing = developments()
+            overview = k.load_gains_sheets()["Overview"]
+            results.append(check(
+                f"delete a promoted project (tool \"{tool_name}\"): the tool carries on alone, "
+                "with the same gains ID, now a Tools row",
+                (len(at.exception), len(at.error), state()[:3],
+                 overview.loc[overview["ID"] == "SP01", "Category"].tolist()),
+                (0, 0, (["Beta", "Gamma"], [("Solo", ""), (tool_name, "")],
+                        [tool_name, "Beta", "Solo"]), ["Tools"])))
+            mine = after[after["ID"] == "SP01"]
+            results.append(check(
+                f"delete (tool \"{tool_name}\"): the development stays live and is counted once",
+                (len(before), len(after), mine["state"].tolist(), mine["retired"].tolist(),
+                 missing),
+                (3, 3, ["Delivered"], [False], ([], []))))
+            tool = k.load_tools().iloc[1]
+            results.append(check(
+                f"delete (tool \"{tool_name}\"): the project's Delivered tick passes to the tool",
+                (bool(tool["Delivered"]), tool["Delivered to"]), (True, "Lab X")))
+        reset()
+        promote("Alpha", delto="Lab Y")
+        promote("Beta")
+        project_grid(deleted=[0, 1])
+        results.append(check(
+            "delete: the tool keeps its own recipient, and an unticked project passes nothing",
+            list(zip(k.load_tools()["Delivered"], k.load_tools()["Delivered to"])),
+            [(False, ""), (True, "Lab Y"), (False, "")]))
+
+        # A project removed by hand in Excel, put right the way Data Health says.
+        for tool_name in ("Beta", "Drifted"):
+            reset()
+            promote("Beta")
+            tools, ratings = k.load_tools(), k.load_goals()[k.GOALS_EDIT_COLS]
+            tools.loc[1, "Name"] = tool_name
+            k.save_tools(tools)
+            k.save_goals(ratings.drop(index=1))
+            refusal = k.shared_name_problem(projects=[("Beta", "")])
+            k.save_goals(ratings)
+            row_id = g.add_development("Beta", "Special Project", "", "", "")
+            g.save_project_sheet(ratings.drop(index=1), deleted=["Beta"])
+            rows, missing = developments()
+            mine = rows[rows["ID"] == "SP02"]
+            results.append(check(
+                f"a project gone by hand (tool \"{tool_name}\"): added again, then deleted, the "
+                "tool carries on alone and is still in use",
+                (refusal, row_id, len(rows), mine["Project"].tolist(), mine["Category"].tolist(),
+                 mine["state"].tolist(), missing,
+                 k.broken_promotions(k.load_tools(), k.load_goals())),
+                (None, "SP02", 3, [tool_name], ["Tools"], ["In use"], ([], []), ([], []))))
+        # ... and its hours, in the CV and on the tools chart.
+        import kpi_charts as kc
+        log = pd.DataFrame([["", "Alpha", 3.0, "p", "code", pd.Timestamp("2026-11-02")]],
+                           columns=["Tool/AI name", "Special project name", "Hours (exact)",
+                                    "Project", "Major task name (chart)", "_week_sort"])
+        period = {"label": "Y", "start": pd.Timestamp("2026-10-01"),
+                  "end": pd.Timestamp("2027-10-01")}
+
+        def counted():
+            tools, (rows, _) = k.load_tools(), developments()
+            trend = k.cv_role_trend(
+                {"periods": [{"label": "Y", "projects_total": 0, "delivered": 0, "bands": [],
+                              "tools": k.tools_built_by_period(tools).get("2026–2027", []),
+                              "specials": k.specials_started_by_period(log, [period])["Y"]}],
+                 "promoted": k.promoted_pairs(tools)}, rows)
+            fig = kc.fig_hours_by_tool(log, promoted=k.promoted_pairs(tools))
+            return (sorted(trend["portfolio"][0]["names"]),
+                    {x: float(y) for t in fig.data for x, y in zip(t.x, t.y) if y})
+
+        reset()
+        promote("Alpha")
+        paired = counted()
+        project_grid(deleted=[0])
+        alone = counted()
+        at = tool_card_of("Alpha")
+        next(w for w in at.text_input if w.label == "Name").set_value("Delta")
+        press(at, "💾 Save tool")
+        results.append(check(
+            "delete: the CV still counts the pair once and the tool keeps the project's hours, "
+            "also once the tool is renamed", (paired, alone, counted()),
+            ((["Alpha", "Solo"], {"Alpha": 3.0}), (["Alpha", "Solo"], {"Alpha": 3.0}),
+             (["Delta", "Solo"], {"Delta": 3.0}))))
+        at = tool_grid(deleted=[1])
+        results.append(check("delete a tool: once its project is gone it can go too",
+                              (len(at.error), list(k.load_tools()["Name"])), (0, ["Solo"])))
+
+        # --- Deleting a promoted tool ---------------------------------------------------------
+        reset()
+        promote("Alpha")
+        untouched = on_disk()
+        at = tool_grid(deleted=[1])
+        results.append(check("delete a promoted tool: refused while its project is listed",
+                              (len(at.exception), said(at, "retire a tool"),
+                               on_disk() == untouched), (0, True, True)))
+        at = tool_grid(deleted=[0])
+        results.append(check("delete an ordinary tool: still works",
+                              (len(at.error), list(k.load_tools()["Name"])), (0, ["Alpha"])))
+        twice = pd.concat([k.load_tools()] * 2, ignore_index=True)
+        results.append(check("delete a promoted tool: an extra row for the project can go, both can't",
+                              (k.tool_deletion_problem(twice, [0]),
+                               bool(k.tool_deletion_problem(twice, [0, 1]))), (None, True)))
+        real_load, k.load_goals = k.load_goals, lambda: (_ for _ in ()).throw(PermissionError("x"))
+        try:
+            problem = k.tool_deletion_problem(k.load_tools(), [0])
+        finally:
+            k.load_goals = real_load
+        results.append(check("delete a promoted tool: refused while the ratings sheet can't be read",
+                              k.GOALS_PATH.name in (problem or ""), True))
+
+        results.append(check("delete: the notice says the tool carries on",
+                              any("carries on by itself" in w.value
+                                  for w in page("2_Special_Projects.py",
+                                                goals_deleted_warning=(["Alpha"], [("Alpha", "Alpha")])).warning),
+                              True))
     return results
 
 
@@ -6579,11 +7131,11 @@ def test_special_projects_page():
 
         g.rename_development = locked
         at = rename(page().run(), "Alpha 2")
-        advice = " ".join(w.value for w in at.warning)
-        results.append(check("Special Projects page: a rename gains.xlsx missed says how to fix it",
+        results.append(check("Special Projects page: a rename gains.xlsx blocks saves nothing and "
+                              "says so",
                               ("Alpha 2" in list(k.load_goals()["Project"]),
-                               "by hand in the Project column of its Overview sheet" in advice),
-                              (True, True)))
+                               any("nothing was changed" in e.value for e in at.error)),
+                              (False, True)))
     return results
 
 
@@ -7067,7 +7619,7 @@ def test_fig_tools_counts_and_special_project_hours():
                                            "Project": ["a", "b", "c", "S"],
                                            "Category": ["Tools"] * 3 + ["Special Project"]}),
              "reuse": pd.DataFrame({"ID": ["T2", "T3", "SP1"], "came_from_relations": [
-                 {"T1": "evolved"}, {"b": "evolved"}, {"b": "evolved"}]})}
+                 {"T1": "replaced"}, {"b": "replaced"}, {"b": "replaced"}]})}
     lineage = kd.retired_tool_lineage(tools, gains)
     results.append(check(
         "retired_tool_lineage: follows a retired successor on to an active tool and a project",
@@ -7106,10 +7658,990 @@ def test_place_bubble_labels_returns_one_candidate_per_point():
     return results
 
 
+def _tool_row(k, name, source="", **fields):
+    return {**dict.fromkeys(k.TOOLS_COLS, ""), "Name": name, "Delivered": False, "Active": True,
+            "Available internally": False, k.PROMOTED_FROM_COL: source, **fields}
+
+
+def test_promotion_link():
+    """A tool tagged with the Special Project it came from shares that project's gains row,
+    whatever the two are called."""
+    results = []
+    with _Sandbox() as sb:
+        k, g = sb.imports("kpi_data", "kpi_gains_editor")
+        # The demo ships with no aliases of its own.
+        k.NAME_ALIASES["snippet library (templates)"] = "snippet libary"
+        k._NAME_ALIASES_REV["snippet libary"] = "snippet library (templates)"
+        pd.DataFrame([{"Name": "Old sheet"}]).to_excel(k.TOOLS_PATH, index=False)
+        old = k.load_tools()[k.PROMOTED_FROM_COL]
+        results.append(check("load_tools: a sheet without the tag column gets it, blank text",
+                              (list(old), old.dtype == object), ([""], True)))
+
+        def goals(*names, **fields):
+            k.save_goals(pd.DataFrame([_rating_row(n, **fields.get(n, {})) for n in names]))
+            return k.load_goals()
+
+        def tools(*rows):
+            k.save_tools(pd.DataFrame([_tool_row(k, *row) for row in rows]))
+            return k.load_tools()
+
+        _write_test_gains_workbook(k.GAINS_PATH, [
+            {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Beta"}], {})
+
+        def seen(data):
+            dev = data["developments"]
+            return (list(zip(dev["Project"], dev["state"], dev["retired"])),
+                    data["rowless_tools"], data["unmatched_tools"],
+                    data["rowless_projects"], data["unmatched_projects"])
+
+        sheet = goals("Alpha", "Beta")
+        linked = seen(k.load_expected_gains(sheet, tools(("Alpha", "Alpha"))))
+        renamed = tools(("Alpha tool", "Alpha"))
+        results.append(check("load_expected_gains: a promoted tool renamed by hand is still one "
+                              "development", seen(k.load_expected_gains(sheet, renamed)), linked))
+        results.append(check("load_expected_gains: the caller's tools frame is left alone",
+                              list(renamed["Name"]), ["Alpha tool"]))
+        results.append(check("load_expected_gains: without the tag the same rename is a missing "
+                              "row", k.load_expected_gains(sheet, tools(("Alpha tool",)))
+                              ["unmatched_tools"], ["Alpha tool"]))
+
+        sheet = goals("Alpha", "Beta", "Gamma")
+        data = k.load_expected_gains(sheet, tools(("Gamma tool", "Gamma"), ("Solo",)))
+        results.append(check("load_expected_gains: a promoted project with no row is listed once, "
+                              "as the project, and its tool gets no row of its own",
+                              seen(data)[1:], (["Solo"], ["Solo"], ["Gamma"], ["Gamma"])))
+        sheet = goals("Alpha", "Beta", "Gamma", Gamma={"Status": "Deprecated"})
+        data = k.load_expected_gains(sheet, tools(("Gamma", "Gamma")))
+        results.append(check("load_expected_gains: a tagged tool is still reported when its "
+                              "project is exempt from the list", seen(data)[2:],
+                              (["Gamma"], ["Gamma"], [])))
+
+        def broken(tool_rows, projects):
+            return k.broken_promotions(tools(*tool_rows), goals(*projects))
+
+        pair = [("Alpha", "Alpha")]
+        results.append(check("broken_promotions: linked, capitals only, and untagged are fine",
+                              broken([("alpha ", "Alpha"), ("Solo",)], ["Alpha"]), ([], [])))
+        results.append(check("broken_promotions: tool renamed by hand",
+                              broken([("Alpha tool", "Alpha")], ["Alpha"]),
+                              ([], [("Alpha tool", "Alpha")])))
+        results.append(check("broken_promotions: project renamed by hand",
+                              broken(pair, ["Alpha X"]), ([("Alpha", "Alpha")], [])))
+        results.append(check("broken_promotions: a known alias is the same name",
+                              broken([("Snippet Library (templates)",
+                                       "Snippet Libary")],
+                                     ["Snippet Libary"]), ([], [])))
+
+        tools(("Alpha tool", "Alpha"), ("Gamma tool", "Gamma"))
+        goals("Alpha", "Beta", "Gamma")
+
+        def overview():
+            ov = k.load_gains_sheets()["Overview"]
+            return list(zip(ov["ID"], ov["Project"], ov["Category"]))
+
+        before = overview()
+        results.append(check("add_development: a promoted tool's name opens its project's row",
+                              (g.add_development("Alpha tool", "Tools", "", "", ""),
+                               overview() == before,
+                               g._project_name("Alpha tool"), g._project_name("Beta")),
+                              ("SP01", True, "Alpha", "Beta")))
+        new_id = g.add_development("Gamma tool", "Tools", "", "", "")
+        results.append(check("add_development: with no row yet, it is made for the project",
+                              (new_id, overview()[-1]),
+                              ("SP03", ("SP03", "Gamma", "Special Project"))))
+    return results
+
+
+def test_save_all_or_nothing():
+    results = []
+    with _Sandbox() as sb:
+        k = sb.imports("kpi_data")
+        k.save_goals(pd.DataFrame([_rating_row("Alpha")]))
+        k.save_tools(pd.DataFrame([_tool_row(k, "Alpha")]))
+        _write_test_gains_workbook(k.GAINS_PATH, [{"ID": "SP01", "Project": "Alpha"}], {})
+        k.write_json_store(k.TASKS_PATH, {"Alpha": []})
+        paths = [k.GOALS_PATH, k.TOOLS_PATH, k.GAINS_PATH, k.TASKS_PATH]
+        originals = [p.read_bytes() for p in paths]
+        ran = []
+
+        def writes(fail_at=None):
+            def write(i, path):
+                def run():
+                    if i == fail_at:
+                        path.write_bytes(b"half written")
+                        raise PermissionError(13, "locked mid-save", str(path))
+                    ran.append(i)
+                    path.write_bytes(b"new")
+                return run
+            return [(p, write(i, p)) for i, p in enumerate(paths)]
+
+        def attempt(pairs):
+            ran.clear()
+            try:
+                k.save_all_or_nothing(pairs)
+            except Exception as exc:
+                return exc
+            return None
+
+        def intact():
+            return [p.read_bytes() for p in paths] == originals
+
+        for i, path in enumerate(paths):
+            os.chmod(path, stat.S_IREAD)
+            try:
+                exc = attempt(writes())
+                got = (type(exc).__name__, [p.name for p in getattr(exc, "files", [])],
+                       isinstance(exc, PermissionError), ran, intact())
+            finally:
+                os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+            results.append(check(f"save_all_or_nothing: {path.name} locked at the start, "
+                                  "nothing is written", got,
+                                  ("FilesLockedError", [path.name], True, [], True)))
+        for i, path in enumerate(paths):
+            exc = attempt(writes(fail_at=i))
+            results.append(check(f"save_all_or_nothing: {path.name} failing mid-save puts every "
+                                  "file back", (type(exc).__name__, ran, intact()),
+                                  ("PermissionError", list(range(i)), True)))
+
+        new_file = k.DATA_DIR / "not_there_yet.json"
+
+        def fail():
+            raise ValueError("boom")
+
+        exc = attempt([(new_file, lambda: new_file.write_text("x")), (paths[0], fail)])
+        results.append(check("save_all_or_nothing: a file it created is removed again",
+                              (type(exc).__name__, new_file.exists(), intact()),
+                              ("ValueError", False, True)))
+
+        def lock_the_first_then_fail():
+            os.chmod(paths[0], stat.S_IREAD)
+            raise ValueError("boom")
+
+        try:
+            exc = attempt([writes()[0], writes()[1], (paths[2], lock_the_first_then_fail)])
+            got = (type(exc).__name__, [p.name for p in getattr(exc, "files", [])],
+                   isinstance(exc, PermissionError), paths[0].name in str(exc),
+                   paths[1].read_bytes() == originals[1])
+        finally:
+            os.chmod(paths[0], stat.S_IREAD | stat.S_IWRITE)
+        results.append(check("save_all_or_nothing: a file it can't put back is named, the rest "
+                              "are restored", got,
+                              ("PartialSaveError", [paths[0].name], False, True, True)))
+        paths[0].write_bytes(originals[0])
+
+        results.append(check("save_all_or_nothing: all writes run when none fails",
+                              (attempt(writes()), [p.read_bytes() for p in paths]),
+                              (None, [b"new"] * 4)))
+    return results
+
+
+def test_shared_names():
+    results = []
+    with _Sandbox() as sb:
+        k = sb.imports("kpi_data")
+        # The demo ships with no aliases of its own.
+        k.NAME_ALIASES["snippet library (templates)"] = "snippet libary"
+        k._NAME_ALIASES_REV["snippet libary"] = "snippet library (templates)"
+
+        def refused(message, said):
+            return message is not None and said in message
+
+        results.append(check("tool_name_clash: a project's name is refused, saying it exists",
+                              refused(k.tool_name_clash(" alpha", "", ["Alpha"]),
+                                      'a special project called "Alpha" already exists'), True))
+        results.append(check("tool_name_clash: fine when promoted from it, not from another",
+                              (k.tool_name_clash("Alpha", "Alpha", ["Alpha", "Beta"]),
+                               refused(k.tool_name_clash("Alpha", "Beta", ["Alpha", "Beta"]),
+                                       "Alpha")), (None, True)))
+        results.append(check("tool_name_clash: a known alias counts", refused(
+            k.tool_name_clash("Snippet Library (templates)", "",
+                              ["Snippet Libary"]), "already exists"), True))
+
+        tools = pd.DataFrame([_tool_row(k, "Solo"), _tool_row(k, "Alpha", "Alpha"),
+                              _tool_row(k, "Gadget", "Beta")])
+        clash = lambda new, old="": k.project_name_clash(new, old, tools)
+        results.append(check("project_name_clash: an unrelated tool's name is refused",
+                              [refused(clash(*c), 'a tool called "Solo" already exists')
+                               for c in (("solo",), ("Solo", "Alpha"))], [True, True]))
+        results.append(check("project_name_clash: another project's tool is refused",
+                              refused(clash("Alpha", "Gamma"), "Alpha") and
+                              refused(clash("Gadget", "Alpha"), "Gadget"), False))
+        results.append(check("project_name_clash: its own linked tool is fine",
+                              [clash("Alpha"), clash("Alpha", "Alpha X"), clash("Gadget", "Beta")],
+                              [None, None, None]))
+        results.append(check("project_name_clash: naming a project after a tag repairs the link",
+                              clash("Beta", "Beta X"), None))
+        tools = pd.DataFrame([_tool_row(k, "Finder", **{k.HOURS_FROM_COL: "Search"})])
+        results.append(check("project_name_clash: a deleted project's name is refused while a tool "
+                              "keeps its hours", (refused(clash("search"), 'the tool "Finder"'),
+                                                  refused(clash("Search", "Alpha"), "Finder"),
+                                                  clash("Research")), (True, True, None)))
+
+        k.save_goals(pd.DataFrame([_rating_row("Alpha")]))
+        k.save_tools(tools)
+        real_goals, real_tools = k.load_goals, k.load_tools
+
+        def locked():
+            raise PermissionError(13, "Permission denied")
+
+        k.load_goals, k.load_tools = locked, locked
+        try:
+            results.append(check("shared_name_problem: an unreadable other sheet refuses, naming "
+                                  "it", (refused(k.shared_name_problem(tools=[("New", "")]),
+                                                 k.GOALS_PATH.name),
+                                         refused(k.shared_name_problem(projects=[("New", "")]),
+                                                 k.TOOLS_PATH.name)), (True, True)))
+            results.append(check("shared_name_problem: ...but not a save that names nothing new",
+                                  k.shared_name_problem(), None))
+        finally:
+            k.load_goals, k.load_tools = real_goals, real_tools
+        k.GOALS_PATH.unlink()
+        results.append(check("shared_name_problem: a missing sheet has no names to clash with",
+                              k.shared_name_problem(tools=[("Alpha", "")]), None))
+    return results
+
+
+def test_promotion_pages():
+    """The name checks from both cards and both grids, the tagged tool's card, and Data Health,
+    run through AppTest on made-up data in a sandbox."""
+    results = []
+    import streamlit as st
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        _write_empty_timelog(k)
+
+        def reset(projects=("Alpha", "Beta"), tools=(("Solo",), ("Gadget", "Beta"))):
+            k.save_goals(pd.DataFrame([_rating_row(n) for n in projects]))
+            k.save_tools(pd.DataFrame([_tool_row(k, *row) for row in tools]))
+            _write_test_gains_workbook(k.GAINS_PATH, [
+                {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Beta"}], {})
+
+        def stored():
+            return (list(k.load_goals()["Project"]), list(k.load_tools()["Name"]),
+                    list(k.load_gains_sheets()["Overview"]["Project"]))
+
+        def page(name, **state):
+            at = AppTest.from_file(str(sb.dashboard / "pages" / name), default_timeout=60)
+            for key, value in state.items():
+                at.session_state[key] = value
+            return at.run()
+
+        def button(at, label):
+            return next(b for b in at.button if b.label == label)
+
+        def tool_card(tool, new):
+            at = page("3_Tools.py", tools_selected=tool)
+            next(t for t in at.toggle
+                 if (t.key or "").startswith("edit_tool_toggle_")).set_value(True)
+            at.run()
+            next(w for w in at.text_input if w.key.startswith("tname_")).set_value(new)
+            return button(at, "💾 Save tool").click().run()
+
+        def project_card(project, new):
+            at = page("2_Special_Projects.py", selected_project_name=project)
+            at.toggle(key=f"edit_goal_toggle_{project}").set_value(True).run()
+            next(w for w in at.text_input if w.label == "Project name").set_value(new)
+            return button(at, "💾 Save project").click().run()
+
+        def grid(name, toggle, save, edited=None, added=()):
+            """What the grid returns, and leaves in session_state, after those edits -- AppTest
+            can't type into one."""
+            real = st.data_editor
+            edited, added = edited or {}, list(added)
+
+            def typed(df, **kwargs):
+                out = df.copy()
+                for pos, changes in edited.items():
+                    for col, value in changes.items():
+                        out.loc[pos, col] = value
+                if added:
+                    out = pd.concat([out, pd.DataFrame(added)], ignore_index=True)
+                st.session_state[kwargs["key"]] = {
+                    "edited_rows": edited, "added_rows": added, "deleted_rows": []}
+                return out
+
+            st.data_editor = typed
+            try:
+                return button(page(name, **{toggle: True}), save).click().run()
+            finally:
+                st.data_editor = real
+
+        def tool_grid(**edits):
+            return grid("3_Tools.py", "show_tools_table", "💾 Save changes to tools.xlsx", **edits)
+
+        def project_grid(**edits):
+            return grid("2_Special_Projects.py", "show_ratings_table",
+                        "💾 Save changes to Special_Projects_Ratings.xlsx", **edits)
+
+        def outcome(at, said):
+            return (len(at.exception), any(said in e.value for e in at.error), stored())
+
+        project_taken = 'a special project called "Alpha" already exists'
+        tool_taken = 'a tool called "Solo" already exists'
+        reset()
+        untouched = stored()
+        results.append(check("Tools card: an unrelated project's name is refused",
+                              outcome(tool_card("Solo", "ALPHA"), project_taken),
+                              (0, True, untouched)))
+        results.append(check("Tools grid: an unrelated project's name is refused on a rename",
+                              outcome(tool_grid(edited={0: {"Name": "Alpha"}}), project_taken),
+                              (0, True, untouched)))
+        results.append(check("Tools grid: ...and on a new row",
+                              outcome(tool_grid(added=[{"Name": "alpha"}]), project_taken),
+                              (0, True, untouched)))
+        results.append(check("Special Projects card: an unrelated tool's name is refused",
+                              outcome(project_card("Alpha", "solo"), tool_taken),
+                              (0, True, untouched)))
+        results.append(check("Special Projects grid: an unrelated tool's name is refused on a "
+                              "rename", outcome(project_grid(edited={0: {"Project": "Solo"}}),
+                                                tool_taken), (0, True, untouched)))
+        results.append(check("Special Projects grid: ...and on a new row",
+                              outcome(project_grid(added=[{"Project": "Solo"}]), tool_taken),
+                              (0, True, untouched)))
+
+        at = page("3_Tools.py", tools_selected="Gadget")
+        results.append(check("Tools card: a promoted tool opens its project's gains row",
+                              ([t.key.split("_tool")[0] for t in at.toggle
+                                if (t.key or "").startswith("reuse_toggle_")],
+                               any("has no row" in c.value for c in at.caption)),
+                              (["reuse_toggle_SP02"], False)))
+
+        linked = (["Alpha", "Beta"], ["Solo", "Beta"], ["Alpha", "Beta"])
+        results.append(check("Tools card: a promoted tool can take its project's name",
+                              outcome(tool_card("Gadget", "Beta"), "Not saved"),
+                              (0, False, linked)))
+        reset()
+        results.append(check("Tools grid: ...from the table too",
+                              outcome(tool_grid(edited={1: {"Name": "Beta"}}), "Not saved"),
+                              (0, False, linked)))
+        repaired = (["Alpha", "Beta"], ["Solo", "Beta"], ["Alpha", "Beta"])
+        broken = dict(projects=("Alpha", "Beta X"), tools=(("Solo",), ("Beta", "Beta")))
+        reset(**broken)
+        results.append(check("Special Projects card: a project renamed by hand can be named back",
+                              outcome(project_card("Beta X", "Beta"), "Not saved"),
+                              (0, False, repaired)))
+        reset(**broken)
+        results.append(check("Special Projects grid: ...from the table too",
+                              outcome(project_grid(edited={1: {"Project": "Beta"}}), "Not saved"),
+                              (0, False, repaired)))
+
+        reset()
+        real = k.load_tools
+
+        def locked():
+            raise PermissionError(13, "Permission denied")
+
+        k.load_tools = locked
+        st.cache_data.clear()
+        try:
+            at = page("2_Special_Projects.py", selected_project_name="Alpha")
+            at.toggle(key="edit_goal_toggle_Alpha").set_value(True).run()
+            next(w for w in at.text_input if w.label == "Project name").set_value("Delta")
+            button(at, "💾 Save project").click().run()
+            refused = any(k.TOOLS_PATH.name in e.value for e in at.error)
+            kept = list(k.load_goals()["Project"])
+        finally:
+            k.load_tools = real
+            st.cache_data.clear()
+        results.append(check("Special Projects card: a rename is refused, naming the file, while "
+                              "tools.xlsx can't be read", (refused, kept),
+                              (True, ["Alpha", "Beta"])))
+
+        def health(**setup):
+            reset(**setup)
+            at = page("9_Data_Health.py")
+            text = " ".join(m.value for m in at.markdown)
+            return (len(at.exception),
+                    [said for said in ("no special project has that name",
+                                       "no longer has that name") if said in text],
+                    any("Add a gains-store row" in b.label for b in at.button),
+                    next((w.value for w in at.warning if "flagged across" in w.value), ""))
+
+        workbook = k.DATA_DIR / "KPI_2026.xlsx"
+        with pd.ExcelWriter(workbook) as writer:
+            pd.DataFrame([{
+                "Project tag": "PROT_001", "Project Trigger": "User Request",
+                "Short Description": "d", "Register Project": pd.Timestamp("2026-11-01"),
+                "Begining": pd.Timestamp("2026-11-02"),
+                "First User Meeting/Shared Data": pd.Timestamp("2026-11-01"),
+                "Final Report Sent": pd.Timestamp("2026-11-03"),
+                "Closing Day": pd.Timestamp("2026-11-04"), "Hours in Timesheet": 5,
+                "Number of Meetings": 1, "Number of Reports": 1,
+            }]).to_excel(writer, sheet_name="2026_CALENDAR", index=False)
+            pd.DataFrame({"Grupo": [], "Meeting Outputs": []}).to_excel(
+                writer, sheet_name="2026_CALENDAR_meetings", index=False)
+        results.append(check("Data Health: linked pairs raise nothing, and the button is offered",
+                              health(tools=(("Solo",), ("Beta", "Beta")))[:3], (0, [], True)))
+        fine = health(tools=(("Beta", "Beta"),))
+        results.append(check("Data Health: nothing at all flagged for a linked pair",
+                              (fine[1], fine[3]), ([], "")))
+        renamed = health(tools=(("Gadget", "Beta"),))
+        results.append(check("Data Health: a tool renamed by hand is listed and counted",
+                              (renamed[:2], "**1** thing flagged" in renamed[3]),
+                              ((0, ["no longer has that name"]), True)))
+        gone = health(**broken)
+        results.append(check("Data Health: a project renamed by hand is listed, and the button "
+                              "is not offered", gone[:3],
+                              (0, ["no special project has that name"], False)))
+    return results
+
+
+def test_promoted_state():
+    """A promoted project is decided by its tool, plus the project's finished date."""
+    def state(finished, tool_status="", delivered=False, category="Special Project"):
+        goals = {} if finished is None else {"alpha": finished}
+        return kd._decide_state(category, "Alpha", "Completed", goals, {"alpha": tool_status},
+                                [], False, {"alpha": delivered}, promoted=True)[0]
+
+    return [
+        check("decide_state promoted: a finished project is Delivered", state(True), "Delivered"),
+        check("decide_state promoted: ...so is a tool ticked Delivered",
+              state(False, delivered=True), "Delivered"),
+        check("decide_state promoted: ...and both, whatever the row's Category",
+              (state(True, "deprecated"), state(False, delivered=True, category="Tools")),
+              ("Delivered", "Delivered")),
+        check("decide_state promoted: else In use while the tool has no retirement tag",
+              state(False), "In use"),
+        check("decide_state promoted: a retired, undelivered tool is not In use",
+              (state(False, "deprecated"), state(False, "evolved to other tool")),
+              ("Potential", "Potential")),
+        check("decide_state promoted: with the project gone the tool decides alone, not the "
+              "workbook's Status",
+              (state(None), state(None, delivered=True), state(None, "deprecated")),
+              ("In use", "Delivered", "Potential")),
+    ]
+
+
+def test_delivered_while_developing():
+    """A project ticked Delivered counts as Delivered, and unfinished as developing too."""
+    results = []
+
+    def state(finished, ticked, **kwargs):
+        return kd._decide_state("Special Project", "Alpha", "In development", {"alpha": finished},
+                                {}, [], False, goals_delivered_by_name={"alpha": ticked},
+                                **kwargs)[0]
+
+    results.append(check("decide_state: a project's own Delivered tick is enough",
+                         (state(False, True), state(True, False), state(False, False)),
+                         ("Delivered", "Delivered", "Potential")))
+    results.append(check("decide_state: ...also once promoted, with the tool not ticked",
+                         state(False, True, promoted=True), "Delivered"))
+
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, es, _ = sb.imports("kpi_data", "export_snapshot", "kpi_cache")
+        _write_empty_timelog(k)
+        names = ["Handed over", "Done", "Idea"]
+        _write_test_gains_workbook(
+            k.GAINS_PATH, [{"ID": f"SP0{i}", "Project": n} for i, n in enumerate(names, 1)], {})
+        k.save_goals(pd.DataFrame(
+            [_rating_row("Handed over", Delivered=True),
+             _rating_row("Done", Delivered=True, Completed="2026-01-05"), _rating_row("Idea")]))
+        k.save_tools(pd.DataFrame([_tool_row(k, "Solo", Status="Deprecated")]))
+        gains = k.load_expected_gains(k.load_goals(), k.load_tools())
+        developments = gains["developments"]
+        results.append(check("load_expected_gains: only the unfinished one is still developing",
+                             dict(zip(developments["Project"], developments["still_developing"])),
+                             {"Handed over": True, "Done": False, "Idea": False}))
+        tally = k.cv_delivered_tools(gains)
+        results.append(check("cv_delivered_tools: it is in both counts",
+                             (tally["delivered"], tally["in_use"], tally["both"],
+                              tally["in_use_names"]),
+                             (2, 1, 1, [("Handed over", "Special Project")])))
+        html = es.gains_panel()
+        tiles = dict(re.findall(r'<div class="label">([^<]*)</div><div class="value">([^<]*)<',
+                                html))
+        results.append(check("snapshot gains: ...also in both tiles, and says so",
+                             (tiles["Developments"], tiles["Delivered"],
+                              tiles["In use &amp; developing"], "count under both" in html),
+                             ("3", "2", "1", True)))
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "5_Gains.py"),
+                               default_timeout=60).run()
+        shown = {m.label: m.value for m in at.metric}
+        results.append(check("Gains page: ...and on the page",
+                             [shown[label] for label in
+                              ("Developments", "Delivered to be used by users",
+                               "In use & developing", "Still potential")],
+                             ["3", "2", "1", "1"]))
+        states = [v for d in at.dataframe if "State" in d.value.columns for v in d.value["State"]]
+        results.append(check("Gains page: the grid says it is still developing",
+                             "Delivered · still developing" in states, True))
+    return results
+
+
+def test_retirement_rules():
+    """Only a retirement tag hides a development, and only the tool's once promoted."""
+    results = []
+    with _Sandbox() as sb:
+        k = sb.imports("kpi_data")
+        rows = ["Idle", "Tagged", "Promo", "Retired promo", "By name", "By ID",
+                "Child of name", "Child of ID", "Idle tool"]
+        ids = [f"SP{i:02d}" for i in range(1, len(rows) + 1)]
+        _write_test_gains_workbook(
+            k.GAINS_PATH, [{"ID": i, "Project": n} for i, n in zip(ids, rows)],
+            {"SP07": "By name", "SP08": "SP06"})
+        k.save_goals(pd.DataFrame(
+            [_rating_row("Idle", Active=False), _rating_row("Tagged", Status="Deprecated"),
+             _rating_row("Promo", Status="Deprecated", Active=False),
+             _rating_row("Retired promo"), _rating_row("By name"), _rating_row("By ID"),
+             _rating_row("Child of name"), _rating_row("Child of ID"),
+             _rating_row("Rowless idle", Active=False),
+             _rating_row("Rowless tagged", Status="Deprecated")]))
+        k.save_tools(pd.DataFrame([
+            _tool_row(k, "Promo", "Promo", Active=False),
+            _tool_row(k, "Retired promo", "Retired promo", Status="Evolved to other tool"),
+            _tool_row(k, "Idle tool", Active=False),
+            _tool_row(k, "Rowless idle tool", Active=False),
+            _tool_row(k, "Rowless tagged tool", Status="Deprecated")]))
+        data = k.load_expected_gains(k.load_goals(), k.load_tools())
+        dev = data["developments"].set_index("Project")
+        hidden = dev[dev["retired"]]
+
+        results.append(check("retired: Active unticked hides neither a project nor a tool",
+                             [bool(dev.loc[n, "retired"]) for n in ("Idle", "Idle tool")],
+                             [False, False]))
+        results.append(check("retired: a project's own tag still hides it",
+                             bool(dev.loc["Tagged", "retired"]), True))
+        results.append(check("retired: once promoted, the project's Status and Active don't count",
+                             (bool(dev.loc["Promo", "retired"]), dev.loc["Promo", "state"]),
+                             (False, "In use")))
+        results.append(check("retired: once promoted, the tool's tag hides it",
+                             (bool(dev.loc["Retired promo", "retired"]),
+                              "Tools page" in dev.loc["Retired promo", "retired_reason"]),
+                             (True, True)))
+        results.append(check("retired: evolving from a development hides it neither by name nor "
+                             "by ID", list(hidden.index), ["Tagged", "Retired promo"]))
+        results.append(check("missing rows: inactive ones are listed, retired ones are not",
+                             (data["unmatched_tools"], data["unmatched_projects"]),
+                             (["Rowless idle tool"], ["Rowless idle"])))
+    return results
+
+
+def test_promotion_copy_and_parents():
+    """Copying a parent's Delivered facts, and never offering a development as its own parent."""
+    results = []
+    with _Sandbox() as sb:
+        k, g = sb.imports("kpi_data", "kpi_gains_editor")
+
+        def tools(*rows):
+            return pd.DataFrame([_tool_row(k, *row[:2], **row[2]) for row in rows])
+
+        def goals(**fields):
+            return pd.DataFrame([_rating_row("Alpha", **fields)])
+
+        def facts(tool_name, tool, project):
+            return g._live_facts("Alpha", tools((tool_name, "Alpha", tool)), goals(**project))
+
+        ticked = {"Delivered": True, "Delivered to": "Project group"}
+        planned = {"Delivered to": "Planned"}
+        results.append(check("_live_facts: a promoted parent is Delivered if its project says so",
+                             facts("Alpha", planned, ticked), (True, "Project group")))
+        results.append(check("_live_facts: ...or its tool, renamed by hand or not",
+                             (facts("Alpha", {"Delivered": True}, planned),
+                              facts("Alpha tool", {"Delivered": True}, planned)),
+                             ((True, ""), (True, ""))))
+        results.append(check("_live_facts: with both ticked the tool's recipient wins",
+                             facts("Alpha", {"Delivered": True, "Delivered to": "Tool group"},
+                                   ticked), (True, "Tool group")))
+
+        k.save_tools(tools(("Alpha", "Alpha", {})))
+        k.save_goals(goals())
+        written = g._save_delivered("Alpha", "Group", k.load_tools(), k.load_goals())
+        results.append(check("_save_delivered: a promoted development ticks its tool's row only",
+                             (written, bool(k.load_tools().loc[0, "Delivered"]),
+                              bool(k.load_goals().loc[0, "Delivered"])),
+                             ("tools.xlsx", True, False)))
+
+        k.save_tools(tools(("Alpha tool", "Alpha", {})))
+        k.save_goals(goals())
+        written = g._save_delivered("Alpha", "Group", k.load_tools(), k.load_goals())
+        results.append(check("_save_delivered: ...also when the tool was renamed by hand",
+                             (written, bool(k.load_tools().loc[0, "Delivered"]),
+                              bool(k.load_goals().loc[0, "Delivered"])),
+                             ("tools.xlsx", True, False)))
+
+        overview = pd.DataFrame({"ID": ["SP01", "T01"], "Project": ["Alpha", "Beta"]})
+        sheet = tools(("Alpha tool", "Alpha", {}), ("Beta", "", {}), ("Solo", "", {}))
+
+        def offered(dev_id):
+            return list(g._parent_options(overview, sheet, dev_id).values())
+
+        results.append(check("_parent_options: a tool is not offered as its own parent",
+                             offered("T01"), ["SP01", "Solo"]))
+        results.append(check("_parent_options: nor is a promoted one whose name has drifted",
+                             offered("SP01"), ["T01", "Solo"]))
+    return results
+
+
+def test_lineage_from_retirement():
+    """One "Grew out of" picker; the arrow and the copy button follow the parent's tag."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        import kpi_charts as kc
+        _write_empty_timelog(k)
+        names = ["Old tool", "Carries on", "New one"]
+        _write_test_gains_workbook(
+            k.GAINS_PATH, [{"ID": f"SP0{i}", "Project": n} for i, n in enumerate(names, 1)],
+            {"SP01": "GEN_001", "SP02": "GEN_002", "SP03": "SP01, SP02 (output)"},
+            # So the card has both ids to offer: the sandbox has no tracker to list them.
+            served_list_by_id={"SP03": "GEN_001, GEN_002"})
+
+        def save(**old):
+            k.save_goals(pd.DataFrame(
+                [_rating_row("Old tool", **old), _rating_row("Carries on", Delivered=True),
+                 _rating_row("New one")]))
+            k.save_tools(pd.DataFrame([_tool_row(k, "Solo")]))
+
+        def load():
+            return k.load_expected_gains(k.load_goals(), k.load_tools())
+
+        def card():
+            def draw():
+                import kpi_gains_editor
+                kpi_gains_editor.render_reuse_editor("New one", "sp")
+            at = AppTest.from_function(draw, default_timeout=60).run()
+            at.toggle[0].set_value(True).run()
+            return at
+
+        def copy(at):
+            next(b for b in at.button if b.label.startswith("⤵️")).click()
+            at.run()
+            return at
+
+        save(Status="Deprecated")
+        data = load()
+        relations = dict(zip(data["reuse"]["ID"], data["reuse"]["came_from_relations"]))["SP03"]
+        results.append(check("lineage: a retired parent was replaced, a live one led to it",
+                             relations, {"SP01": "replaced", "SP02": "led to"}))
+        results.append(check("evolved_successors: only a retired parent has any",
+                             [k.evolved_successors(data, n) for n in names[:2]],
+                             [["New one"], []]))
+        figure = kc.fig_lineage_tree(data["developments"], data["reuse"],
+                                     k.GAIN_STATE_COLORS)
+        results.append(check("lineage tree: the arrows say which",
+                             [t.name for t in figure.data if t.legendgroup == "edge"],
+                             ["replaced by", "led to"]))
+
+        at = card()
+        pickers = [m.label.split(" — ")[0] for m in at.multiselect]
+        results.append(check("card: one question about where it came from",
+                             pickers, ["Built out of", "Grew out of", "Benefits"]))
+        results.append(check("card: an old '(output)' entry is still picked",
+                             len(at.multiselect[1].value), 2))
+        copy(at)
+        built = at.multiselect[0].value
+        results.append(check("card: the copy takes the retired parent's facts, not the other's",
+                             ([v.split()[0] for v in built],
+                              any("Delivered" in c.value and "Carries on" in c.value
+                                  for c in at.caption)),
+                             (["GEN_001"], False)))
+        next(b for b in at.button if b.label.startswith("💾")).click()
+        at.run()
+        cell = k.load_gains_sheets()["Reuse"].set_index("ID")["Came from: user projects"]["SP03"]
+        results.append(check("card: saving writes the parents bare",
+                             cell, "GEN_001, SP01, SP02"))
+
+        save()
+        at = copy(card())
+        results.append(check("card: with neither retired there is nothing to copy, and why",
+                             any("retired" in w.value for w in at.warning), True))
+    return results
+
+
+def test_add_form_with_a_missing_project():
+    """While a promoted tool's project is missing, the add form can't make a second row for it."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, g, _ = sb.imports("kpi_data", "kpi_gains_editor", "kpi_cache")
+        _write_empty_timelog(k)
+
+        def form(projects, tools):
+            k.save_goals(pd.DataFrame([_rating_row(n) for n in projects]))
+            k.save_tools(pd.DataFrame([_tool_row(k, *row) for row in tools]))
+            _write_test_gains_workbook(k.GAINS_PATH, [
+                {"ID": "SP01", "Project": "Alpha"}, {"ID": "SP02", "Project": "Beta"}], {})
+            return AppTest.from_file(str(sb.dashboard / "pages" / "5_Gains.py"),
+                                     default_timeout=60).run()
+
+        def seen(at):
+            return ([list(s.options) for s in at.selectbox if s.label == "Development / tool"],
+                    any("Data Health" in w.value for w in at.warning))
+
+        def submit(at):
+            next(b for b in at.button if b.label == "➕ Add to the gains store").click()
+            at.run()
+            return (any(e.value.startswith("Not added") for e in at.error),
+                    list(k.load_gains_sheets()["Overview"]["Project"]))
+
+        missing = (("Alpha", "Beta X"), (("Solo",), ("Beta", "Beta")))
+        results.append(check("add form: a rowless project is left out while a promotion's project "
+                             "is missing, tools stay", seen(form(*missing)), ([["Solo"]], True)))
+        results.append(check("add form: ...and that tool can still be added",
+                             submit(form(*missing)), (False, ["Alpha", "Beta", "Solo"])))
+
+        at = form(("Alpha", "Beta X"), (("Beta", "Beta"),))
+        next(t for t in at.text_input if t.label == "Development / tool").set_value("beta x")
+        results.append(check("add form: ...and the project is refused if typed", submit(at),
+                             (True, ["Alpha", "Beta"])))
+
+        results.append(check("add form: with the links intact the project is offered",
+                             seen(form(("Alpha", "Beta", "Gamma"), (("Beta", "Beta"),))),
+                             ([["Gamma"]], False)))
+        results.append(check("add form: a renamed tool alone holds nothing back",
+                             seen(form(("Alpha", "Beta", "Gamma"), (("Gadget", "Beta"),))),
+                             ([["Gamma"]], False)))
+    return results
+
+
+def test_hours_promoted_project_time():
+    """A promoted tool's bar takes all its special project's time, each hour once per bar."""
+    results = []
+    cols = ["Tool/AI name", "Special project name", "Hours (exact)", "Project",
+            "Major task name (chart)"]
+    log = pd.DataFrame([
+        ["Pair", "", 2.0, "p", "code"], ["", "Pair", 3.0, "p", "code"],
+        ["", "Pair", 1.0, "p", "Maintenance"], ["Other", "Pair", 4.0, "p", "code"],
+        ["", "Plain", 5.0, "p", "code"]], columns=cols)
+    pairs = [("Pair", "Pair")]
+
+    def bars(fig):
+        return {t.name: {x: float(y) for x, y in zip(t.x, t.y) if y} for t in fig.data}
+
+    fig = kc.fig_hours_by_tool(log, promoted=pairs)
+    results.append(check(
+        "hours by tool: all the project's time is its own segment, Maintenance with "
+        "Maintenance, and another tool's rows stay there too", bars(fig),
+        {"From its special project": {"Pair": 7.0},
+         "Build / development": {"Other": 4.0, "Pair": 2.0}, "Maintenance": {"Pair": 1.0}}))
+    results.append(check("hours by tool: ... and the chart says it overlaps",
+                         fig.layout.title.subtitle.text,
+                         "Overlaps Hours by special project: don't add the two"))
+    results.append(check("hours by tool: the caller's log is not written to",
+                         list(log["Tool/AI name"]), ["Pair", "", "", "Other", ""]))
+    alone = log.iloc[[1]]
+    results.append(check(
+        "hours by tool: a tool with only its project's time still gets a bar",
+        bars(kc.fig_hours_by_tool(alone, promoted=pairs))["From its special project"],
+        {"Pair": 3.0}))
+    results.append(check("hours by special project: the same time is flagged there too",
+                         kc.fig_hours_by_special_project(alone, promoted=pairs)
+                         .layout.title.subtitle.text,
+                         "Overlaps Hours by tool: don't add the two"))
+    gone = {"Pair": {"status": "Deprecated", "tool": None, "project": None}}
+    results.append(check(
+        "hours by tool: a retired promoted tool takes its project's time with it",
+        bars(kc.fig_hours_by_tool(log, gone, promoted=pairs))["From retired tools"],
+        {"Deprecated": 10.0}))
+
+    def hover(fig, trace, slot):
+        t = next(t for t in fig.data if t.name == trace)
+        return t.hovertext[list(t.x).index(slot)]
+
+    results.append(check("hours by tool: the hover says which part is on another bar",
+                         "4h of it is also on the Other bar"
+                         in hover(fig, "From its special project", "Pair"), True))
+    fig = kc.fig_hours_by_tool(log.assign(**{"Hours (exact)": [2.0, 1.0, 1.0, 9.0, 5.0]}),
+                               listed=["pair"])
+    results.append(check(
+        "hours by tool: a tag that is no listed tool is grey and last, however many its hours",
+        (list(fig.data[0].x), {n: v for n, v in bars(fig).items() if v},
+         [t.marker.color for t in fig.data if t.name == "Not on the tools list"]),
+        (["Pair", "Other"], {"Build / development": {"Pair": 2.0},
+                             "Not on the tools list": {"Other": 9.0}}, [kc.TL_INK_MUTED])))
+    upkeep = pd.concat([log, pd.DataFrame([["Other", "Pair", 0.5, "p", "Maintenance"]],
+                                          columns=cols)])  # repeats index 0
+    fig = kc.fig_hours_by_tool(upkeep, promoted=pairs)
+    results.append(check(
+        "hours by tool: ... Maintenance time too, whatever the log's index",
+        (bars(fig)["Maintenance"], bars(fig)["From its special project"],
+         "30min of it is also on the Other bar" in hover(fig, "Maintenance", "Pair")),
+        ({"Pair": 1.5, "Other": 0.5}, {"Pair": 7.0}, True)))
+    into = {"Other": {"status": "Evolved to other tool", "tool": "Pair", "project": "Pair"}}
+    results.append(check(
+        "hours by tool: time a retired tool already brings to that bar is not added again",
+        bars(kc.fig_hours_by_tool(log, into, promoted=pairs)),
+        {"From retired tools": {"Pair": 4.0}, "From its special project": {"Pair": 3.0},
+         "Build / development": {"Pair": 2.0}, "Maintenance": {"Pair": 1.0}}))
+    return results
+
+
+def test_rename_reaches_time_tags():
+    """A project or tool rename saved in the app is carried into every store that tags time by
+    name, all or nothing with the rest of the save."""
+    results = []
+    with _Sandbox() as sb:
+        k, g = sb.imports("kpi_data", "kpi_gains_editor")
+        files = [k.TIMELOG_PATH, k.TIME_ENTRIES_PATH, k.PLANNER_PATH, k.PUSH_RECORD_PATH,
+                 k.CUSTOM_TAGS_PATH, k.GOALS_PATH, k.TOOLS_PATH]
+        k.save_goals(pd.DataFrame([_rating_row("Alpha"), _rating_row("Other")]))
+        k.save_tools(pd.DataFrame([
+            _tool_row(k, "Alpha", "Alpha"), _tool_row(k, "Solo")]))
+        _write_empty_timelog(k)
+        with open(k.TIMELOG_PATH, "a", encoding="utf-8") as fh:
+            fh.write("GEN_1;Yes;Projects;2.0;code;2;0;October;October 2026;NA;Solo;alpha ;"
+                     "3rd October;GEN_1;2026;\n")
+        k.TIME_ENTRIES_PATH.write_text(
+            "id;start;end;tool;special_project\nte_1;2026-10-01T09:00:00;;Solo;Alpha\n",
+            encoding="utf-8-sig")
+        k.PLANNER_PATH.write_text("id;tool;special_project\npb_1;Solo;Other\n",
+                                  encoding="utf-8-sig")
+        row = {"project": "GEN_1", "category": "c", "major_task": "m", "tool": "Solo",
+               "special_project": "Alpha", "tracked_min": 5, "logged_min": 5}
+        k.write_json_store(k.PUSH_RECORD_PATH, {"2026-09-28": [row]})
+        k.write_json_store(k.CUSTOM_TAGS_PATH, {"tools": ["Solo"], "special_projects": ["Alpha"],
+                                                "projects": ["Alpha"]})
+
+        def tags():
+            read = lambda p: pd.read_csv(p, sep=";", encoding="utf-8-sig", dtype=str,
+                                         keep_default_na=False)
+            log, entries, planner = map(read, files[:3])
+            sent = k.read_json_store(k.PUSH_RECORD_PATH)["2026-09-28"][0]
+            custom = k.read_json_store(k.CUSTOM_TAGS_PATH)
+            return [(log.at[0, "Tool/AI name"], log.at[0, "Special project name"]),
+                    (entries.at[0, "tool"], entries.at[0, "special_project"]),
+                    (planner.at[0, "tool"], planner.at[0, "special_project"]),
+                    (sent["tool"], sent["special_project"]),
+                    (custom["tools"][0], custom["special_projects"][0], custom["projects"][0])]
+
+        def rename_project():
+            ratings = k.load_goals()[k.GOALS_EDIT_COLS].copy()
+            ratings.loc[ratings["Project"] == "Alpha", "Project"] = "Delta"
+            g.save_project_sheet(ratings, [("Alpha", "Delta")])
+
+        before = [p.read_bytes() for p in files]
+        os.chmod(k.TIMELOG_PATH, stat.S_IREAD)
+        try:
+            rename_project()
+            refused = None
+        except k.FilesLockedError as exc:
+            refused = [p.name for p in exc.files]
+        finally:
+            os.chmod(k.TIMELOG_PATH, stat.S_IREAD | stat.S_IWRITE)
+        results.append(check("rename: a locked time log stops the whole save",
+                             (refused, [p.read_bytes() for p in files] == before),
+                             (["track_time.csv"], True)))
+
+        rename_project()
+        results.append(check(
+            "rename: a project's new name reaches every store, project tags untouched", tags(),
+            [("Solo", "Delta"), ("Solo", "Delta"), ("Solo", "Other"), ("Solo", "Delta"),
+             ("Solo", "Delta", "Alpha")]))
+        results.append(check("rename: the other time-log cells are written back as they were",
+                             ";Projects;2.0;code;2;0;October;October 2026;NA;Solo;Delta;"
+                             in k.TIMELOG_PATH.read_text(encoding="utf-8-sig"), True))
+
+        tools = k.load_tools()
+        edited = tools.copy()
+        edited.loc[1, "Name"] = "Duo"
+        g.save_tool_sheet(edited, tools, [(1, "Solo", "Duo")])
+        results.append(check(
+            "rename: a tool's new name reaches every store", tags(),
+            [("Duo", "Delta"), ("Duo", "Delta"), ("Duo", "Other"), ("Duo", "Delta"),
+             ("Duo", "Delta", "Alpha")]))
+
+        kept = k.CUSTOM_TAGS_PATH.read_bytes()
+        os.chmod(k.CUSTOM_TAGS_PATH, stat.S_IREAD)  # Windows then refuses the final replace
+        try:
+            k.write_json_store(k.CUSTOM_TAGS_PATH, {})
+            message = ""
+        except PermissionError as exc:
+            message = g.save_error_message(exc)
+        finally:
+            os.chmod(k.CUSTOM_TAGS_PATH, stat.S_IREAD | stat.S_IWRITE)
+        results.append(check(
+            "write_json_store: a blocked replace names the store, and leaves no .tmp behind",
+            ("custom_tags.json if" in message, k.CUSTOM_TAGS_PATH.read_bytes() == kept,
+             list(k.DATA_DIR.glob("*.tmp"))), (True, True, [])))
+
+        results.append(check("rename: nothing to carry -> no files listed",
+                             k.time_tag_rename_writes([("Nobody", "X")], []), []))
+        k.write_json_store(k.PUSH_RECORD_PATH, {"w": [row, {**row, "tool": "Duo"}]})
+        k.save_all_or_nothing(k.time_tag_rename_writes([], [("Solo", "Duo")]))
+        merged = k.read_json_store(k.PUSH_RECORD_PATH)["w"]
+        results.append(check("rename: sent rows that meet under one name are added together",
+                             [(r["tool"], r["tracked_min"], r["logged_min"]) for r in merged],
+                             [("Duo", 10, 10)]))
+    return results
+
+
+def test_retired_not_counted():
+    """The CV and the snapshot's Gains tab leave retired developments out."""
+    results = []
+    developments = pd.DataFrame({
+        "Project": ["Live", "Gone", "Gone special"],
+        "Category": ["Tools", "Tools", "Special Project"],
+        "state": ["Delivered", "Delivered", "In use"],
+        "retired": [False, True, True]})
+    tally = kd.cv_delivered_tools({"developments": developments})
+    results.append(check("cv_delivered_tools: retired developments are not counted",
+                         (tally["delivered"], tally["in_use"], tally["delivered_names"]),
+                         (1, 0, [("Live", "Tool / AI Skill")])))
+    band = {"label": "b", "range_label": "r", "median_days": 1, "n": 1}
+    year = {"label": "Y1", "projects_total": 1, "delivered": 1, "bands": [band],
+            "tools": ["Live"], "specials": ["Gone special"]}
+    row = kd.cv_role_trend({"periods": [year]}, developments)["portfolio"][0]
+    results.append(check("cv_role_trend: retired developments are not in the portfolio",
+                         (row["names"], row["delivered"], row["in_use"], row["potential"]),
+                         (["Live"], 1, 0, 0)))
+
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb:
+        k, es, _ = sb.imports("kpi_data", "export_snapshot", "kpi_cache")
+        _write_empty_timelog(k)
+        names = ["Alpha", "Old", "Moved on"]
+        ids = [f"SP0{i}" for i in range(1, len(names) + 1)]
+        _write_test_gains_workbook(
+            k.GAINS_PATH, [{"ID": i, "Project": n} for i, n in zip(ids, names)], {},
+            served_n_by_id=dict.fromkeys(ids, "Constant use"))
+        sheets = k.load_gains_sheets()
+        for column in ("External users", "Market-equivalent value"):
+            sheets["Overview"][column] = "x"
+        sheets["Gains"]["Faster project completion"] = "x"
+        k.save_gains_sheets(sheets)
+        k.save_goals(pd.DataFrame(
+            [_rating_row("Alpha"), _rating_row("Old", Status="Deprecated"),
+             _rating_row("Moved on", Status="Evolved to other tool")]))
+        k.save_tools(pd.DataFrame([_tool_row(k, "Solo", Status="Deprecated")]))
+
+        def tiles_of(html):
+            return dict(re.findall(r'<div class="label">([^<]*)</div><div class="value">([^<]*)<',
+                                   html))
+
+        html = es.gains_panel()
+        results.append(check("snapshot gains: retired developments are not counted",
+                             (tiles_of(html)["Developments"], tiles_of(html)["Still potential"]),
+                             ("1", "1")))
+        results.append(check("snapshot gains: the Deprecated one is kept in its own collapsed "
+                             "section", "Retired developments (1)</summary>" in html, True))
+        potentials = ("With potential external reach", "With a market equivalent")
+        results.append(check("snapshot gains: retired developments are not in the potential tiles",
+                             [tiles_of(html)[label] for label in potentials], ["1", "1"]))
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "5_Gains.py"),
+                               default_timeout=60).run()
+        shown = {m.label: m.value for m in at.metric}
+        results.append(check("Gains page: nor in its potential and constant-use tiles",
+                             [shown[label] for label in (*potentials,
+                                                         "Constant use (Project Management)")],
+                             ["1", "1", "1"]))
+        results.append(check("Gains page: nor in the sentence under the grid",
+                             any("/1)" in c.value and "Efficiency gains" in c.value
+                                 for c in at.caption), True))
+    return results
+
+
 def main():
     all_results = []
     all_results += test_decide_state()
+    all_results += test_promoted_state()
     all_results += test_cv_role_trend()
+    all_results += test_cv_portfolio_promoted()
+    all_results += test_hours_charts_shared_time_note()
+    all_results += test_hours_promoted_project_time()
     all_results += test_is_preprint()
     all_results += test_cv_publications()
     all_results += test_category_share_trend()
@@ -7127,14 +8659,15 @@ def main():
     all_results += test_pack_lanes()
     all_results += test_gap_weeks()
     all_results += test_split_and_format_hm()
-    all_results += test_split_lineage_relation()
-    all_results += test_load_expected_gains_evolved_parent_counts_as_deprecated()
+    all_results += test_strip_lineage_relation()
+    all_results += test_load_expected_gains_only_a_tag_retires_a_parent()
     all_results += test_load_expected_gains_delivered_is_independent_of_retirement()
     all_results += test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview()
     all_results += test_delivered_still_in_use()
     all_results += test_parent_carryover()
     all_results += test_save_delivered()
     all_results += test_load_tools_and_goals_never_return_float64_status_columns()
+    all_results += test_load_tools_available_internally()
     all_results += test_order_project_options()
     all_results += test_away_periods()
     all_results += test_active_stretches()
@@ -7187,6 +8720,18 @@ def main():
     all_results += test_grid_has_unsaved_edits()
     all_results += test_name_taken_and_open_project_tasks()
     all_results += test_rename_development()
+    all_results += test_promotion_link()
+    all_results += test_save_all_or_nothing()
+    all_results += test_promote_project_to_tool()
+    all_results += test_shared_names()
+    all_results += test_promotion_pages()
+    all_results += test_delivered_while_developing()
+    all_results += test_retirement_rules()
+    all_results += test_promotion_copy_and_parents()
+    all_results += test_lineage_from_retirement()
+    all_results += test_add_form_with_a_missing_project()
+    all_results += test_retired_not_counted()
+    all_results += test_rename_reaches_time_tags()
     all_results += test_pages_with_an_unreadable_store()
     all_results += test_cache_keeps_no_failed_read()
     all_results += test_data_health_page()

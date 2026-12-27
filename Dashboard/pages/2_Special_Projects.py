@@ -73,7 +73,7 @@ def _clearable_date(container, label, current, key, **kwargs):
     return container.date_input(label, value=None, key=key, **kwargs)
 
 
-def render_card(row, tasks=(), collab_lookup=None):
+def render_card(row, tasks=(), collab_lookup=None, also_tool=False):
     st.markdown(f"### {'✅ ' if row.get('_finished') else ''}{row['Project']}")
 
     if row.get("_finished"):
@@ -98,7 +98,7 @@ def render_card(row, tasks=(), collab_lookup=None):
     # for the full reasoning. The delivery line shows independently of Status, same rule as the
     # Tools page's card: a project can be handed off externally regardless of what Status says.
     status = _clean(row.get("Status"))
-    status_bits = []
+    status_bits = ["🛠️ Also a tool"] if also_tool else []
     if status == "Deprecated":
         reason = _clean(row.get("Why deprecated"))
         status_bits.append("🗃️ Deprecated" + (f" — {reason}" if reason else ""))
@@ -279,20 +279,6 @@ def _save_tasks(all_tasks):
 RENAME_BLOCKED = (f"Not saved — renaming would leave the checklist behind while "
                   f"Data/{kd.TASKS_PATH.name} can't be read. Fix that file first, or save "
                   "without changing the name.")
-
-
-def _move_checklist(old, new):
-    """Follow a saved rename with the checklist. Returns what to tell the user if it
-    couldn't."""
-    try:
-        warning = kd.rename_project_tasks(old, new)
-    except OSError:
-        return (f"Ratings saved, but \"{old}\"'s checklist couldn't be moved to \"{new}\": "
-                f"Data/{kd.TASKS_PATH.name} is locked or unreadable. Once it's free, rename "
-                f"the project back to \"{old}\", then rename it again.")
-    if warning:
-        st.session_state["tasks_save_warning"] = warning
-    return None
 
 
 def _rerun(charts=False):
@@ -557,6 +543,89 @@ def render_tasks(project_name):
                 render_task_row(all_tasks, project_name, t, structure=structure)
 
 
+def render_promotion(row):
+    """The tick box that adds this project to the Tools page as a tool. The project itself
+    isn't changed: the two share its name, which is what makes them one development. Outside
+    the edit form, because a tick inside a form shows nothing until the form is saved."""
+    name = str(row["Project"]).strip()
+    label = "This project is now also a reusable tool"
+    try:
+        tools_df, goals_df = kcache.load_tools(), kcache.load_goals()
+    except (FileNotFoundError, PermissionError):
+        st.caption(f"{kd.TOOLS_PATH.name} can't be read (missing, open in Excel, or locked by "
+                   "OneDrive), so this project can't be added to the Tools page right now.")
+        return
+    if kd.promoted_tool(tools_df, name) is not None:
+        st.checkbox(label, value=True, disabled=True, key=f"gpromoted_{name}",
+                    help="This can't be unticked. If the tool is no longer wanted, retire it on "
+                         "the Tools & AI Skills page (Status, on its card); it keeps its hours.")
+        return
+    if not st.checkbox(label, key=f"gpromote_{name}",
+                       help="Opens a short form that adds it to the Tools & AI Skills page as "
+                            "well. The project stays here."):
+        return
+    try:
+        overview = kcache.load_gains_sheets()["Overview"] if kd.GAINS_PATH.exists() else None
+    except (FileNotFoundError, PermissionError):
+        overview = None  # the save itself refuses while gains.xlsx can't be read
+    problem = kge.promotion_problem(name, tools_df, goals_df, overview)
+    if problem:
+        st.warning(problem, icon="⚠️")
+        return
+    with st.form(f"promote_goal_{name}"):
+        st.caption(f"Adds a tool called **{name}**, copying this project's saved description, "
+                   "limitations and future gain. Type of tool, Built in and Use are needed.")
+        picked = {}
+        for container, col in zip(st.columns(3), ("Type of tool", "Built in", "Use")):
+            picked[col] = (container.selectbox(
+                col, sorted({_clean(v) for v in tools_df[col]} - {""}), index=None,
+                key=f"gpromote_{col}_{name}", accept_new_options=True,
+                placeholder="pick one, or type a new value",
+            ) or "").strip()
+        delivered = st.checkbox(
+            "Delivered", value=bool(row.get("Delivered", False)), key=f"gpromote_delivered_{name}",
+            help="The tool was handed off to someone outside this workflow. Starts as the "
+                 "project has it.",
+        )
+        delivered_to = st.text_input(
+            "Delivered to", value=_clean(row.get("Delivered to")), key=f"gpromote_delto_{name}",
+            placeholder="who/what group or person it was handed off to",
+            help="Saved either way; shown as delivered only once Delivered is ticked.",
+        )
+        active = st.checkbox("Active in ADA use", value=True, key=f"gpromote_active_{name}")
+        available = st.checkbox(
+            "Available to internal users", key=f"gpromote_avail_{name}",
+            help="Internal users can get and use it today. Not the same as Delivered "
+                 "(handed off outside this workflow).",
+        )
+        how_to_get = st.text_input(
+            "How to get it", key=f"gpromote_how_{name}",
+            placeholder="shared folder, repo URL or Claude skill name",
+            help="Saved either way; shown only once Available to internal users is ticked.",
+        )
+        if st.form_submit_button("Create the tool", icon=":material/handyman:"):
+            missing = [col for col, value in picked.items() if not value]
+            if missing:
+                st.error("Not saved: fill in " + ", ".join(missing) + ".")
+            elif kge.grid_has_unsaved_edits("goals_editor"):
+                st.error(kge.UNSAVED_GRID_MSG)
+            else:
+                try:
+                    problem = kge.promote_project(row, {
+                        "type_of_tool": picked["Type of tool"], "built_in": picked["Built in"],
+                        "use": picked["Use"], "delivered": delivered,
+                        "delivered_to": delivered_to.strip(), "active": active,
+                        "available": available, "how_to_get": how_to_get.strip(),
+                    })
+                except (PermissionError, kd.PartialSaveError) as exc:
+                    st.error(kge.save_error_message(exc))
+                else:
+                    if problem:
+                        st.error(problem)
+                    else:
+                        st.rerun()
+
+
 def render_goal_editor(goals_df, row, project_names):
     """Edit everything about the selected special project in place -- including its name,
     which also moves its task checklist so the tasks follow the rename."""
@@ -594,8 +663,15 @@ def render_goal_editor(goals_df, row, project_names):
     if not st.toggle("✏️ Edit this project", key=toggle_key):
         return
 
+    try:
+        is_tool = kd.promoted_tool(kcache.load_tools(), old_name) is not None
+    except (FileNotFoundError, PermissionError):
+        is_tool = False
+
     with st.form(f"edit_goal_{key}"):
-        new_name = st.text_input("Project name", value=old_name, key=f"gname_{key}")
+        new_name = st.text_input(
+            "Project name", value=old_name, key=f"gname_{key}",
+            help="Also renames its tool on Tools & AI Skills." if is_tool else None)
 
         type_col, field_col = st.columns(2)
         type_choices = type_options if current_type in type_options else [current_type] + type_options
@@ -650,9 +726,8 @@ def render_goal_editor(goals_df, row, project_names):
         # on the Reuse sheet's own lineage via the new project's "Grew out of", not here).
         # Delivered is its own independent flag below, handed off to someone outside this
         # workflow -- who, goes under "Delivered to", which stays editable no matter what
-        # Status says. "Finished"/Completed is what the Gains page actually reads as this
-        # project's own Delivered state (kd._decide_state) -- Status here never feeds that
-        # call. The axes are all independent and every combination is real: a project can
+        # Status says. The Gains page reads this project as Delivered from that tick or from
+        # "Finished"/Completed (kd._decide_state) -- Status here never feeds that call. The axes are all independent and every combination is real: a project can
         # be Deprecated without ever finishing (abandoned/superseded mid-way), finished and
         # only later marked Deprecated (its result superseded after the fact), or finished
         # with no Status set at all -- nothing here gates or clears the other. The field's
@@ -672,7 +747,9 @@ def render_goal_editor(goals_df, row, project_names):
                  "is independent of this tag entirely -- a project can be handed off "
                  "externally and *separately* retired internally, or neither, or both. A "
                  "project can be Deprecated without ever finishing, or finished and only "
-                 "later marked Deprecated.",
+                 "later marked Deprecated."
+                 + (" This project is also a tool, so Gains & Outputs goes by the tool's own "
+                    "Status, not this one." if is_tool else ""),
         )
         why_deprecated = st.text_input(
             "Why deprecated", value=_clean(row.get("Why deprecated")), key=f"gwhy_{key}",
@@ -683,7 +760,9 @@ def render_goal_editor(goals_df, row, project_names):
             "Delivered", value=bool(row.get("Delivered", False)), key=f"gdelivered_{key}",
             help="Handed off to someone outside this workflow -- independent of Status "
                  "above: a project can be Delivered externally and *separately* retired "
-                 "internally (Deprecated or Evolved to other tool), or neither, or both.",
+                 "internally (Deprecated or Evolved to other tool), or neither, or both. On "
+                 "Gains & Outputs it counts as Delivered, and until the project is finished "
+                 "also as in use & developing.",
         )
         delivered_to = st.text_input(
             "Delivered to", value=_clean(row.get("Delivered to")), key=f"gdelto_{key}",
@@ -723,6 +802,9 @@ def render_goal_editor(goals_df, row, project_names):
                 st.error("Project name can't be empty.")
             elif clean_name != old_name and kd.name_taken(clean_name, others):
                 st.error(f"Another project is already called \"{clean_name}\" — pick a different name.")
+            elif not kd.name_taken(clean_name, [old_name]) and (problem := kd.shared_name_problem(
+                    projects=[(clean_name, old_name)])):
+                st.error(problem)
             elif clean_name != old_name and not TASKS_READABLE:
                 st.error(RENAME_BLOCKED)
             elif kge.grid_has_unsaved_edits("goals_editor"):
@@ -757,26 +839,16 @@ def render_goal_editor(goals_df, row, project_names):
                 for col, value in stars.items():
                     edited.loc[mask, col] = value
                 try:
-                    kd.save_goals(edited)
-                except PermissionError:
-                    st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel "
-                             "(or locked by OneDrive). Close it and save again.")
+                    warning, tool_renames, _ = kge.save_project_sheet(
+                        edited, [(old_name, clean_name)] if clean_name != old_name else [])
+                except (PermissionError, kd.PartialSaveError) as exc:
+                    st.error(kge.save_error_message(exc))
                 else:
+                    if warning:
+                        st.session_state["tasks_save_warning"] = warning
                     if clean_name != old_name:
-                        problems = [_move_checklist(old_name, clean_name)]
-                        try:
-                            kge.rename_development(old_name, clean_name)
-                        except PermissionError:
-                            problems.append(
-                                f"Ratings saved, but couldn't rename \"{old_name}\" to "
-                                f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
-                                "locked by OneDrive). Close it, then change the name by hand in "
-                                "the Project column of its Overview sheet."
-                            )
-                        if any(problems):
-                            st.session_state["gains_rename_warning"] = "\n\n".join(
-                                p for p in problems if p)
                         st.session_state["_renamed_to"] = clean_name
+                        kge.follow_selection(tool_renames=tool_renames)
                     # The ratings grid below caches its own edits against the old values.
                     st.session_state.pop("goals_editor", None)
                     # Close the panel so a successful save is unambiguous. This can't assign
@@ -791,6 +863,8 @@ def render_goal_editor(goals_df, row, project_names):
                     st.session_state[f"_close_{toggle_key}"] = True
                     st.success("Saved. Reloading...")
                     st.rerun()
+
+    render_promotion(row)
 
 
 # The 0.82rem shrink that used to live here was compensating for the tasks panel sitting in a
@@ -938,14 +1012,21 @@ if gains_rename_warning:
     st.warning(gains_rename_warning, icon="⚠️")
 goals_deleted_warning = st.session_state.pop("goals_deleted_warning", None)
 if goals_deleted_warning:
+    deleted, carried = goals_deleted_warning
+    message = "Removed from Special_Projects_Ratings.xlsx: " + ", ".join(deleted) + "."
+    if carried:
+        message += "".join(
+            f" The tool **{tool}** carries on by itself on the **Tools & AI Skills** page, with "
+            "the same gains row and history." for _, tool in carried)
+    others = [n for n in deleted if n not in [project for project, _ in carried]]
+    if others:
+        message += (
+            f" Any gains-store row of {', '.join(others)} was left exactly as it was -- "
+            "deleting a project here doesn't remove it from gains.xlsx. Go to **Gains & "
+            "Outputs** if you want to decide what happens to that history.")
     st.warning(
-        "Removed from Special_Projects_Ratings.xlsx: " + ", ".join(goals_deleted_warning)
-        + ". Their gains-store row(s), if any, were left exactly as they were -- deleting a "
-        "project here doesn't touch gains.xlsx one way or the other. Go to **Gains & Outputs** "
-        "if you want to decide what happens to that history. Any task checklist was kept too: it "
-        "is hidden while no project has that name, and comes back if one is added again.",
-        icon="⚠️",
-    )
+        message + " Any task checklist was kept too: it is hidden while no project has that "
+        "name, and comes back if one is added again.", icon="⚠️")
 
 with nav_slot:
     page_nav([(label, aid) for label, aid, needs_rows in PAGE_NAV
@@ -1046,8 +1127,12 @@ else:
 
     # Full width, stacked -- the card, with its edit forms inside it as on the Tools page, then
     # the checklist and its own per-project predicted timeline.
+    try:
+        also_tool = kd.promoted_tool(kcache.load_tools(), selected_name) is not None
+    except (FileNotFoundError, PermissionError):
+        also_tool = False
     with st.container(key="sp_project_card", border=True):
-        render_card(row, sched_tasks.get(selected_name, []), _collab_lookup)
+        render_card(row, sched_tasks.get(selected_name, []), _collab_lookup, also_tool)
         if not READONLY:
             render_goal_editor(goals_df, row, project_names)
             # Same control as every Tool card: one development's Reuse row, which is also the
@@ -1122,8 +1207,9 @@ else:
                 editor_state = st.session_state.get("goals_editor", {})
                 orig_names = edit_df["Project"].astype(str).str.strip()
                 renames = []
+                removed = editor_state.get("deleted_rows") or []
                 for pos, changes in (editor_state.get("edited_rows") or {}).items():
-                    if "Project" not in changes or pos not in orig_names.index:
+                    if "Project" not in changes or pos not in orig_names.index or pos in removed:
                         continue
                     old, new = orig_names.loc[pos], str(changes["Project"]).strip()
                     if old and new and old != new:
@@ -1142,31 +1228,30 @@ else:
                 blank = edited["Project"].fillna("").astype(str).str.strip().isin(["", "nan", "None"])
                 name_problem = ("Not saved: a row has an empty project name. Give it a name, or delete "
                                 "the row, then save again." if blank.any()
-                                else kd.grid_name_problem(orig_names, edited["Project"], renames))
+                                else kd.grid_name_problem(orig_names, edited["Project"], renames)
+                                or kd.shared_name_problem(projects=[
+                                    (new, old) for old, new in renames
+                                    if not kd.name_taken(new, [old])
+                                ] + [(name, "") for name in new_names]))
                 if not name_problem and renames and not TASKS_READABLE:
                     name_problem = RENAME_BLOCKED
                 if name_problem:
                     st.error(name_problem)
                 else:
                     try:
-                        kd.save_goals(kd.keep_unreadable_goal_dates(
-                            edited, goals_df, editor_state.get("edited_rows") or {}))
-                    except PermissionError:
-                        st.error("Couldn't save — Special_Projects_Ratings.xlsx is open in Excel (or "
-                                 "locked by OneDrive). Close it and click Save again; your edits are "
-                                 "still in the table above.")
+                        warning, tool_renames, carried = kge.save_project_sheet(
+                            kd.keep_unreadable_goal_dates(
+                                edited, goals_df, editor_state.get("edited_rows") or {}),
+                            renames,
+                            [n for n in deleted_names if not kd.name_taken(n, edited["Project"])])
+                    except (PermissionError, kd.PartialSaveError) as exc:
+                        st.error(kge.save_error_message(exc)
+                                 + " Your edits are still in the table above.")
                     else:
+                        if warning:
+                            st.session_state["tasks_save_warning"] = warning
+                        kge.follow_selection(renames, tool_renames)
                         problems = []
-                        for old, new in renames:
-                            problem = _move_checklist(old, new)
-                            if problem:
-                                problems.append(problem)
-                            try:
-                                kge.rename_development(old, new)
-                            except PermissionError:
-                                problems.append(f"Ratings saved, but couldn't rename \"{old}\" to \"{new}\" "
-                                                "in gains.xlsx -- it's open in Excel (or locked by "
-                                                "OneDrive). Rename it there by hand once it's closed.")
                         for name in new_names:
                             try:
                                 kge.add_development(name, "Special Project", "", "", "")
@@ -1177,12 +1262,11 @@ else:
                         if problems:
                             # Parked, not drawn here: the rerun below would wipe it.
                             st.session_state["gains_rename_warning"] = "\n\n".join(problems)
-                        # Deleting a project here never touches gains.xlsx -- whether an orphaned
-                        # gains-store row should then be removed or kept as history is the user's call,
-                        # not a default to guess at (unlike a rename or a genuinely new row, both of
-                        # which have one obviously-right thing to do).
+                        # Deleting a project never removes its gains.xlsx row: whether an orphaned
+                        # one should go or stay as history is the user's call, not a default to guess
+                        # at. A promoted project's row isn't orphaned: it passes to its tool.
                         if deleted_names:
-                            st.session_state["goals_deleted_warning"] = deleted_names
+                            st.session_state["goals_deleted_warning"] = (deleted_names, carried)
                         st.success("Saved. Reloading...")
                         st.rerun()
 
@@ -1197,11 +1281,14 @@ else:
                    "Special project name tag. Hover a bar to see which project(s) that time was "
                    "logged under, or which retired tools it came from.")
         try:
-            retired_tools = kd.retired_tool_lineage(kcache.load_tools(), kcache.load_expected_gains())
+            hours_tools = kcache.load_tools()
+            retired_tools = kd.retired_tool_lineage(hours_tools, kcache.load_expected_gains())
         except (FileNotFoundError, PermissionError):
-            retired_tools = None
+            hours_tools = retired_tools = None
         st.plotly_chart(
-            kc.fig_hours_by_special_project(timelog_df, retired_tools), width="stretch",
+            kc.fig_hours_by_special_project(timelog_df, retired_tools,
+                                            promoted=kd.promoted_pairs(hours_tools)),
+            width="stretch",
             alt="Bar chart of hours actually tracked against each special project, with any "
                 "Maintenance time as its own bar beside build time and time from a retired tool "
                 "stacked under the project it evolved into, ordered by total hours.",

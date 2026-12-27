@@ -986,9 +986,9 @@ GAIN_COLUMNS = [
 # Lineage ("Came from: user projects" naming ANOTHER development by its own ID here, not a user
 # project) gives two development-to-development chains: QC Dashboard (a TOOL) -> Dataset
 # Browser, and Request Triage Tool -> Template Library -- so the evolution tree has real edges
-# to draw instead of the empty state. One of them is written "T01 (output)" rather than plain
-# "T01": the Dataset Browser came OUT of the QC Dashboard, which carries on, where Template
-# Library replaced the Request Triage Tool. The tree draws the two with different arrows. Served/came-from ids are real FAKE_PROJECT_TAGS, so the
+# to draw instead of the empty state. The tree draws them with different arrows, from the
+# parent's retirement tag: the QC Dashboard carries on, so it "led to" the Dataset Browser,
+# where Template Library "replaced" the retired Request Triage Tool. Served/came-from ids are real FAKE_PROJECT_TAGS, so the
 # project-tracker join resolves them instead of leaving them "unmatched".
 EXPECTED_GAINS_OVERVIEW = [
     # Project, Category, Goal, Status, Output level, Expected gains,
@@ -1019,7 +1019,7 @@ EXPECTED_GAINS_OVERVIEW = [
      "Internal ADA", "Internal dataset exploration; early AI-assisted QC'd-dataset browsing.",
      [True, False, False, False, False],
      ["Internal management", "AI skills (Bigorna Project)"],
-     "T01 (output)", "", "Not defined", "Project-specific"),
+     "T01", "", "Not defined", "Project-specific"),
     ("Snippet Library", "Special Project", "03 - Build internal tooling", "Completed",
      "Internal Worker", "Faster onboarding via reusable code snippets; builds user capacitation.",
      [True, False, False, False, True],
@@ -1099,12 +1099,9 @@ def build_expected_gains():
             assert name in tool_names, f"{name!r} (gains workbook) isn't a TOOLS name"
     for cell in (row[8] for row in EXPECTED_GAINS_OVERVIEW):
         for tok in (t.strip() for t in cell.split(",") if t.strip()):
-            # A lineage parent can carry its relation in brackets ("T01 (output)"); the id
-            # is what has to be real, so check the token with the relation stripped off.
-            bare = tok[:tok.rindex("(")].strip() if tok.endswith(")") and "(" in tok else tok
-            if bare in EXPECTED_GAINS_IDS.values() or bare in RETIRED_TOOLS:
+            if tok in EXPECTED_GAINS_IDS.values() or tok in RETIRED_TOOLS:
                 continue  # a lineage reference to another development, not a project tag
-            assert bare in FAKE_PROJECT_TAGS, f"{tok!r} (Came from) isn't a FAKE_PROJECT_TAGS tag"
+            assert tok in FAKE_PROJECT_TAGS, f"{tok!r} (Came from) isn't a FAKE_PROJECT_TAGS tag"
     for cell in (row[9] for row in EXPECTED_GAINS_OVERVIEW):
         for tok in (t.strip() for t in cell.split(",") if t.strip()):
             assert tok in FAKE_PROJECT_TAGS, f"{tok!r} (served) isn't a FAKE_PROJECT_TAGS tag"

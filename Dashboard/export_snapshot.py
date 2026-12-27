@@ -268,6 +268,11 @@ RUNTIME_JS = """
     state.tab = fromHash;
   }
 
+  // A chart inside a collapsed section has no width to draw into until it is opened.
+  document.querySelectorAll("details").forEach(function (d) {
+    d.addEventListener("toggle", drawVisible);
+  });
+
   var mq = window.matchMedia("(prefers-color-scheme: dark)");
   if (mq.addEventListener) mq.addEventListener("change", function () { setTimeout(drawVisible, 60); });
   new MutationObserver(function () { setTimeout(drawVisible, 60); })
@@ -693,6 +698,10 @@ def special_panel():
         goals_df = pd.DataFrame()
     all_tasks = kd.load_project_tasks()
     kd.sync_tasks_excel(all_tasks)  # catch the Excel mirror up if editing left it behind
+    try:
+        tools_df = kd.load_tools()
+    except (FileNotFoundError, PermissionError):
+        tools_df = None
     body = ['<h2>Special projects</h2>']
     if not len(goals_df):
         body.append(note("No special projects rated yet."))
@@ -736,7 +745,9 @@ def special_panel():
                          if pred else "")
         progress = f'<div class="meta">{done_n}/{len(tasks)} tasks done</div>' if tasks else ""
         tick = "✅ " if row.get("_finished") else ""
-        card = (f'<div class="card"><h4>{tick}{esc(name)}</h4>'
+        also_tool = tools_df is not None and kd.promoted_tool(tools_df, name) is not None
+        tool_html = '<div class="meta">🛠️ Also a tool</div>' if also_tool else ""
+        card = (f'<div class="card"><h4>{tick}{esc(name)}</h4>{tool_html}'
                 f'<div class="meta">{esc(row.get("Goal"))}<br>{stars}</div>'
                 f"<ul>{desc_items}</ul>{pred_html}{progress}"
                 f'<ul class="tasks">{"".join(task_items)}</ul></div>')
@@ -789,8 +800,15 @@ def tool_card(row, successors=()):
     if bool(row.get("Delivered", False)):
         delivered_to = clean(row["Delivered to"])
         bits.append(f"📦 Delivered to {delivered_to}" if delivered_to else "📦 Delivered")
+    if bool(row.get("Available internally", False)):
+        how = clean(row["How to get it"])
+        bits.append("🔑 Available to internal users" + (f" — {how}" if how else ""))
     if not retired and not bool(row.get("Active", True)):
         bits.append("⏸️ Not active in ADA use")
+    source = clean(row.get(kd.PROMOTED_FROM_COL, ""))
+    if source:
+        same = kd.name_taken(source, [clean(row["Name"])])
+        bits.append("From special project" + ("" if same else f" {source}"))
     status_html = f'<div class="meta">{esc(" · ".join(bits))}</div>' if bits else ""
 
     meta = " · ".join(p for p in (
@@ -838,27 +856,29 @@ def tools_panel(tl_palette, df):
 
     # Same rule as the live page (3_Tools.py, n_ai_skills): "Tool-AI" counts as an AI Skill.
     n_ai = int(active_tools["Type of tool"].astype(str).str.contains(r"AI Skill|Tool-AI", case=False, na=False).sum())
-    types = active_tools["Type of tool"].astype(str).str.strip().replace("nan", "")
     built_vals = active_tools["Built in"].astype(str).str.strip().replace("nan", "")
     latest_period = max((v for v in built_vals if v), default="")
     body.append(tiles(
         tile("Tools built", len(active_tools),
              f"{len(retired_tools)} retired" if len(retired_tools) else ""),
         tile("AI Skills", n_ai),
-        tile("Tool types", int(types.replace("", pd.NA).nunique(dropna=True))),
+        tile("Other tools", len(active_tools) - n_ai),
         tile(f"Built in {latest_period}" if latest_period else "Built this period",
              int((built_vals == latest_period).sum()) if latest_period else 0),
     ))
     body.append(note("Hours actually spent on each tool/AI Skill, from the personal time log's "
-                     "Tool/AI name tag. Hover a bar to see which project(s) that time was logged "
-                     "under, or which retired tools it came from."))
+                     "Tool/AI name tag, plus all of a promoted tool's special-project time. An "
+                     "hour of it that also names another tool is on both bars. Hover a bar to "
+                     "see where it came from."))
     try:
         gains = kd.load_expected_gains(kd.load_goals(), tools_df,
                                        kd.build_project_lookup(kd.discover_periods()))
     except (FileNotFoundError, PermissionError):
         gains = None
     retired_lineage = kd.retired_tool_lineage(tools_df, gains)
-    body.append(fig(lambda d: kc.fig_hours_by_tool(df, retired_lineage)))
+    body.append(fig(lambda d: kc.fig_hours_by_tool(df, retired_lineage, overlap_note=False,
+                                                    promoted=kd.promoted_pairs(tools_df),
+                                                    listed=tools_df["Name"])))
     body.append('<div class="grid-2">'
                 + fig(lambda d: kc.fig_tools_counts(active_tools["Type of tool"], "By type of tool",
                                                     tl_palette(d)[0], names=active_tools["Name"]))
@@ -922,15 +942,21 @@ def gains_panel():
                      "to deliver -- and how much of that is already being delivered, vs. "
                      "still ahead."))
 
-    n_dev = len(developments)
-    n_delivered = int((developments["state"] == "Delivered").sum())
-    n_in_use = int((developments["state"] == "In use").sum())
-    n_potential = int((developments["state"] == "Potential").sum())
+    # Retired developments are neither counted nor drawn with the rest, as on page 5. The
+    # plain-Deprecated ones get the same collapsed section of their own.
+    live = developments[~developments["retired"]]
+    shelved = developments[developments["retired"] & developments["only_deprecated"]]
+    live_long = gains_long[gains_long["ID"].isin(live["ID"])]
+    n_dev = len(live)
+    n_delivered = int((live["state"] == "Delivered").sum())
+    n_developing = int(live["still_developing"].sum())
+    n_in_use = int((live["state"] == "In use").sum()) + n_developing
+    n_potential = int((live["state"] == "Potential").sum())
     n_gain_types = len(gain_summary)
-    n_untouched = int((gain_summary["n_active"] == 0).sum())
-    n_built_out = int(reuse["came_from_n"].notna().sum())
-    n_external = int(developments["External users"].sum())
-    n_market = int(developments["Market-equivalent value"].sum())
+    n_untouched = n_gain_types - live_long.loc[live_long["active"], "Gain"].nunique()
+    n_built_out = int(reuse.loc[reuse["ID"].isin(live["ID"]), "came_from_n"].notna().sum())
+    n_external = int(live["External users"].sum())
+    n_market = int(live["Market-equivalent value"].sum())
 
     body.append(tiles(
         tile("Developments", n_dev),
@@ -938,6 +964,9 @@ def gains_panel():
         tile(in_use_label, n_in_use),
         tile("Still potential", n_potential),
     ))
+    if n_developing:
+        body.append(note(f"{n_developing} delivered Special Project(s) still being developed "
+                         f"count under both Delivered and {esc(in_use_label)}."))
     body.append(tiles(
         tile("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}"),
         tile("Built out of real user projects", n_built_out),
@@ -947,15 +976,24 @@ def gains_panel():
 
     body.append("<h3>What delivers what</h3>")
     body.append(fig(lambda d: kc.fig_gains_matrix(
-        gains_long, developments, state_colors(d), gain_columns, gain_groups, group_colors(d))))
+        live_long, live, state_colors(d), gain_columns, gain_groups, group_colors(d))))
+    if len(shelved):
+        shelved_long = gains_long[gains_long["ID"].isin(shelved["ID"])]
+        body.append(f"<details><summary>🗃️ Retired developments ({len(shelved)})</summary>"
+                    + note("Tagged Deprecated — left out of the grid above, kept here for "
+                           "the record.")
+                    + fig(lambda d: kc.fig_gains_matrix(
+                        shelved_long, shelved, state_colors(d), gain_columns, gain_groups,
+                        group_colors(d)))
+                    + "</details>")
 
     body.append("<h3>Audience &amp; outputs</h3>")
     # audience_coverage/reuse_coverage live in kpi_data.py (moved from this page) so the
     # subtitle numbers the chart shows can never drift from the page's own working -- see
     # their docstrings for why the counts don't just add up to every development.
-    aud_subtitle, _ = kd.audience_coverage(developments)
+    aud_subtitle, _ = kd.audience_coverage(live)
     body.append(fig(lambda d: kc.fig_audience_outputs(
-        developments, state_colors(d), ada_color(d), subtitle=aud_subtitle)))
+        live, state_colors(d), ada_color(d), subtitle=aud_subtitle)))
 
     body.append("<h3>Value potential</h3>")
     body.append(note("Researched market prices for what an equivalent service would cost "
@@ -995,7 +1033,7 @@ def gains_panel():
     # note instead of an empty chart.
     n_evolved = int(reuse["came_from_developments"].map(len).sum())
     if not n_evolved:
-        body.append(note("No development has evolved into another yet — every "
+        body.append(note("No development has grown out of another yet — every "
                          "<strong>Came from</strong> entry on the Reuse sheet today names a "
                          "user project, never another development/tool."))
     else:

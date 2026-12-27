@@ -26,6 +26,10 @@ is shared by all 16 cards on the Tools page rather than one read per card), and 
 that mtime, so the next rerun picks the change up with no explicit cache clearing anywhere.
 """
 
+import zipfile
+from functools import partial
+from pathlib import Path
+
 import pandas as pd
 import streamlit as st
 
@@ -88,17 +92,17 @@ def _parent_options(overview, tools_df, exclude_id):
     its own id, e.g. SP01 -- stable across renames) and a live tool with no row here at all
     (written by name, e.g. variant-highlighter-skill -- which is how a retired tool that a
     tracked development grew out of gets onto the lineage tree without needing gains of its
-    own). `exclude_id` keeps a development out of its own parent list."""
+    own). `exclude_id` keeps a development out of its own parent list, under its id and as a
+    tool alike. A promoted tool is tracked under its project's name, whatever it is called."""
     options, seen = {}, set()
     for _, row in overview.iterrows():
-        if row["ID"] == exclude_id:
-            continue
-        options[f"{row['Project']}  ·  {row['ID']}"] = row["ID"]
         seen |= kd._name_variants(row["Project"])
+        if row["ID"] != exclude_id:
+            options[f"{row['Project']}  ·  {row['ID']}"] = row["ID"]
     if tools_df is not None:
-        for name in tools_df["Name"]:
-            name = _clean(name)
-            if not name or kd._name_variants(name) & seen:
+        for _, tool in tools_df.iterrows():
+            name = _clean(tool["Name"])
+            if not name or kd._name_variants(kd.development_name(tool)) & seen:
                 continue
             options[f"{name}  ·  not tracked here"] = name
     return options
@@ -152,7 +156,7 @@ def _own_default(widget_key, tokens, options):
 
 
 def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
-                output_tokens=(), collab_level=None):
+                collab_level=None):
     """Write one Reuse row back. Both lists go into the SAME "Came from" cell -- user project
     ids and lineage parents are one column by design (kd._classify_lineage_token sorts them
     out on read), with the ids first so the cell still reads naturally in Excel.
@@ -182,15 +186,9 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
                  "User projects served (n)"):
         if col in reuse.columns:
             reuse[col] = reuse[col].astype(object)
-    # A parent this development is an OUTPUT of is written "SP01 (output)"; one it evolved
-    # from is written bare, which is what every token meant before relations existed.
-    written_parents = [
-        kd.format_lineage_token(t, kd.LINEAGE_OUTPUT if t in output_tokens else kd.LINEAGE_EVOLVED)
-        for t in parent_tokens
-    ]
     had_ids = any(kd._USER_PROJECT_ID_RE.match(t) for t in
                   _split_tokens(reuse.loc[mask, "Came from: user projects"].iloc[0]))
-    reuse.loc[mask, "Came from: user projects"] = ", ".join(project_ids + written_parents)
+    reuse.loc[mask, "Came from: user projects"] = ", ".join(project_ids + list(parent_tokens))
     reuse.loc[mask, "User projects served: list"] = ", ".join(serves_ids)
     if project_ids:
         reuse.loc[mask, "Came from (n)"] = len(project_ids)
@@ -206,29 +204,55 @@ def _save_reuse(dev_id, project_ids, parent_tokens, serves_ids, constant_use,
     kd.save_gains_sheets(sheets)
 
 
+def _live_rows(name, tools_df, goals_df):
+    """(tools.xlsx row, ratings row) for a live tool / Special Project NAME, matched through
+    kd._name_variants; None for a table that doesn't know it."""
+    wanted = kd._name_variants(name)
+
+    def first_match(df, name_col, name_of):
+        if df is None or name_col not in getattr(df, "columns", []):
+            return None
+        return next((row for _, row in df.iterrows()
+                     if kd._name_variants(name_of(row)) & wanted), None)
+
+    return (first_match(tools_df, "Name", kd.development_name),
+            first_match(goals_df, "Project", lambda row: row["Project"]))
+
+
+def _is_retired(name, tools_df, goals_df):
+    """True if a live tool / Special Project is tagged Deprecated or Evolved to other tool --
+    the Gains page's rule, so a promoted one is judged by its tool's tag alone."""
+    tool, project = _live_rows(name, tools_df, goals_df)
+    if tool is not None and kd._clean_text(tool.get(kd.PROMOTED_FROM_COL)):
+        project = None
+    return any(kd._norm_name(_clean(row.get("Status"))) in kd._RETIREMENT_TAGS
+               for row in (tool, project) if row is not None)
+
+
 def _live_facts(name, tools_df, goals_df):
     """(delivered, delivered_to) for a live tool / Special Project NAME -- tools.xlsx first,
-    then the ratings sheet, matched through kd._name_variants (a label is realistically one or
-    the other, never both). The same two live columns kd._parent_live_facts reads for the
-    lineage tree's hover text; read here because "Delivered" lives only in those live tables,
-    never in the gains store.
+    then the ratings sheet, matched through kd._name_variants. The same two live columns
+    kd._parent_live_facts reads for the lineage tree's hover text; read here because
+    "Delivered" lives only in those live tables, never in the gains store.
+
+    A promoted development (kd.PROMOTED_FROM_COL) has a row in both, so it is Delivered if
+    either says so, and the tool's "Delivered to" comes first. Any other name is realistically
+    in one table only, and the first match answers.
 
     Returns (False, "") for a name neither table knows -- which is also the honest answer for
     a parent that simply has nothing to hand down."""
-    wanted = kd._name_variants(name)
-    for df, name_col in ((tools_df, "Name"), (goals_df, "Project")):
-        if df is None or name_col not in getattr(df, "columns", []):
-            continue
-        for _, row in df.iterrows():
-            if kd._name_variants(row[name_col]) & wanted:
-                delivered = bool(row.get("Delivered", False))
-                # An unticked row's "Delivered to" is only a planned recipient.
-                return delivered, _clean(row.get("Delivered to")) if delivered else ""
-    return False, ""
+    tool, project = _live_rows(name, tools_df, goals_df)
+    rows = [row for row in (tool, project) if row is not None]
+    if tool is None or not kd._clean_text(tool.get(kd.PROMOTED_FROM_COL)):
+        rows = rows[:1]
+    # An unticked row's "Delivered to" is only a planned recipient.
+    delivered = [row for row in rows if bool(row.get("Delivered", False))]
+    recipients = (_clean(row.get("Delivered to")) for row in delivered)
+    return bool(delivered), next((r for r in recipients if r), "")
 
 
 def _parent_carryover(parent_tokens, overview, reuse_sheet, tools_df, goals_df):
-    """What a set of EVOLVED lineage parents has to hand down to the child that replaced them,
+    """What a set of RETIRED lineage parents has to hand down to the child that replaced them,
     as {"projects", "serves", "delivered", "delivered_to", "names"} -- MERGED with whatever the
     child already has (the caller adds these to the child's own current picks, never replacing
     them), since the same real user project can legitimately sit on both rows.
@@ -316,15 +340,21 @@ def _save_delivered(name, delivered_to, tools_df, goals_df):
 
     "Delivered to" is only written into a cell that is still BLANK -- a child that was already
     handed off to someone of its own keeps its own text; the parent's is history, not a
-    correction. Delivered itself is only ever set True here, never cleared."""
+    correction. Delivered itself is only ever set True here, never cleared.
+
+    A promoted tool is found by its project's name (kd.development_name), so one renamed by
+    hand still gets the tick rather than its project: the tool is the live record. Either
+    row's own tick counts as Delivered (kd._decide_state)."""
     wanted = kd._name_variants(name)
-    for df, name_col, save, filename, grid_key in (
-        (tools_df, "Name", kd.save_tools, "tools.xlsx", "tools_editor"),
-        (goals_df, "Project", kd.save_goals, "Special_Projects_Ratings.xlsx", "goals_editor"),
+    for df, name_col, name_of, save, filename, grid_key in (
+        (tools_df, "Name", kd.development_name, kd.save_tools, "tools.xlsx", "tools_editor"),
+        (goals_df, "Project", lambda row: row["Project"], kd.save_goals,
+         "Special_Projects_Ratings.xlsx", "goals_editor"),
     ):
         if df is None or name_col not in getattr(df, "columns", []):
             continue
-        mask = df[name_col].map(lambda n: bool(kd._name_variants(n) & wanted))
+        mask = pd.Series([bool(kd._name_variants(name_of(row)) & wanted)
+                          for _, row in df.iterrows()], index=df.index, dtype=bool)
         if not mask.any():
             continue
         edited = df.copy()
@@ -343,16 +373,28 @@ def _save_delivered(name, delivered_to, tools_df, goals_df):
     return None
 
 
+def _project_name(name):
+    """kd.tagged_project_name against the live sheets; `name` itself if either can't be read."""
+    try:
+        return kd.tagged_project_name(name, kd.load_tools(), kd.load_goals())
+    except (FileNotFoundError, PermissionError):
+        return name
+
+
 def add_development(name, category, goal, status, output_level):
     """Give a live tool / Special Project a row in the gains store, and return its id. A name
     that already has a row (a tool deleted from tools.xlsx, then added again) keeps that one:
-    cards find their row by name, so a second would be unreachable and counted twice.
+    cards find their row by name, so a second would be unreachable and counted twice. A
+    promoted tool's name stands for its project, so it never gets a row of its own.
 
     Adds the row to Overview, Gains and Reuse together -- all three are keyed by ID and the
     page joins across them, so a development present in one and missing from another is the
     one state that actually breaks a chart. Gains and Reuse start empty: a new development
     claims no gains until someone ticks them, which is the honest default and is exactly what
     the grid is for. Value stays untouched -- most developments never get a price."""
+    project = _project_name(name)
+    if project != name:
+        name, category = project, "Special Project"
     sheets = kd.load_gains_sheets()
     overview = sheets["Overview"]
     existing = _dev_row(name, overview)
@@ -389,8 +431,8 @@ def rename_development(old_name, new_name):
 
     Returns True if a matching row was found and renamed, False if this name has no row yet
     (nothing to do -- same as kd.rename_project_tasks' own no-op shape). May raise
-    PermissionError if gains.xlsx is open in Excel/locked; callers already catch that for their
-    own save and can fold this one into the same message."""
+    PermissionError if gains.xlsx is open in Excel/locked. The pages call it through
+    save_project_sheet / save_tool_sheet, so a failure here undoes their save too."""
     old_name, new_name = str(old_name).strip(), str(new_name).strip()
     if not new_name or old_name == new_name:
         return False
@@ -402,6 +444,160 @@ def rename_development(old_name, new_name):
     overview.loc[overview["ID"] == row["ID"], "Project"] = new_name
     kd.save_gains_sheets(sheets)
     return True
+
+
+# --- Saves that follow a name across files --------------------------------------------------
+# One name joins the ratings sheet, tools.xlsx, gains.xlsx and the task checklists. A rename, a
+# promotion or the deletion of a promoted project changes several of them: all or none
+# (kd.save_all_or_nothing).
+
+def _read_for_save(load, path):
+    """A file a save has to follow, or None if there is no such file. One that can't be read
+    stops the save before anything is written."""
+    try:
+        return load()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        raise kd.FilesLockedError([path]) from exc
+
+
+def _release_development(project, tool_name):
+    """A promoted project was deleted: its gains row carries on under its tool, as a "Tools"
+    row. The ID stays, because lineage refers to it."""
+    sheets = kd.load_gains_sheets()
+    overview = sheets["Overview"]
+    row = _dev_row(project, overview)
+    if row is None:
+        return
+    overview.loc[overview["ID"] == row["ID"], ["Category", "Project"]] = ["Tools", tool_name]
+    kd.save_gains_sheets(sheets)
+
+
+def _save_with_links(writes, renames=(), released=(), checklist=(), tool_renames=()):
+    """`writes` plus what gains.xlsx, the task checklists and the time tags have to follow, all
+    or nothing. `checklist` is the project renames, `tool_renames` the tools'. Returns the
+    checklist mirror's warning, or None."""
+    writes, warnings = list(writes), []
+    writes += kd.time_tag_rename_writes(checklist, tool_renames)
+    if (renames or released) and kd.GAINS_PATH.exists():
+        def follow_gains():
+            for old, new in renames:
+                rename_development(old, new)
+            for project, tool_name in released:
+                _release_development(project, tool_name)
+
+        writes.append((kd.GAINS_PATH, follow_gains))
+    if checklist:
+        _read_for_save(kd.load_project_tasks, kd.TASKS_PATH)
+        writes.append((kd.TASKS_PATH, lambda: warnings.extend(
+            kd.rename_project_tasks(old, new) for old, new in checklist)))
+    kd.save_all_or_nothing(writes)
+    return next((w for w in warnings if w), None)
+
+
+def save_project_sheet(edited, renames=(), deleted=()):
+    """Save the ratings sheet `edited`, with whatever follows from renaming projects
+    [(old, new)] or deleting them [names]: gains rows, checklists and the tools promoted from
+    them, which take over a deleted project's Delivered tick. Returns (checklist mirror warning
+    or None, tool renames [(old, new)], [(deleted project, the tool that carries on)])."""
+    writes = [(kd.GOALS_PATH, partial(kd.save_goals, edited))]
+    tool_renames, released = [], []
+    tools_df = _read_for_save(kd.load_tools, kd.TOOLS_PATH) if renames or deleted else None
+    if tools_df is not None:
+        changed, released = kd.release_promoted(
+            kd.follow_project_renames(tools_df, renames), deleted,
+            _read_for_save(kd.load_goals, kd.GOALS_PATH) if deleted else None)
+        if not changed.equals(tools_df):
+            writes.append((kd.TOOLS_PATH, partial(kd.save_tools, changed)))
+        tool_renames = [(_clean(old), new) for old, new in zip(tools_df["Name"], changed["Name"])
+                        if old != new]
+    warning = _save_with_links(writes, renames, released, checklist=renames,
+                               tool_renames=tool_renames)
+    return warning, tool_renames, released
+
+
+def save_tool_sheet(edited, tools_df, renamed=()):
+    """Save the inventory `edited` (`tools_df` is what it was), with whatever follows from
+    renaming tools [(row label, old, new)]: gains rows, and for a promoted tool its project and
+    that project's checklist. Returns (checklist mirror warning or None, project renames)."""
+    goals_df, project_renames, gains_renames = None, [], []
+    if renamed:
+        if any(_clean(tools_df.at[label, kd.PROMOTED_FROM_COL]) for label, _, _ in renamed):
+            goals_df = _read_for_save(kd.load_goals, kd.GOALS_PATH)
+        edited, project_renames, gains_renames = kd.follow_tool_renames(
+            edited, tools_df, goals_df, renamed)
+    writes = [(kd.TOOLS_PATH, partial(kd.save_tools, edited))]
+    if project_renames:
+        ratings = goals_df[kd.GOALS_EDIT_COLS].copy()
+        for old, new in project_renames:
+            ratings.loc[goals_df["Project"] == old, "Project"] = new
+        writes.append((kd.GOALS_PATH, partial(kd.save_goals, ratings)))
+    warning = _save_with_links(writes, gains_renames, checklist=project_renames,
+                               tool_renames=[(old, new) for _, old, new in renamed])
+    return warning, project_renames
+
+
+def follow_selection(project_renames=(), tool_renames=()):
+    """After a saved rename, hand the new name to the card selection on both pages."""
+    for renames, keys, pending in (
+            (project_renames, ("selected_project_name",), "_renamed_to"),
+            (tool_renames, ("tools_selected", "tools_selected_retired"), "_renamed_tool")):
+        for old, new in renames:
+            if any(st.session_state.get(k) == old for k in keys):
+                st.session_state[pending] = new
+
+
+def save_error_message(exc):
+    """What to say when one of these saves raised PermissionError or kd.PartialSaveError."""
+    if isinstance(exc, kd.PartialSaveError):
+        return str(exc)
+    files = getattr(exc, "files", None) or ([Path(exc.filename)] if exc.filename else [])
+    names = " and ".join(p.name for p in files) or "the files this save writes to"
+    return (f"Not saved, nothing was changed. Close {names} if open in Excel (or wait for "
+            "OneDrive), then save again.")
+
+
+# --- Special Project -> Tool ----------------------------------------------------------------
+
+def promotion_problem(name, tools_df, goals_df, overview):
+    """Why special project `name` can't be added to the Tools page, or None. `overview` is the
+    gains store's Overview sheet, None if there is no gains.xlsx."""
+    if any(kd._name_variants(n) & kd._name_variants(name) for n in tools_df["Name"]):
+        return (f"The Tools & AI Skills page already has a tool called \"{name}\", so a second "
+                "one can't be added.")
+    # A project renamed by hand is still on the gains store under its old name, which its tool
+    # already stands for: promoting it would add a second development. Same wait as the Gains
+    # page's add form.
+    if (overview is not None and _dev_row(name, overview) is None
+            and kd.broken_promotions(tools_df, goals_df)[0]):
+        return ("A promoted tool's project is missing from the ratings sheet, and this may be "
+                "it, renamed by hand. Fix the link in **Data Health** first.")
+    return None
+
+
+def promote_project(project, details):
+    """Add special project row `project` to tools.xlsx as a tool (`details` are
+    kd.promote_to_tool's keywords), and a gains row if it has none, all or nothing. The ratings
+    sheet isn't written. Returns why not, or None once saved."""
+    name = kd._clean_text(project["Project"])
+    tools_df = _read_for_save(kd.load_tools, kd.TOOLS_PATH)
+    if tools_df is None:
+        return f"Not saved: {kd.TOOLS_PATH.name} wasn't found."
+    goals_df = _read_for_save(kd.load_goals, kd.GOALS_PATH)
+    overview = None
+    if kd.GAINS_PATH.exists():
+        overview = _read_for_save(kd.load_gains_sheets, kd.GAINS_PATH)["Overview"]
+    problem = promotion_problem(name, tools_df, goals_df, overview)
+    if problem:
+        return problem
+    writes = [(kd.TOOLS_PATH, partial(
+        kd.save_tools, kd.promote_to_tool(tools_df, project, **details)))]
+    if overview is not None and _dev_row(name, overview) is None:
+        writes.append((kd.GAINS_PATH,
+                       partial(add_development, name, "Special Project", "", "", "")))
+    kd.save_all_or_nothing(writes)
+    return None
 
 
 def render_reuse_editor(name, key_prefix, readonly=False):
@@ -482,13 +678,9 @@ def render_reuse_editor(name, key_prefix, readonly=False):
     # One cell, two kinds of token: anything matching a user-project id is a project, the
     # rest is a lineage parent (same split kd._classify_lineage_token makes on read).
     from_projects = [t for t in came_from if kd._USER_PROJECT_ID_RE.match(t)]
-    # Parent tokens can carry their relation in brackets ("SP01 (output)") -- split it
-    # off so the multiselect matches on the bare token, and so the relation picker below
-    # can start from what is already recorded.
-    parent_relations = dict(kd.split_lineage_relation(t) for t in came_from
-                            if not kd._USER_PROJECT_ID_RE.match(t))
-    from_parents = list(parent_relations)
-    already_output = [t for t, rel in parent_relations.items() if rel == kd.LINEAGE_OUTPUT]
+    # An old cell may still say "SP01 (output)": the multiselect matches on the bare token.
+    from_parents = list(dict.fromkeys(kd.strip_lineage_relation(t) for t in came_from
+                                      if not kd._USER_PROJECT_ID_RE.match(t)))
     project_opts = _with_unresolved(from_projects + serves, project_opts)
     parent_opts = _with_unresolved(from_parents, parent_opts)
 
@@ -534,29 +726,20 @@ def render_reuse_editor(name, key_prefix, readonly=False):
         picked_parents = st.multiselect(
             "Grew out of — another tool or special project", list(parent_opts),
             default=_labels_for(from_parents, parent_opts), key=f"rp_{wkey}",
-            help="Names the parent this one came out of. This is what draws the Lineage "
-                 "tree, and it also counts as proof the parent is in use.",
-        )
-        picked_outputs = st.multiselect(
-            "…and which of those is this an OUTPUT of, rather than an evolution of?",
-            list(parent_opts), default=_labels_for(already_output, parent_opts),
-            key=f"ro_{wkey}",
-            help="Leave empty when this development REPLACED its parent (the parent is "
-                 "usually retired afterwards) — that's an evolution, the lineage tree's "
-                 "default. Tick a parent here when it produced this one and carries on "
-                 "itself, like the variant-highlighter-skill producing the Dataset "
-                 "Browser. The tree draws the two with different arrows. Anything "
-                 "picked here that isn't picked above is ignored.",
+            help="Names the older tool or project this one grew out of. This is what draws "
+                 "the Lineage tree, and it also counts as proof that one is in use. Whether "
+                 "it was replaced or carries on is worked out from whether it is retired "
+                 "(tagged Deprecated or Evolved to other tool).",
         )
         copy_clicked = st.form_submit_button(
             "⤵️ Copy the parent's facts into this row")
-        st.caption("Merges what the parent this one EVOLVED from was built out of and "
+        st.caption("Merges what the retired one this grew out of was built out of and "
                    "benefits into the lists here (added to what's already picked, never "
                    "replacing it), and copies its Delivered status — and who to, if it "
                    "said — straight onto this row once you save, no extra confirmation. A "
-                   "one-off snapshot, not a live link, so re-click it if the parent "
-                   "changes later. A parent ticked as an output just above is skipped: it "
-                   "carries on itself, so its facts stay its own.")
+                   "one-off snapshot, not a live link, so re-click it if that one changes "
+                   "later. One that isn't retired is skipped: it carries on itself, so its "
+                   "facts stay its own.")
         carry = st.session_state.get(carry_key)
         picked_serves = st.multiselect(
             "Benefits — user projects that build on it", list(project_opts),
@@ -585,13 +768,18 @@ def render_reuse_editor(name, key_prefix, readonly=False):
         )
         saved = st.form_submit_button("💾 Save reuse & lineage")
         if copy_clicked:
-            evolved = [parent_opts.get(p, p) for p in picked_parents
-                       if p not in picked_outputs]
-            if not evolved:
-                st.warning("Nothing to copy from — pick a parent under \"Grew out of\" "
-                           "first, and leave it unticked as an output.")
+            picked = [parent_opts.get(p, p) for p in picked_parents]
+            name_by_id = dict(zip(overview["ID"], overview["Project"]))
+            replaced = [t for t in picked
+                        if _is_retired(_clean(name_by_id.get(t, t)), tools_df, goals_df)]
+            if not picked:
+                st.warning("Nothing to copy from — pick one under \"Grew out of\" first.")
+            elif not replaced:
+                st.warning("Nothing to copy from — nothing picked under \"Grew out of\" is "
+                           "retired. If this one replaced it, tag it Deprecated or Evolved "
+                           "to other tool first.")
             else:
-                facts = _parent_carryover(evolved, overview, sheets["Reuse"],
+                facts = _parent_carryover(replaced, overview, sheets["Reuse"],
                                           tools_df, goals_df)
                 from_whom = ", ".join(facts["names"])
                 found = []
@@ -630,7 +818,6 @@ def render_reuse_editor(name, key_prefix, readonly=False):
                     [parent_opts.get(p, p) for p in picked_parents],
                     [project_opts.get(p, p) for p in picked_serves],
                     constant,
-                    output_tokens={parent_opts.get(p, p) for p in picked_outputs},
                     collab_level=collab_level,
                 )
             except PermissionError:
@@ -668,7 +855,7 @@ def render_reuse_editor(name, key_prefix, readonly=False):
 # --- The Gains page's own grid and tables --------------------------------------------------
 
 def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=frozenset(),
-                         row_ids=None, widget_key_suffix=""):
+                         row_ids=None, widget_key_suffix="", developing_ids=frozenset()):
     """Developments x gain types as a checkbox grid, plus the form that adds a development.
 
     This is the editable face of exactly what "What delivers what" draws: tick a box and a dot
@@ -677,11 +864,12 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
 
     `still_in_use_ids` is the set of development ids for which kd._delivered_still_in_use is
     True -- appended as plain text onto the State label (" · still in use"), never a new state
-    or colour of its own; see that function's own docstring for why.
+    or colour of its own; see that function's own docstring for why. `developing_ids`
+    (kd._still_developing) reads " · still developing" instead.
 
     `row_ids`, when given, shows only those development ids (the Gains & Outputs page's
-    retired/dormant filter calling this twice -- the live grid, then a separate collapsed
-    "🗃️ Retired / dormant" one) -- saving still writes back against the FULL sheet, matched by
+    retired filter calling this twice -- the live grid, then a separate collapsed
+    "🗃️ Retired" one) -- saving still writes back against the FULL sheet, matched by
     ID, so the rows this call doesn't show are never touched. `widget_key_suffix` keeps the
     two calls' Streamlit widget keys apart."""
     gains_full = sheets["Gains"]
@@ -691,7 +879,8 @@ def render_gain_toggles(sheets, gain_columns, state_by_id, still_in_use_ids=froz
         "Development": [_clean(v) for v in gains["Project"]],
         "State": [
             kd.GAIN_STATE_LABELS.get(state_by_id.get(i), "")
-            + (" · still in use" if i in still_in_use_ids else "")
+            + (" · still developing" if i in developing_ids
+               else " · still in use" if i in still_in_use_ids else "")
             for i in gains["ID"]
         ],
     })
@@ -749,7 +938,7 @@ def render_audience_editor(sheets, row_ids=None, widget_key_suffix=""):
     which keeps its separate dropdown here untouched.
 
     `row_ids`/`widget_key_suffix` work exactly as they do there: `row_ids` shows only those
-    development ids (the Gains & Outputs page's retired/dormant split calling this twice), and
+    development ids (the Gains & Outputs page's retired split calling this twice), and
     saving still writes back against the FULL Overview sheet, matched by ID -- rows this call
     doesn't show are never touched. `widget_key_suffix` keeps the two calls' widget keys apart.
 
@@ -824,8 +1013,31 @@ def render_add_development(sheets, candidates):
     """Give something a row in the gains store. `candidates` is what the Data health check
     already knows is missing (live tools and Special Projects with no row here), offered as a
     dropdown so the name matches the live one exactly -- a typed name that differs by a word
-    creates a second, unlinked development whose state can never resolve."""
+    creates a second, unlinked development whose state can never resolve.
+
+    While a promoted tool's project is missing from the ratings sheet (kd.broken_promotions),
+    Special Projects with no row are left out and refused: one of them may be that project
+    renamed by hand, whose row is still under the old name."""
     overview = sheets["Overview"]
+    try:
+        tools_df, goals_df = kcache.load_tools(), kcache.load_goals()
+    except (FileNotFoundError, PermissionError):
+        tools_df = goals_df = None
+    held = set()
+    if goals_df is not None and kd.broken_promotions(tools_df, goals_df)[0]:
+        held = set().union(*(kd._name_variants(p) for p in goals_df["Project"]
+                             if _dev_row(p, overview) is None))
+
+    def is_held(name):
+        # A promoted tool's name stands for its project, as in add_development.
+        return bool(held) and bool(
+            kd._name_variants(kd.tagged_project_name(name, tools_df, goals_df)) & held)
+
+    candidates = [c for c in candidates if not is_held(c)]
+    if held:
+        st.warning("A promoted tool's project is missing from the ratings sheet, so Special "
+                   "Projects with no row can't be added yet. Fix the link in **Data Health** "
+                   "first.", icon="⚠️")
     with st.form("add_development"):
         if candidates:
             name = st.selectbox(
@@ -834,9 +1046,11 @@ def render_add_development(sheets, candidates):
             )
         else:
             name = st.text_input("Development / tool")
-            st.caption("Every live tool and Special Project already has a row — typing a name "
-                       "here creates one that nothing else on the dashboard knows about, so "
-                       "its state will stay Potential until a matching one exists.")
+            if not held:
+                st.caption("Every live tool and Special Project already has a row — typing a "
+                           "name here creates one that nothing else on the dashboard knows "
+                           "about, so its state will stay Potential until a matching one "
+                           "exists.")
         col_a, col_b = st.columns(2)
         category = col_a.selectbox("Category", CATEGORIES)
         goal = col_b.selectbox("Goal", sorted({_clean(g) for g in overview["Goal"] if _clean(g)}))
@@ -849,8 +1063,11 @@ def render_add_development(sheets, candidates):
             clean_name = _clean(name)
             if not clean_name:
                 st.error("Pick or type a name first.")
-            elif _dev_row(clean_name, overview) is not None:
+            elif _dev_row(_project_name(clean_name), overview) is not None:
                 st.error(f"\"{clean_name}\" already has a row here.")
+            elif is_held(clean_name):
+                st.error(f"Not added: \"{clean_name}\" has no row yet, and a promoted tool's "
+                         "project is missing. Fix that link in Data Health first.")
             else:
                 try:
                     new_id = add_development(clean_name, category, goal, status, output_level)

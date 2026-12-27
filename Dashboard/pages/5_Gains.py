@@ -72,7 +72,6 @@ except PermissionError:
 
 developments = data["developments"]
 gains_long = data["gains_long"]
-gain_summary = data["gain_summary"]
 gain_columns = data["gain_columns"]
 gain_groups = data["gain_groups"]
 ungrouped_gains = data["ungrouped_gains"]
@@ -87,19 +86,20 @@ IN_USE_LABEL = kd.GAIN_STATE_LABELS["In use"]
 
 # --- Overview: headline numbers + the Delivered/In use/Potential rule, in plain language ----
 anchor("gains-overview")
-# "Developments" excludes anything retired (Deprecated / Evolved to other tool / Active=False
-# -- developments["retired"], same signal the "Retired / dormant" section elsewhere on this
+# "Developments" excludes anything retired (Deprecated / Evolved to other tool
+# -- developments["retired"], same signal the "Retired" section elsewhere on this
 # page already hides behind) -- a retired development isn't part of the live count any more.
 # Constant-use ones stay counted here (unlike the three discounted metrics below): a
 # constant-use development is still a real, active one, just not tied to a countable project.
 n_dev = int((~developments["retired"]).sum())
-# Same non-retired population as n_dev above, so the three ladder counts actually sum to
-# it -- a retired development still carries a last-known state, but it's no longer "live"
+# Same non-retired population as n_dev above, so the three ladder counts sum to it (plus
+# the delivered projects still being developed, which count twice) -- a retired development still carries a last-known state, but it's no longer "live"
 # the way n_dev isn't, so counting it here while excluding it from n_dev would leave the
 # four numbers in row 1 silently not adding up.
 _live_devs = developments[~developments["retired"]]
 n_delivered = int((_live_devs["state"] == "Delivered").sum())
-n_in_use = int((_live_devs["state"] == "In use").sum())
+n_developing = int(_live_devs["still_developing"].sum())
+n_in_use = int((_live_devs["state"] == "In use").sum()) + n_developing
 n_potential = int((_live_devs["state"] == "Potential").sum())
 # "Built out of real user projects": x = how many (non-retired) developments have a typed
 # Came-from count at all, y = how many DISTINCT real user projects that actually names --
@@ -113,9 +113,9 @@ n_built_from_projects = len({p for ids in _reuse_nr["came_from_projects"] for p 
 # benefiting from them -- the PROJECT-side count, vs. n_benefits in the Reuse chart below
 # which counts developments, not projects.
 n_projects_benefited = len({p for ids in _reuse_nr["serves_project_ids"] for p in ids})
-n_external = int(developments["External users"].sum())
-n_market = int(developments["Market-equivalent value"].sum())
-n_constant_use = int(developments["constant_use"].sum())
+n_external = int(_live_devs["External users"].sum())
+n_market = int(_live_devs["Market-equivalent value"].sum())
+n_constant_use = int(_live_devs["constant_use"].sum())
 # Same shape as audience_coverage's own "{n_flagged} of {n_total} developments carry at least
 # one flag" below -- a development-axis count, not a gain-type/column count (this used to read
 # "X of {n_gain_types}", which looked like a matrix-gap count but was actually counting
@@ -140,16 +140,18 @@ n_ada_live = n_deliverable_pop - len(_non_ada_live)
 r1 = st.columns(4)
 r1[0].metric("Developments", n_dev,
               help="All Tools & Special Projects in the gains workbook EXCEPT retired ones "
-                   "(Deprecated / Evolved to other tool / Active=False). Delivered + In use "
-                   "+ Still potential (right) are counted over this exact same set, so the "
-                   "four always add up.")
+                   "(tagged Deprecated or Evolved to other tool). Delivered + In use + "
+                   "Still potential (right) are counted over this same set; a Delivered "
+                   f"Special Project that isn't finished is in two of them ({n_developing} "
+                   "today).")
 r1[1].metric("Delivered to be used by users", n_delivered,
-              help="Of the Developments count (left): finished and handed off, gains banked. "
+              help="Of the Developments count (left): handed off or finished, gains banked. "
                    "See 'How Delivered/In use/Potential are decided' below for the full rule.")
 r1[2].metric(IN_USE_LABEL, n_in_use,
               help="Of the Developments count (left): not finished, but demonstrably used "
                    "already (serves a real project, spawned another development, or is a "
-                   "live, non-retired tool).")
+                   "live, non-retired tool, including a Special Project that is also one). "
+                   "Also every Delivered Special Project that isn't finished.")
 r1[3].metric("Still potential", n_potential,
               help="Of the Developments count (left): none of the above yet -- the gains "
                    "are real but still ahead of it.")
@@ -163,8 +165,8 @@ r2[0].metric("Built out of real user projects", n_built_out,
                    f"those actually name (a development recording only a bare NUMBER under "
                    f"'Came from (n)', with no ids typed, counts toward the tile but not "
                    f"toward that project total -- see the Reuse chart's own 'counted but not "
-                   f"listed' note below). Retired (Deprecated/Evolved to other tool/"
-                   f"Active=False) developments excluded from both numbers.")
+                   f"listed' note below). Retired (Deprecated/Evolved to other tool) "
+                   f"developments excluded from both numbers.")
 r2[1].metric("Projects that benefited from tools", n_projects_benefited,
               help="Distinct real user projects with something recorded under 'User "
                    "projects served' -- the PROJECT side of the same picture (vs. the tile "
@@ -192,21 +194,20 @@ r3[0].metric("Developments with deliverables", f"{n_with_deliverable} of {n_deli
 # institution, which is a potential, not a count of users who already exist out there (same
 # rename as kc._AUDIENCE_FLAG_LABELS applies to the audience chart's own row, so they agree).
 r3[1].metric("With potential external reach", n_external,
-              help="Of ALL developments, retired included -- a potential, not a current "
-                   "count, so it is not discounted the way the tiles above it are.")
+              help="Of the Developments count (top), so retired ones are left out. A "
+                   "potential, not a count of external users who exist today.")
 r3[2].metric("With a market equivalent", n_market,
-              help="Of ALL developments, retired included, same reasoning as the tile to "
-                   "its left.")
+              help="Of the Developments count (top), so retired ones are left out.")
 
 with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are decided"):
     st.markdown(
         "Every development sits on a 3-step ladder, and the call is made from LIVE dashboard "
         "data wherever possible, not from this workbook's own say-so:\n\n"
-        "- **Delivered** -- a Special Project you've ticked **✅ Project finished** on the "
-        "Special Projects page (saved to `Special_Projects_Ratings.xlsx`), OR a **Tool** "
-        "with **Delivered** ticked on the Tools page -- handed off to someone outside this "
-        "workflow. **Delivered to** records who, and plays no part in this decision. Its gains are "
-        "banked; there's no more work expected.\n"
+        "- **Delivered** -- a Special Project you've ticked **Delivered** or **✅ Project "
+        "finished** on the Special Projects page (saved to `Special_Projects_Ratings.xlsx`), "
+        "OR a **Tool** with **Delivered** ticked on the Tools page -- handed off to someone "
+        "outside this workflow. **Delivered to** records who, and plays no part in this "
+        "decision. Its gains are banked.\n"
         f"- **{IN_USE_LABEL}** -- not finished/delivered, but demonstrably being used already "
         "(the underlying state is still called \"In use\" everywhere in the data -- only this "
         "label spells out that it covers something still being actively built/iterated on "
@@ -214,10 +215,21 @@ with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are 
         "real user project (listed under **User projects served** on the Reuse sheet), OR "
         "another development names it as where **it** came from (listed under that other "
         "development's **Came from**, on the Reuse sheet -- having spawned something else is "
-        "itself proof of use), OR it's a **Tool** not marked **Deprecated** on the Tools page "
-        "(tools are living things with no \"Completed\" concept -- they're in use until "
-        "retired or delivered).\n"
+        "itself proof of use), OR it's a **Tool** not tagged **Deprecated** or **Evolved to "
+        "other tool** on the Tools page (tools are living things with no \"Completed\" concept "
+        "-- they're in use until retired or delivered).\n"
         "- **Potential** -- none of the above yet; the gains are real but still ahead of it.\n\n"
+        "**Delivered and still developing:** a Special Project ticked **Delivered** but not "
+        f"finished counts twice, under **Delivered** and under **{IN_USE_LABEL}**. The "
+        "charts colour it as Delivered.\n\n"
+        "**A Special Project that is also a tool** stays one development. It is **Delivered** "
+        "if the tool is ticked **Delivered** or the project is ticked **Delivered** or "
+        "finished, and otherwise "
+        f"**{IN_USE_LABEL}** while the tool isn't retired.\n\n"
+        "**What leaves the counts:** only a retirement tag, **Deprecated** or **Evolved to "
+        "other tool**. For a Special Project that is also a tool, only the tool's tag counts. "
+        "**Active** never hides anything, it only records whether ADA uses it now; nor does "
+        "another development growing out of it.\n\n"
         f"So to move a Special Project from Potential to {IN_USE_LABEL} without waiting for "
         "it to finish: add a user project id (`GEN_###` / `PROT_###`) under **User projects "
         "served**, or add it to another development's **Came from** list, on the Reuse sheet.\n\n"
@@ -235,14 +247,14 @@ with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are 
 # what the bar chart said. Its one piece of genuinely derived commentary survives below.
 
 
-def _insight_caption(gain_summary):
+def _insight_caption(gains_long):
     """Derived from the data each time, not hardcoded to today's counts -- stays true to the
     rule ('inward-facing gains are largely banked, outward-facing ones are still ahead') even
     as the underlying numbers shift."""
-    efficiency = gain_summary[gain_summary["Group"] == "Efficiency"]
-    outward = gain_summary[gain_summary["Group"].isin(["Innovation & visibility", "Reach & relationships"])]
-    eff_active, eff_total = int(efficiency["n_active"].sum()), int(efficiency["n_total"].sum())
-    out_active, out_total = int(outward["n_active"].sum()), int(outward["n_total"].sum())
+    efficiency = gains_long[gains_long["Group"] == "Efficiency"]
+    outward = gains_long[gains_long["Group"].isin(["Innovation & visibility", "Reach & relationships"])]
+    eff_active, eff_total = int(efficiency["active"].sum()), len(efficiency)
+    out_active, out_total = int(outward["active"].sum()), len(outward)
     eff_pct = f"{eff_active / eff_total:.0%}" if eff_total else "—"
     out_pct = f"{out_active / out_total:.0%}" if out_total else "—"
     return (f"Efficiency gains are {eff_pct} delivered so far ({eff_active}/{eff_total}) -- "
@@ -258,17 +270,16 @@ def _insight_caption(gain_summary):
 
 # --- What delivers what ------------------------------------------------------------------
 st.subheader("What delivers what", anchor="gains-matrix")
-# Retired/dormant (Deprecated, Active=False, or evolved into something else -- kd.retired,
-# see load_expected_gains' own docstring) are kept OUT of the live grid below by default, same
+# Retired developments (tagged Deprecated or Evolved to other tool -- kd.retired, see
+# load_expected_gains' own docstring) are kept OUT of the live grid below by default, same
 # as the Tools page's own "🗃️ Retired" section -- a development that evolved into another
 # should read through its successor instead, not sit here forever just because it still has a
 # (empty) gains-store row. Still on the record, one click away, never deleted.
 #
 # Only the plain "Deprecated" tag (kd.only_deprecated) gets its OWN section below, though --
 # an "Evolved to other tool" development's successor already carries its story (no second
-# record needed), and neither that nor a bare Active=False/evolved-inferred row has anywhere
-# else on this page to point to, so giving them a section would just be empty accounting.
-# They're still excluded from the live grid/editor above like any other retired development --
+# record needed), so giving it a section would just be empty accounting.
+# It is still excluded from the live grid/editor above like any other retired development --
 # this only decides which retired ones ALSO get a dedicated view of their own.
 developments_shown = developments[~developments["retired"]]
 developments_hidden = developments[developments["retired"] & developments["only_deprecated"]]
@@ -279,7 +290,7 @@ st.plotly_chart(
     kc.fig_gains_matrix(gains_long_shown, developments_shown, STATE_COLORS, gain_columns, gain_groups, GROUP_COLORS),
     width="stretch",
 )
-st.caption(_insight_caption(gain_summary))
+st.caption(_insight_caption(gains_long_shown))
 with st.expander("ℹ️ How these numbers are calculated"):
     st.markdown(
         f"- Every dot in a row shares that development's state -- Delivered reads green, "
@@ -290,11 +301,10 @@ with st.expander("ℹ️ How these numbers are calculated"):
         "- **Totals** sit on both margins -- gain types per development down the right, "
         f"developments per gain along the bottom. Hover a column total for its Delivered / "
         f"{IN_USE_LABEL} / Potential split.\n"
-        "- Retired/dormant developments (Deprecated, marked inactive, or evolved into "
-        "something else) are left out of this grid and its totals -- the plain-Deprecated "
-        "ones get their own section below, 🗃️ Retired / dormant; an evolved-into-something-"
-        "else development has no view here at all, live or retired -- its successor already "
-        "carries the story."
+        "- Retired developments (tagged **Deprecated** or **Evolved to other tool**) are "
+        "left out of this grid and its totals. The Deprecated ones get their own section "
+        "below, 🗃️ Retired; one that evolved into another tool has no view here -- "
+        "its successor already carries the story."
     )
 
 if not READONLY:
@@ -303,6 +313,7 @@ if not READONLY:
     # obvious without explaining it.
     state_by_id = dict(zip(developments["ID"], developments["state"]))
     still_in_use_ids = set(developments.loc[developments["delivered_still_in_use"], "ID"])
+    developing_ids = set(developments.loc[developments["still_developing"], "ID"])
     with st.expander("✏️ Edit what delivers what"):
         st.caption("Tick a box and that development claims that gain. **State** is derived "
                    "from live Special Projects / Tools status and can't be set here -- mark a "
@@ -314,7 +325,8 @@ if not READONLY:
                      "OneDrive). Close it and refresh.")
         else:
             kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id, still_in_use_ids,
-                                     row_ids=set(developments_shown["ID"]))
+                                     row_ids=set(developments_shown["ID"]),
+                                     developing_ids=developing_ids)
             st.divider()
             st.markdown("**Add a development**")
             st.caption("Anything on the Tools or Special Projects pages with no row here "
@@ -322,27 +334,24 @@ if not READONLY:
             kge.render_add_development(
                 kcache.load_gains_sheets(), sorted(unmatched_tools + unmatched_projects))
 
-# Both retired/dormant views sit together, after the live chart/editor pair above rather than
+# Both retired views sit together, after the live chart/editor pair above rather than
 # interleaved with them -- a reader works through "what's live" first, then "what's retired" as
 # its own, self-contained pair (view, then edit).
 if len(developments_hidden):
-    with st.expander(f"🗃️ Retired / dormant developments ({len(developments_hidden)})",
+    with st.expander(f"🗃️ Retired developments ({len(developments_hidden)})",
                       expanded=False):
         st.caption("Tagged Deprecated on the Tools / Special Projects page -- left out of the "
                    "live grid above, same as the Tools page's own Retired section, but still "
-                   "here for the record. A development marked Active=False, tagged 'Evolved "
-                   "to other tool', or only inferred retired from the Reuse sheet's lineage "
-                   "is ALSO left out of the grid above, but has no section of its own here -- "
-                   "an evolved one's successor already carries its story. An '(output)' "
-                   "parent is never treated as retired at all -- only one that was actually "
-                   "replaced.")
+                   "here for the record. One tagged 'Evolved to other tool' is also left out "
+                   "of the grid above, with no section of its own: its successor already "
+                   "carries its story.")
         st.plotly_chart(
             kc.fig_gains_matrix(gains_long_hidden, developments_hidden, STATE_COLORS,
                                  gain_columns, gain_groups, GROUP_COLORS),
             width="stretch",
         )
     if not READONLY:
-        with st.expander(f"🗃️ Edit retired / dormant ({len(developments_hidden)})",
+        with st.expander(f"🗃️ Edit retired ({len(developments_hidden)})",
                           expanded=False):
             try:
                 gains_sheets_retired = kcache.load_gains_sheets()
@@ -352,14 +361,15 @@ if len(developments_hidden):
             else:
                 kge.render_gain_toggles(gains_sheets_retired, gain_columns, state_by_id,
                                          still_in_use_ids, row_ids=set(developments_hidden["ID"]),
-                                         widget_key_suffix="_retired")
+                                         widget_key_suffix="_retired",
+                                         developing_ids=developing_ids)
 
 # --- Audience & outputs -------------------------------------------------------------------
 st.subheader("Audience & outputs", anchor="gains-audience")
 # The coverage counts ride inside the figure, under its title, rather than in a caption
 # below it: they are what the chart is showing, so they belong where it is being read.
 # Retired developments (same `_live_devs` population as the row-1 ladder above) are left out
-# here too -- a Deprecated/Evolved/Active=False development claiming an audience flag is a
+# here too -- a Deprecated/Evolved development claiming an audience flag is a
 # stale fact, not a live one, same reasoning as every other discount on this page today.
 _aud_subtitle, _aud_detail = kd.audience_coverage(_live_devs)
 st.plotly_chart(
@@ -374,7 +384,7 @@ if not READONLY:
         st.caption("Tick a box to flag that audience, including **ADA or Project "
                    "organization only** (its own independent tick, pinned first in the chart "
                    "below) -- **Output level** is a separate dropdown, untouched by it. "
-                   "Retired/dormant developments are edited in their own section below, same "
+                   "Retired developments are edited in their own section below, same "
                    "split as the gains grid above.")
         try:
             audience_sheets = kcache.load_gains_sheets()
@@ -386,7 +396,7 @@ if not READONLY:
 
     if len(developments_hidden):
         with st.expander(
-                f"🗃️ Edit retired / dormant audience & outputs ({len(developments_hidden)})",
+                f"🗃️ Edit retired audience & outputs ({len(developments_hidden)})",
                 expanded=False):
             try:
                 audience_sheets_retired = kcache.load_gains_sheets()
@@ -430,8 +440,11 @@ if len(value):
     # see kd._delivered_still_in_use's own docstring for why this is additive, not a 4th state.
     still_in_use_by_id = dict(
         zip(developments["ID"], developments["delivered_still_in_use"]))
+    developing_by_id = dict(zip(developments["ID"], developments["still_developing"]))
     display["Status"] = [
-        kd.GAIN_STATE_LABELS.get(st_, st_) + (" · still in use" if still_in_use_by_id.get(i) else "")
+        kd.GAIN_STATE_LABELS.get(st_, st_)
+        + (" · still developing" if developing_by_id.get(i)
+           else " · still in use" if still_in_use_by_id.get(i) else "")
         for st_, i in zip(display["state"], display["ID"])
     ]
     st.dataframe(
@@ -506,15 +519,16 @@ with st.expander("ℹ️ How to read this tree"):
         "can ALSO say it was **delivered** to someone outside this workflow, independently of "
         "(and even alongside) being deprecated: the two are separate facts, see **Delivered "
         "to** on the link above.\n"
-        "- The **arrow** says how the child came about: a violet solid arrow is an "
-        "**evolution** (the parent became the child and is usually retired afterwards — "
-        "Request Triage Tool → Template Library); a sienna open arrow is an **output** (the parent "
-        "produced it and carries on — variant-highlighter-skill → Dataset Browser). "
-        "Set it on the development's own card, under **🔗 Reuse & lineage** (links above)."
+        "- The **arrow** runs from the older one to the one that grew out of it. A violet "
+        "arrow means it was **replaced by** it (the older one is tagged **Deprecated** or "
+        "**Evolved to other tool** — Request Triage Tool → Template Library); a sienna one "
+        "means it **led to** it and carries on (QC Dashboard → Dataset "
+        "Browser). Record only what a development grew out of, on its own card under "
+        "**🔗 Reuse & lineage** (links above)."
     )
 n_evolved = int(reuse["came_from_developments"].map(len).sum())
 if not n_evolved:
-    st.info("No development has evolved into another yet -- every **Came from** entry on the "
+    st.info("No development has grown out of another yet -- every **Came from** entry on the "
             "Reuse sheet today names a user project, never another development/tool. Add a "
             "development id (e.g. `SP01`) or a tool/Special-Project name under another "
             "development's **Came from** column there to grow this tree.")

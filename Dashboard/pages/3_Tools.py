@@ -61,11 +61,18 @@ def render_tool_card(row, faded=False, successors=()):
     if bool(row.get("Delivered", False)):
         delivered_to = _md_escape(_clean(row["Delivered to"]))
         status_bits.append(f"📦 Delivered to {delivered_to}" if delivered_to else "📦 Delivered")
+    if bool(row.get("Available internally", False)):
+        how = _md_escape(_clean(row["How to get it"]))
+        status_bits.append("🔑 Available to internal users" + (f" — {how}" if how else ""))
     # "Active" is independent of Status/Delivered (see TOOL_STATUS_OPTIONS' own comment) --
     # only worth a caption when it's the exception (not active), same as the retirement tag/
     # Delivered only ever show up here when true.
     if not retired and not bool(row.get("Active", True)):
         status_bits.append("⏸️ Not active in ADA use")
+    source = _clean(row[kd.PROMOTED_FROM_COL])
+    if source:
+        same = kd.name_taken(source, [_clean(row["Name"])])
+        status_bits.append("From special project" + ("" if same else f" {_md_escape(source)}"))
     if status_bits:
         st.caption(" · ".join(status_bits))
 
@@ -136,7 +143,10 @@ def render_tool_editor(tools_df, row):
     # Keyed without the row's content, unlike the form below, so it stays on after a save.
     if st.toggle("✏️ Edit this tool", key=f"edit_tool_toggle_{row.name}_{current}"):
         with st.form(f"edit_tool_{key}"):
-            new_name = st.text_input("Name", value=current, key=f"tname_{key}")
+            new_name = st.text_input(
+                "Name", value=current, key=f"tname_{key}",
+                help="Also renames the special project it came from."
+                     if _clean(row[kd.PROMOTED_FROM_COL]) else None)
             description = st.text_area(
                 "Description (use ';' to split into bullet points)",
                 value=_clean(row["Description"]), height=90, key=f"tdesc_{key}",
@@ -187,6 +197,17 @@ def render_tool_editor(tools_df, row):
                 placeholder="who/what group or person it was handed off to, e.g. Intake Team -- Example Contact",
                 help="Saved either way; shown as delivered only once Delivered is ticked.",
             )
+            available = st.checkbox(
+                "Available to internal users", value=bool(row.get("Available internally", False)),
+                key=f"tavail_{key}",
+                help="Internal users can get and use it today. Not the same as Delivered "
+                     "(handed off outside this workflow).",
+            )
+            how_to_get = st.text_input(
+                "How to get it", value=_clean(row["How to get it"]), key=f"thow_{key}",
+                placeholder="shared folder, repo URL or AI Skill name",
+                help="Saved either way; shown only once Available to internal users is ticked.",
+            )
             active = st.checkbox(
                 "Active in ADA use", value=bool(row.get("Active", True)), key=f"tactive_{key}",
                 help="Independent of Status above -- a tool can be Delivered externally AND "
@@ -200,6 +221,9 @@ def render_tool_editor(tools_df, row):
                     st.error("Name can't be empty.")
                 elif clean_name != current and kd.name_taken(clean_name, others):
                     st.error(f"Another tool is already called \"{clean_name}\" — pick a different name.")
+                elif not kd.name_taken(clean_name, [current]) and (problem := kd.shared_name_problem(
+                        tools=[(clean_name, row[kd.PROMOTED_FROM_COL])])):
+                    st.error(problem)
                 elif kge.grid_has_unsaved_edits("tools_editor_"):
                     st.error(kge.UNSAVED_GRID_MSG)
                 else:
@@ -214,29 +238,22 @@ def render_tool_editor(tools_df, row):
                                        ("Delivered", delivered),
                                        ("Delivered to", delivered_to),
                                        ("Active", active),
+                                       ("Available internally", available),
+                                       ("How to get it", how_to_get),
                                        ("Steps", steps)):
                         edited.loc[mask, col] = value
+                    renamed = [(row.name, current, clean_name)] if clean_name != current else []
                     try:
-                        kd.save_tools(edited)
-                    except PermissionError:
-                        st.error("Couldn't save — tools.xlsx is open in Excel (or locked by "
-                                 "OneDrive). Close it and save again.")
+                        warning, project_renames = kge.save_tool_sheet(edited, tools_df, renamed)
+                    except (PermissionError, kd.PartialSaveError) as exc:
+                        st.error(kge.save_error_message(exc))
                     else:
-                        if clean_name != current:
-                            try:
-                                kge.rename_development(current, clean_name)
-                            except PermissionError:
-                                st.session_state["gains_rename_warning"] = (
-                                    f"Tool saved, but couldn't rename \"{current}\" to "
-                                    f"\"{clean_name}\" in gains.xlsx -- it's open in Excel (or "
-                                    "locked by OneDrive). Close it, then change the name by hand in "
-                                    "the Project column of its Overview sheet."
-                                )
-                        picked = (st.session_state.get("tools_selected"),
-                                  st.session_state.get("tools_selected_retired"))
-                        if clean_name != current and current in picked:
-                            # The gallery's selectbox follows the new name on the next run.
-                            st.session_state["_renamed_tool"] = clean_name
+                        if warning:
+                            # Shown by the Special Projects page, whose checklist it is.
+                            st.session_state["tasks_save_warning"] = warning
+                        # Both pages' selected cards follow the new name on their next run.
+                        kge.follow_selection(project_renames,
+                                             [(old, new) for _, old, new in renamed])
                         # The grid below caches its own edits against the old values.
                         for k in [k for k in st.session_state if str(k).startswith("tools_editor_")]:
                             del st.session_state[k]
@@ -365,7 +382,9 @@ else:
               delta=f"{len(retired_tools)} retired" if len(retired_tools) else None,
               delta_color="off")
     m2.metric("AI Skills", n_ai_skills)
-    m3.metric("Tool types", int(types.replace("", pd.NA).nunique(dropna=True)))
+    other_types = sorted({t for t in types[~types.str.contains(r"AI Skill|Tool-AI", case=False)] if t})
+    m3.metric("Other tools", len(active_tools) - n_ai_skills,
+              help="Active tools that aren't AI Skills" + (f": {', '.join(other_types)}." if other_types else "."))
     m4.metric(f"Built in {latest_period}" if latest_period else "Built this period",
               int((built_vals == latest_period).sum()) if latest_period else 0)
 
@@ -377,17 +396,22 @@ else:
                    icon="⚠️")
     else:
         st.caption("Hours actually spent on each tool/AI Skill, from the personal time log's "
-                   "Tool/AI name tag. Hover a bar to see which project(s) that time was logged "
-                   "under, or which retired tools it came from.")
+                   "Tool/AI name tag, plus all of a promoted tool's special-project time. An "
+                   "hour of it that also names another tool is on both bars. Hover a bar to see "
+                   "where it came from.")
         try:
             gains = kcache.load_expected_gains()
         except (FileNotFoundError, PermissionError):
             gains = None
-        st.plotly_chart(kc.fig_hours_by_tool(timelog_df, kd.retired_tool_lineage(tools_df, gains)),
+        st.plotly_chart(kc.fig_hours_by_tool(timelog_df, kd.retired_tool_lineage(tools_df, gains),
+                                             promoted=kd.promoted_pairs(tools_df),
+                                             listed=tools_df["Name"]),
                         width="stretch",
                         alt="Bars of personal hours per tool or AI Skill, with build time and "
                             "Maintenance time side by side. A retired tool's time is stacked under "
-                            "the tool it evolved into, or gathered in an Evolved or Deprecated bar. "
+                            "the tool it evolved into, or gathered in an Evolved or Deprecated bar. A "
+                            "promoted tool's special-project time is stacked under its own. A tag "
+                            "that is no tool on the list is grey, at the right end. "
                             "Hover a bar to see where its time comes from.")
 
     st.caption("Hover a bar to see which tools it covers.")
@@ -445,7 +469,7 @@ else:
                 if not READONLY:
                     render_tool_editor(tools_df, card)
                     # By row, so a tool keeps its panel's state wherever its card sits.
-                    kge.render_reuse_editor(_clean(card["Name"]), f"tool{card.name}")
+                    kge.render_reuse_editor(kd.development_name(card), f"tool{card.name}")
 
     # --- Retired: same full card, just faded, and out of the counts/charts above ------------
     if len(retired_tools):
@@ -465,7 +489,7 @@ else:
                     render_tool_card(row, faded=True, successors=successors)
                     if not READONLY:
                         render_tool_editor(tools_df, row)
-                        kge.render_reuse_editor(_clean(row["Name"]), "dep")
+                        kge.render_reuse_editor(kd.development_name(row), "dep")
 
 # --- Full table ------------------------------------------------------------------------------
 st.subheader("All tools", anchor="tools-table")
@@ -496,6 +520,14 @@ if st.toggle("Show the full tools table" + ("" if READONLY else " (add or bulk-e
                 "Delivered to": st.column_config.TextColumn("Delivered to"),
                 "Why deprecated": st.column_config.TextColumn("Why deprecated"),
                 "Active": st.column_config.CheckboxColumn("Active", default=True),
+                "Available internally": st.column_config.CheckboxColumn(
+                    "Available internally", default=False),
+                "How to get it": st.column_config.TextColumn("How to get it"),
+                kd.PROMOTED_FROM_COL: st.column_config.TextColumn(kd.PROMOTED_FROM_COL, disabled=True),
+                kd.HOURS_FROM_COL: st.column_config.TextColumn(
+                    kd.HOURS_FROM_COL, disabled=True,
+                    help="The deleted special project this tool was promoted from. Its logged "
+                         "hours still count for the tool."),
             },
         )
         if st.button("💾 Save changes to tools.xlsx"):
@@ -513,12 +545,18 @@ if st.toggle("Show the full tools table" + ("" if READONLY else " (add or bulk-e
             editor_state = st.session_state.get(grid_key, {})
             orig_names = tools_df["Name"].astype(str).str.strip()
             renames = []
+            renamed_rows = []  # the same renames as (row label, old, new)
+            changed = []  # (new name, tag) for renames that are more than a change of capitals
+            removed = editor_state.get("deleted_rows") or []
             for pos, changes in (editor_state.get("edited_rows") or {}).items():
-                if "Name" not in changes or pos not in orig_names.index:
+                if "Name" not in changes or pos not in orig_names.index or pos in removed:
                     continue
                 old, new = orig_names.loc[pos], str(changes["Name"]).strip()
                 if old and new and old != new:
                     renames.append((old, new))
+                    renamed_rows.append((pos, old, new))
+                    if not kd.name_taken(new, [old]):
+                        changed.append((new, tools_df.at[pos, kd.PROMOTED_FROM_COL]))
             new_names = [
                 str((r or {}).get("Name", "")).strip()
                 for r in (editor_state.get("added_rows") or [])
@@ -534,24 +572,24 @@ if st.toggle("Show the full tools table" + ("" if READONLY else " (add or bulk-e
                 name_problem = ("Not saved: a row has an empty name. Give it a name, or delete the "
                                 "row, then save again.")
             else:
-                name_problem = kd.grid_name_problem(orig_names, edited["Name"], renames)
+                name_problem = (kd.grid_name_problem(orig_names, edited["Name"], renames)
+                                or kd.shared_name_problem(
+                                    # A new row has no tag: the column is read-only.
+                                    tools=changed + [(name, "") for name in new_names])
+                                or kd.tool_deletion_problem(tools_df, removed))
             if name_problem:
                 st.error(name_problem)
             else:
                 try:
-                    kd.save_tools(edited)
-                except PermissionError:
-                    st.error("Couldn't save — tools.xlsx is open in Excel (or locked by OneDrive). "
-                             "Close it and click Save again; your edits are still in the table above.")
+                    warning, project_renames = kge.save_tool_sheet(edited, tools_df, renamed_rows)
+                except (PermissionError, kd.PartialSaveError) as exc:
+                    st.error(kge.save_error_message(exc)
+                             + " Your edits are still in the table above.")
                 else:
+                    if warning:
+                        st.session_state["tasks_save_warning"] = warning
+                    kge.follow_selection(project_renames, renames)
                     problems = []
-                    for old, new in renames:
-                        try:
-                            kge.rename_development(old, new)
-                        except PermissionError:
-                            problems.append(f"tools.xlsx saved, but couldn't rename \"{old}\" to \"{new}\" "
-                                            "in gains.xlsx -- it's open in Excel (or locked by OneDrive). "
-                                            "Rename it there by hand once it's closed.")
                     for name in new_names:
                         try:
                             kge.add_development(name, "Tools", "", "", "")

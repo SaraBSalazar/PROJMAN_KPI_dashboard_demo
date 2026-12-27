@@ -121,6 +121,13 @@ if goals_error is None:
 
 gains_data, gains_error = try_read(kcache.load_expected_gains)
 
+# Promoted tools a hand edit in Excel has cut off from their project. A tools.xlsx that can't
+# be read is reported by the gains check below, which reads it too.
+tools_df, tools_error = try_read(kcache.load_tools)
+no_project, renamed_tools = (
+    kd.broken_promotions(tools_df, goals_df)
+    if goals_error is None and tools_error is None else ([], []))
+
 unsent, unsent_error = [], None
 if not READONLY and log_error is None:
     _entries, unsent_error = try_read(kcache.load_time_entries)
@@ -144,6 +151,7 @@ n_flagged = (
         len(gains_data[k]) for k in
         ("unmatched_tools", "unmatched_projects", "unmatched_reuse_ids", "ungrouped_gains")))
     + (1 if gains_error else 0)
+    + len(no_project) + len(renamed_tools)
     + len(unsent) + (1 if unsent_error else 0)
     + (1 if pause_error else 0) + (1 if tasks_error else 0) + len(file_errors)
 )
@@ -215,18 +223,39 @@ render_section(
 )
 
 # --- 4. Gains workbook -------------------------------------------------------------------
+link_items = [
+    f"Tool **{tool}** was promoted from \"{source}\", but no special project has that name"
+    for tool, source in no_project
+] + [
+    f"Tool **{tool}** was promoted from \"{source}\", but no longer has that name"
+    for tool, source in renamed_tools
+]
+link_hints = []
+if no_project:
+    link_hints.append(
+        "For a missing project: give it that name again on its card in **Special Projects**. If "
+        "it is gone for good, add a project with that name to the ratings table there, save, then "
+        "delete it and save again: that lets the tool carry on by itself. Do this before adding "
+        "any gains row for it.")
+if renamed_tools:
+    link_hints.append("For a renamed tool: give it the project's name again on its card in "
+                      "**Tools & AI Skills**.")
+
 if gains_error is not None:
     render_section("health-gains", "🏷️", "Gains workbook",
                     [f"Couldn't read {kd.EXPECTED_GAINS_PATH.name}, or a workbook it is checked "
                      f"against ({kd.GOALS_PATH.name}, {kd.TOOLS_PATH.name}, KPI*.xlsx) — "
-                     f"{reason(gains_error)}"],
-                    FILE_HINT, "")
+                     f"{reason(gains_error)}", *link_items],
+                    " ".join([FILE_HINT, *link_hints]), "")
 else:
-    gains_items, gains_hints = [], []
+    gains_items, gains_hints = list(link_items), list(link_hints)
+    # A project renamed by hand is still on the gains store under its old name: the button
+    # below would add a second row for it under the new one.
+    add_all = not READONLY and not no_project
     if gains_data["unmatched_tools"] or gains_data["unmatched_projects"]:
         gains_hints.append(
             "Add missing rows in **Gains & Outputs** → ✏️ Edit what delivers what"
-            + ("." if READONLY else ", or all at once with the button below."))
+            + (", or all at once with the button below." if add_all else "."))
     if gains_data["unmatched_reuse_ids"]:
         gains_hints.append("Fix a reuse id on that development's own card, in **Tools & AI "
                            "Skills** or **Special Projects**.")
@@ -252,11 +281,11 @@ else:
     )
 
     # "rowless" is the COMPLETE list (unmatched_tools/unmatched_projects above already drop
-    # Deprecated/Active=False/evolved ones, since those have nothing left to nag about) -- this
+    # retired ones, since those have nothing left to nag about) -- this
     # button is for giving EVERY tool/Special Project a row, including those, so each one can
     # at least hold its own Reuse & lineage data if it's ever worth recording.
     rowless = list(gains_data["rowless_tools"]) + list(gains_data["rowless_projects"])
-    if rowless and not READONLY:
+    if rowless and add_all:
         st.caption(f"{len(rowless)} tool{'s' if len(rowless) != 1 else ''}/Special "
                    f"Project{'s' if len(rowless) != 1 else ''} with no gains-store row at all "
                    f"(nagged above or not): " + ", ".join(rowless))

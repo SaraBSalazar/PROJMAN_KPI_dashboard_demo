@@ -8,6 +8,7 @@ functions directly, which is what makes "edit a file and rerun" still work: any 
 the file's mtime, which changes the cache key, which transparently reloads.
 """
 
+import contextlib
 import difflib
 import hashlib
 import itertools
@@ -15,6 +16,7 @@ import json
 import math
 import re
 import uuid
+import zipfile
 from pathlib import Path
 
 import openpyxl
@@ -569,8 +571,15 @@ def read_json_store(path):
 def write_json_store(path, data):
     """Rewritten whole through a temp file, so an interrupted write leaves the old one intact."""
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        # The messages built from this name the file to close, which is the store itself.
+        exc.filename, exc.filename2 = str(path), None
+        raise
 
 
 def content_sig(rows):
@@ -1394,8 +1403,23 @@ TOOLS_PATH = DATA_DIR / "tools.xlsx"
 TOOLS_COLS = [
     "Name", "Description", "Type of tool", "Built in", "Use", "Project Origin",
     "Limitations", "Future gain", "Status", "Delivered", "Delivered to", "Why deprecated",
-    "Steps", "Active",
+    "Steps", "Active", "Available internally", "How to get it", "From special project",
+    "Hours from special project",
 ]
+# "From special project" names the Special Project a tool was promoted from, blank for every
+# other tool. The project keeps its own row, and this tag (not only the shared name) is what
+# joins the tool to that project's gains.xlsx row: see development_name. "Project Origin" is a
+# different thing, a category.
+PROMOTED_FROM_COL = "From special project"
+# Takes over from that tag once the project is deleted (release_promoted): the name its hours
+# are logged under, so they stay with the tool. It joins nothing in gains.xlsx, where the row
+# is by then the tool's own.
+HOURS_FROM_COL = "Hours from special project"
+# "Available internally" is whether internal users can actually get and use the tool today,
+# and "How to get it" says where (shared folder, repo URL, AI Skill name). Not the same
+# as "Delivered", which is a hand-off to someone outside this workflow, nor as "Active",
+# which is ADA's own use. Like "Delivered to", the text is saved either way and shown only
+# when the box is ticked.
 # "Steps" is an optional per-tool breakdown table (e.g. what a multi-step automation creates
 # and how), stored as one line per row -- columns separated by a tab (so pasting straight out
 # of Excel just works) or, failing that, by "|" (so typing a row by hand in the editor's text
@@ -1413,10 +1437,9 @@ TOOL_STEPS_COLUMNS = ["Step", "How", "AI involved?"]
 # it's left open rather than framed as a successor field). "Evolved to other tool" is the same
 # retirement, specifically because something else took over -- but deliberately carries no
 # "evolved into what" field of its own: that fact already lives on the NEW tool's own Reuse &
-# lineage entry (its "Grew out of" picker, kpi_gains_editor.render_reuse_editor), which is what
-# _decide_state's evolved_parent_children inference reads to backfill this exact retirement
-# reason onto a parent that was never tagged by hand at all. A second, free-text place to name
-# the same tool here would just invite the two to disagree -- tag the retirement here, name the
+# lineage entry (its "Grew out of" picker, kpi_gains_editor.render_reuse_editor), which is where
+# the card and the hours charts read the successor from. A second, free-text place to name the
+# same tool here would just invite the two to disagree -- tag the retirement here, name the
 # successor there.
 TOOL_STATUS_OPTIONS = ["", "Deprecated", "Evolved to other tool"]
 # Special Projects (kpi_data.GOALS_EDIT_COLS) share this exact same Status/Delivered/Why-
@@ -1440,10 +1463,8 @@ TOOL_STATUS_OPTIONS = ["", "Deprecated", "Evolved to other tool"]
 # are. A bare checkbox, defaulting True for anything not already tagged retired when this
 # column is first backfilled (see load_tools/load_goals) -- retired items default to not-Active
 # since that's almost always true already, but nothing stops someone ticking both by hand if
-# it's genuinely both. Also doubles as the signal for whether a tool/project still belongs in
-# the Data Health "missing a gains row" nag (see unmatched_tools/unmatched_projects below):
-# Active=False reads the same as a retirement tag there -- nothing left to keep documenting
-# gains for.
+# it's genuinely both. It hides nothing: it only says whether ADA uses the thing now. Only a
+# retirement tag takes a development off Gains & Outputs or its "missing a gains row" lists.
 
 
 def load_tools():
@@ -1475,6 +1496,10 @@ def load_tools():
         tools_df["Delivered"] = was_delivered
         if "Status" in tools_df.columns:
             tools_df.loc[was_delivered, "Status"] = ""
+    # A sheet that predates "Available internally" has nothing to read: not available until
+    # someone says so, the same reasoning as Delivered's default.
+    if "Available internally" not in tools_df.columns:
+        tools_df["Available internally"] = False
     for col in TOOLS_COLS:
         if col not in tools_df.columns:
             tools_df[col] = ""
@@ -1486,14 +1511,16 @@ def load_tools():
     # column that starts out all-blank doesn't crash the very first time someone opens the
     # full "All tools" table.
     for col in TOOLS_COLS:
-        if col not in ("Active", "Delivered"):
+        if col not in ("Active", "Delivered", "Available internally"):
             tools_df[col] = tools_df[col].astype(object).fillna("")
-    # "Active"/"Delivered" are the two real booleans here (a CheckboxColumn needs an actual
+    # "Active"/"Delivered"/"Available internally" are the real booleans here (a CheckboxColumn needs an actual
     # bool to render as a tick, not a text column) -- a blank cell in an existing row (added by
     # hand in Excel, with no value typed) defaults True for Active, same reasoning as a freshly
-    # added tool, and False for Delivered (silence means nothing's been handed off).
+    # added tool, and False for the other two (silence means nothing's been handed off or
+    # made available).
     tools_df["Active"] = tools_df["Active"].fillna(True).astype(bool)
     tools_df["Delivered"] = tools_df["Delivered"].fillna(False).astype(bool)
+    tools_df["Available internally"] = tools_df["Available internally"].fillna(False).astype(bool)
     tools_df = tools_df[tools_df["Name"].astype(str).str.strip().replace({"nan": "", "None": ""}) != ""]
     return tools_df.reset_index(drop=True)
 
@@ -1506,9 +1533,376 @@ def save_tools(edited_df):
     out.to_excel(TOOLS_PATH, sheet_name="Tools", index=False)
 
 
+def development_name(tool):
+    """The name a tools.xlsx row's development goes by in gains.xlsx: the project's for a
+    promoted tool, its own Name otherwise."""
+    return _clean_text(tool.get(PROMOTED_FROM_COL)) or _clean_text(tool["Name"])
+
+
+def tagged_project_name(name, tools_df, goals_df):
+    """`name`, or the project it was promoted from when `name` is a promoted tool's and not
+    itself a project's: what gains.xlsx knows that development as."""
+    wanted = _name_variants(name)
+    if PROMOTED_FROM_COL not in tools_df.columns or any(
+            wanted & _name_variants(p) for p in goals_df["Project"]):
+        return name
+    for tool, source in zip(tools_df["Name"], tools_df[PROMOTED_FROM_COL]):
+        if _clean_text(source) and wanted & _name_variants(tool):
+            return _clean_text(source)
+    return name
+
+
+def promoted_pairs(tools_df):
+    """[(tool name, project)] for every promoted tool in `tools_df`: the project whose logged
+    hours are the tool's too, still listed or since deleted (HOURS_FROM_COL)."""
+    if tools_df is None:
+        return []
+    pairs = [(_clean_text(row["Name"]),
+              _clean_text(row.get(PROMOTED_FROM_COL)) or _clean_text(row.get(HOURS_FROM_COL)))
+             for _, row in tools_df.iterrows()]
+    return [(name, project) for name, project in pairs if project]
+
+
+def broken_promotions(tools_df, goals_df):
+    """(no_project, renamed), each [(tool name, tag)]: promoted tools whose tag names no project
+    on the ratings sheet, and promoted tools no longer named after their (still listed) project.
+    Only a hand edit in Excel can cause either."""
+    projects = set().union(*(_name_variants(p) for p in goals_df["Project"]))
+    no_project, renamed = [], []
+    for name, source in zip(tools_df["Name"], tools_df[PROMOTED_FROM_COL]):
+        name, source = _clean_text(name), _clean_text(source)
+        if not source:
+            continue
+        if not _name_variants(source) & projects:
+            no_project.append((name, source))
+        elif not _name_variants(name) & _name_variants(source):
+            renamed.append((name, source))
+    return no_project, renamed
+
+
+def _tagged(tools_df, project):
+    """Which tools.xlsx rows were promoted from special project `project`."""
+    wanted = _name_variants(project)
+    return pd.Series([bool(_clean_text(s)) and bool(_name_variants(s) & wanted)
+                      for s in tools_df[PROMOTED_FROM_COL]], index=tools_df.index, dtype=bool)
+
+
+def promoted_tool(tools_df, project):
+    """The tools.xlsx row promoted from special project `project`, or None."""
+    rows = tools_df[_tagged(tools_df, project)]
+    return rows.iloc[0] if len(rows) else None
+
+
+def promote_to_tool(tools_df, project, *, type_of_tool, built_in, use, delivered=False,
+                    delivered_to="", active=True, available=False, how_to_get=""):
+    """`tools_df` with a tool added for special project row `project`, under the same name and
+    tagged with it. Only descriptive text is copied from the project."""
+    name = _clean_text(project["Project"])
+    row = {
+        **dict.fromkeys(TOOLS_COLS, ""), "Name": name, PROMOTED_FROM_COL: name,
+        **{col: _clean_text(project.get(col)) for col in ("Description", "Limitations", "Future gain")},
+        "Type of tool": type_of_tool, "Built in": built_in, "Use": use,
+        "Delivered": bool(delivered), "Delivered to": delivered_to, "Active": bool(active),
+        "Available internally": bool(available), "How to get it": how_to_get,
+    }
+    return pd.concat([tools_df, pd.DataFrame([row])], ignore_index=True)
+
+
+def follow_project_renames(tools_df, renames):
+    """`tools_df` with the tools promoted from each renamed project [(old, new)] given the new
+    name, in Name and in the tag. Matched on the tag as it was, so renames can't chain."""
+    out = tools_df.copy()
+    for old, new in renames:
+        out.loc[_tagged(tools_df, old), ["Name", PROMOTED_FROM_COL]] = new
+    return out
+
+
+def follow_tool_renames(edited, tools_df, goals_df, renamed):
+    """What renaming tools [(row label, old name, new name)] of `tools_df` changes elsewhere.
+    `edited` is the inventory about to be saved. Returns (it with the tags following, the
+    project renames [(old, new)], the gains-store renames [(old, new)]).
+
+    A promoted tool's development is its project's, so both take the tool's new name. One whose
+    tag names no listed project changes only its own Name: the tag still joins it to its row."""
+    out = edited.copy()
+    projects = [] if goals_df is None else [_clean_text(p) for p in goals_df["Project"]]
+    project_renames, other_renames = [], []
+    for label, old, new in renamed:
+        tag = _clean_text(tools_df.at[label, PROMOTED_FROM_COL])
+        if not tag:
+            other_renames.append((old, new))
+            continue
+        project = next((p for p in projects if _name_variants(p) & _name_variants(tag)), None)
+        if project is None:
+            continue
+        out.loc[_tagged(tools_df, tag).reindex(out.index, fill_value=False),
+                PROMOTED_FROM_COL] = new
+        if project != new:
+            project_renames.append((project, new))
+    return out, project_renames, other_renames + project_renames
+
+
+def release_promoted(tools_df, deleted_projects, goals_df=None):
+    """For projects deleted from the ratings sheet: (`tools_df` with the tag moved to
+    HOURS_FROM_COL on the tools promoted from them, [(project, tool name)]). Those tools carry
+    on by themselves. `goals_df`, the sheet that still lists the projects, passes a project's
+    Delivered tick on to its tool, and its "Delivered to" if the tool has none."""
+    out, released = tools_df.copy(), []
+    for project in deleted_projects:
+        tool = promoted_tool(tools_df, project)
+        if tool is None:
+            continue
+        mine = _tagged(tools_df, project)
+        out.loc[mine, [PROMOTED_FROM_COL, HOURS_FROM_COL]] = ["", project]
+        for _, row in (goals_df.iterrows() if goals_df is not None else ()):
+            if row["Delivered"] and _name_variants(row["Project"]) & _name_variants(project):
+                out.loc[mine, "Delivered"] = True
+                blank = mine & (out["Delivered to"].map(_clean_text) == "")
+                out.loc[blank, "Delivered to"] = _clean_text(row["Delivered to"])
+        released.append((project, _clean_text(tool["Name"])))
+    return out, released
+
+
+def tool_name_clash(name, tag, projects):
+    """Why a tool tagged `tag` can't be called `name`, or None. A tool and a project may share
+    a name only when the tool was promoted from that project."""
+    wanted, linked = _name_variants(name), _name_variants(_clean_text(tag))
+    for project in map(_clean_text, projects):
+        if wanted & _name_variants(project) and not linked & _name_variants(project):
+            return (f"Not saved: a special project called \"{project}\" already exists. Give the "
+                    "tool a different name.")
+    return None
+
+
+def project_name_clash(name, old_name, tools_df):
+    """Why a project (called `old_name` until now, "" if new) can't be called `name`, or None.
+    A tool of that name is allowed only if it was promoted from this project. A tool tagged
+    `name` but called something else is no clash: naming the project so repairs the link. A
+    deleted project's name stays taken while a tool keeps its hours (HOURS_FROM_COL): the time
+    log couldn't tell the two projects apart."""
+    wanted = _name_variants(name)
+    links = wanted | (_name_variants(old_name) if _clean_text(old_name) else set())
+    for tool, source in zip(tools_df["Name"], tools_df[PROMOTED_FROM_COL]):
+        if wanted & _name_variants(tool) and not (
+                _clean_text(source) and links & _name_variants(source)):
+            return (f"Not saved: a tool called \"{_clean_text(tool)}\" already exists. Give the "
+                    "project a different name.")
+    for tool, source in zip(tools_df["Name"], tools_df[HOURS_FROM_COL]):
+        if _clean_text(source) and wanted & _name_variants(source):
+            return (f"Not saved: \"{_clean_text(source)}\" was a special project before, and the "
+                    f"tool \"{_clean_text(tool)}\" keeps the hours logged under that name. Give "
+                    "the project a different name.")
+    return None
+
+
+def shared_name_problem(tools=(), projects=()):
+    """tool_name_clash for each (name, tag) in `tools` and project_name_clash for each (name,
+    old name) in `projects`, read against the OTHER sheet. Returns the first message, or None.
+    A sheet that can't be read refuses the save, since the names can't be checked; a missing
+    one has no names to clash with. Pass only rows being added or renamed."""
+    for changes, load, path in ((tools, load_goals, GOALS_PATH), (projects, load_tools, TOOLS_PATH)):
+        if not changes:
+            continue
+        try:
+            other = load()
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+            return (f"Not saved: couldn't check the name against {path.name}. Close it if it's "
+                    "open in Excel (or wait for OneDrive), then save again.")
+        for change in changes:
+            problem = (tool_name_clash(*change, other["Project"]) if path == GOALS_PATH
+                       else project_name_clash(*change, other))
+            if problem:
+                return problem
+    return None
+
+
+def tool_deletion_problem(tools_df, deleted):
+    """Why the rows labelled `deleted` can't be deleted from `tools_df`, or None. A promoted tool
+    stays while its project is listed: without it the project would be un-promoted. An extra row
+    for the same project can go."""
+    tags = tools_df[PROMOTED_FROM_COL].map(_clean_text)
+    gone = tags.index.isin(list(deleted))
+    kept = set().union(*(_name_variants(t) for t in tags[~gone] if t))
+    leaving = {label: tag for label, tag in tags[gone].items()
+               if tag and not _name_variants(tag) & kept}
+    if not leaving:
+        return None
+    try:
+        projects = set().union(*(_name_variants(p) for p in load_goals()["Project"]))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return (f"Not saved: couldn't check the deleted rows against {GOALS_PATH.name}. Close it "
+                "if it's open in Excel (or wait for OneDrive), then save again.")
+    names = [_clean_text(tools_df.at[label, "Name"]) for label, tag in leaving.items()
+             if _name_variants(tag) & projects]
+    if not names:
+        return None
+    return ("Not saved: " + ", ".join(f'"{n}"' for n in names) + " can't be deleted while the "
+            "special project it was promoted from is still listed. To retire a tool, set its "
+            "Status to Deprecated or Evolved to other tool: it keeps its hours. Turn the table "
+            "off to discard the deletion.")
+
+
+class FilesLockedError(PermissionError):
+    """save_all_or_nothing couldn't read or write these `files`, and wrote nothing."""
+
+    def __init__(self, files):
+        self.files = files
+        super().__init__("Can't write to " + ", ".join(p.name for p in files)
+                         + " (open in Excel, or locked by OneDrive).")
+
+
+class PartialSaveError(Exception):
+    """A save failed and these `files` could not be put back as they were. Deliberately not a
+    PermissionError: a caller's "nothing was saved" message would be untrue."""
+
+    def __init__(self, files):
+        self.files = files
+        super().__init__("Save failed part-way, and these files are left changed: "
+                         + ", ".join(p.name for p in files)
+                         + ". Restore them from OneDrive's version history.")
+
+
+def save_all_or_nothing(writes):
+    """Run each write() of `writes` [(path, write), ...], or none of them: on any exception
+    every file is put back byte for byte (one that didn't exist is removed) and the exception
+    re-raised. A file that is locked at the start raises FilesLockedError before any write."""
+    before, locked = {}, []
+    for path, _ in writes:
+        try:
+            before[path] = path.read_bytes() if path.exists() else None
+            if before[path] is not None:
+                with open(path, "r+b"):
+                    pass
+        except PermissionError:
+            locked.append(path)
+    if locked:
+        raise FilesLockedError(locked)
+    try:
+        for _, write in writes:
+            write()
+    except BaseException as exc:
+        left_changed = []
+        for path, content in before.items():
+            try:
+                if content is None:
+                    path.unlink(missing_ok=True)
+                elif not path.exists() or path.read_bytes() != content:
+                    path.write_bytes(content)
+            except OSError:
+                left_changed.append(path)
+        if left_changed:
+            raise PartialSaveError(left_changed) from exc
+        raise
+
+
+def _renamer(renames):
+    """value -> its new name under renames [(old, new)], or the value unchanged. One pass, so
+    renames can't chain."""
+    new_for = {v: str(new).strip() for old, new in renames
+               if str(old).strip() and str(new).strip() for v in _name_variants(old)}
+
+    def rename(value):
+        if not str(value).strip():
+            return value
+        return next((new_for[v] for v in _name_variants(value) if v in new_for), value)
+
+    return rename
+
+
+def _retag_csv(path, renamers):
+    """The (path, write) that renames the tags in {column: renamer}, or None if nothing in the
+    file changes. Every other cell is written back as the text it was read as."""
+    if not path.exists():
+        return None
+    raw = pd.read_csv(path, sep=";", encoding="utf-8-sig", dtype=str, keep_default_na=False)
+    changed = False
+    for col, rename in renamers.items():
+        if col in raw.columns:
+            renamed = raw[col].map(rename)
+            changed = changed or not renamed.equals(raw[col])
+            raw[col] = renamed
+    if not changed:
+        return None
+    return path, lambda: raw.to_csv(path, sep=";", index=False, encoding="utf-8-sig")
+
+
+def _retag_push_record(renamers):
+    """_retag_csv for time_log_sent.json. Two rows of a week that end up with the same five
+    tags are added together."""
+    data = read_json_store(PUSH_RECORD_PATH)
+    changed = False
+    for week, rows in data.items():
+        merged, others = {}, []
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict):
+                others.append(row)
+                continue
+            new = {**row, **{k: rename(row[k]) for k, rename in renamers.items() if k in row}}
+            changed = changed or new != row
+            key = _push_key(new.get(k) for k in ROLLUP_KEYS)
+            if key in merged:
+                for figure in ("tracked_min", "logged_min"):
+                    a, b = merged[key].get(figure), new.get(figure)
+                    new[figure] = None if a is None or b is None else a + b
+            merged[key] = new
+        if isinstance(rows, list):
+            data[week] = [*merged.values(), *others]
+    if not changed:
+        return None
+    return PUSH_RECORD_PATH, lambda: write_json_store(PUSH_RECORD_PATH, data)
+
+
+def _retag_custom_tags(renamers):
+    """_retag_csv for the dropdown tags in custom_tags.json."""
+    data = read_json_store(CUSTOM_TAGS_PATH)
+    changed = False
+    for kind, rename in renamers.items():
+        old = data.get(kind)
+        if isinstance(old, list):
+            new = list(dict.fromkeys(map(rename, old)))
+            changed = changed or new != old
+            data[kind] = new
+    if not changed:
+        return None
+    return CUSTOM_TAGS_PATH, lambda: write_json_store(CUSTOM_TAGS_PATH, data)
+
+
+def time_tag_rename_writes(project_renames=(), tool_renames=()):
+    """The [(path, write)] for save_all_or_nothing that carry renames [(old, new)] into every
+    store that tags time by name: the time log, the tracker entries, the planner, the sent
+    record and the dropdown tags. Only files that change are listed. One that can't be read
+    raises FilesLockedError."""
+    if not project_renames and not tool_renames:
+        return []
+    project, tool = _renamer(project_renames), _renamer(tool_renames)
+    fields = {"special_project": project, "tool": tool}
+    stores = [
+        (TIMELOG_PATH, lambda: _retag_csv(
+            TIMELOG_PATH, {"Special project name": project, "Tool/AI name": tool})),
+        (TIME_ENTRIES_PATH, lambda: _retag_csv(TIME_ENTRIES_PATH, fields)),
+        (PLANNER_PATH, lambda: _retag_csv(PLANNER_PATH, fields)),
+        (PUSH_RECORD_PATH, lambda: _retag_push_record(fields)),
+        (CUSTOM_TAGS_PATH, lambda: _retag_custom_tags(
+            {"special_projects": project, "tools": tool})),
+    ]
+    writes = []
+    for path, plan in stores:
+        try:
+            write = plan()
+        except (OSError, ValueError) as exc:
+            raise FilesLockedError([path]) from exc
+        if write:
+            writes.append(write)
+    return writes
+
+
 def evolved_successors(data, name):
-    """Names of the developments `name` evolved into, from load_expected_gains' Reuse lineage.
-    An "(output)" edge does not count: that parent is still alive."""
+    """Names of the developments that replaced `name`, from load_expected_gains' Reuse
+    lineage. Empty unless `name` is retired: otherwise it only led to them."""
     wanted = _name_variants(name)
     names_by_id = dict(zip(data["developments"]["ID"], data["developments"]["Project"]))
     found = [
@@ -1516,7 +1910,7 @@ def evolved_successors(data, name):
         for dev_id, relations in zip(data["reuse"]["ID"], data["reuse"]["came_from_relations"])
         for parent, relation in relations.items()
         # A parent is recorded either by name or by its workbook ID ("T06").
-        if relation == LINEAGE_EVOLVED and _norm_name(names_by_id.get(parent, parent)) in wanted
+        if relation == LINEAGE_REPLACED and _norm_name(names_by_id.get(parent, parent)) in wanted
     ]
     return list(dict.fromkeys(found))
 
@@ -1813,46 +2207,35 @@ def _parse_id_list(value):
     return [part.strip() for part in str(value).split(",") if part.strip()]
 
 
-# How a development came out of its parent. Two different stories the lineage tree used to
-# draw identically: SP04 REPLACED SP03 (an evolution -- the parent is done),
-# while SP11 is an adaptation of SP01 that runs alongside it (an output -- the parent is very
-# much alive and just produced something). A parent token can say which by carrying one of
-# these words in brackets, e.g. "SP01 (output)"; with nothing in brackets it is an evolution,
-# which is what every token written before this existed meant.
-LINEAGE_EVOLVED, LINEAGE_OUTPUT = "evolved", "output"
-_LINEAGE_RELATION_WORDS = {
-    LINEAGE_EVOLVED: {"evolved", "evolution", "evolved into", "evolved from", "replaced"},
-    LINEAGE_OUTPUT: {"output", "output of", "adaptation", "adapted", "adapted from",
-                     "instance", "spin-off", "spinoff", "branch"},
+# What happened to the older one, worked out from whether it is retired -- never typed. A
+# retired parent was replaced by what grew out of it (Request Triage Tool -> Template
+# Library); any other carries on and led to it (QC Dashboard -> Dataset Browser).
+LINEAGE_REPLACED, LINEAGE_LED_TO = "replaced", "led to"
+# Cells written while this was a choice may still carry one of these in brackets, e.g.
+# "SP01 (output)". It is read past and plays no part.
+_OLD_RELATION_WORDS = {
+    "evolved", "evolution", "evolved into", "evolved from", "replaced", "output", "output of",
+    "adaptation", "adapted", "adapted from", "instance", "spin-off", "spinoff", "branch",
 }
 _LINEAGE_BRACKET_RE = re.compile(r"^(?P<token>.*?)\s*\((?P<relation>[^()]*)\)\s*$")
 
 
-def split_lineage_relation(token):
-    """'SP01 (output)' -> ('SP01', 'output'); 'SP01' -> ('SP01', 'evolved').
+def strip_lineage_relation(token):
+    """'SP01 (output)' -> 'SP01'.
 
-    Only a bracket whose contents are a KNOWN relation word is treated as one. Several real
+    Only a bracket whose contents are one of the old relation words is dropped. Several real
     developments can carry brackets in their own names -- "Snippet Library (templates)",
     "QC Dashboard (per-run)" -- and stripping those would quietly break the name
-    match that resolves them to a node, so anything unrecognised is left on the token."""
+    match that resolves them to a node, so anything else is left on the token."""
     text = str(token or "").strip()
     match = _LINEAGE_BRACKET_RE.match(text)
-    if not match:
-        return text, LINEAGE_EVOLVED
-    word = match.group("relation").strip().lower()
-    for relation, words in _LINEAGE_RELATION_WORDS.items():
-        if word in words:
-            return match.group("token").strip(), relation
-    return text, LINEAGE_EVOLVED
-
-
-def format_lineage_token(token, relation):
-    """The inverse: what to write back into the cell for one parent."""
-    return f"{token} ({LINEAGE_OUTPUT})" if relation == LINEAGE_OUTPUT else token
+    if match and match.group("relation").strip().lower() in _OLD_RELATION_WORDS:
+        return match.group("token").strip()
+    return text
 
 
 def _classify_lineage_token(token, valid_ids, live_name_lookup):
-    """One raw token from a "Came from" cell -> (kind, key, label, relation).
+    """One raw token from a "Came from" cell -> (kind, key, label).
 
     `kind` is "project" (an id matching _USER_PROJECT_ID_RE -- counts toward came_from_n) or
     "development" (anything else: this workbook's own SP../T.. ids, OR a free-text name that
@@ -1867,19 +2250,18 @@ def _classify_lineage_token(token, valid_ids, live_name_lookup):
     branch instead of silently being treated as a real development. `live_name_lookup` maps
     every normalized name variant seen in tools_df/goals_df to that source's own display
     name (built once by the caller, not per token)."""
-    token, relation = split_lineage_relation(token)
+    token = strip_lineage_relation(token)
     if _USER_PROJECT_ID_RE.match(token):
-        # A user project is never a lineage edge, so it has no relation to carry.
-        return "project", token.upper(), token.upper(), LINEAGE_EVOLVED
+        return "project", token.upper(), token.upper()
     upper = token.upper()
     if _DEVELOPMENT_ID_RE.match(upper) and upper in valid_ids:
-        return "development", upper, upper, relation
+        return "development", upper, upper
     norm = _norm_name(token)
     if norm in live_name_lookup:
-        return "development", norm, live_name_lookup[norm], relation
+        return "development", norm, live_name_lookup[norm]
     # Unrecognized text: still "not a user project", so it never counts toward came_from_n,
     # but it won't resolve to anything in led_to either (nothing named it as a live match).
-    return "development", norm, token, relation
+    return "development", norm, token
 
 
 def _is_parent(dev_id, project_name, led_to_by_name):
@@ -2072,13 +2454,16 @@ def next_development_id(overview, category):
 
 
 def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
-                   served_ids, is_parent, tools_delivered_by_name=None):
+                   served_ids, is_parent, tools_delivered_by_name=None, promoted=False,
+                   goals_delivered_by_name=None):
     """The core Delivered / In use / Potential call for one development -- a pure function of
     plain values (no DataFrame access), so every branch is directly unit-testable.
 
     Delivered comes from one of three places, no priority between them (whichever branch
     matches first just decides `match_source`):
-      - a Special Project's own Completed date (`goals_by_name[name]` is `_finished`);
+      - a Special Project's own Completed date (`goals_by_name[name]` is `_finished`), or its
+        own Delivered tick (`goals_delivered_by_name`) -- ticked but not finished it is also
+        still being developed, see _still_developing;
       - a Tool's own independent Delivered flag being True (`tools_delivered_by_name` --
         tools.xlsx's "Delivered" column, see TOOL_STATUS_OPTIONS) -- handed off to someone
         OUTSIDE this workflow. Who, is recorded in tools.xlsx's separate "Delivered to" column,
@@ -2090,6 +2475,13 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
         Delivered flag is still True, from a real external delivery;
       - as a fallback with no live match at all, the workbook's own Status column reading
         "Completed".
+
+    `promoted` is a Special Project that is also a tool (PROMOTED_FROM_COL), whatever Category
+    its row has. Both lookups then find it under the project's name: the tool is the live
+    record, so it is Delivered if the tool is ticked Delivered OR the project is finished or
+    ticked Delivered,
+    else In use while the tool has no retirement tag. With its project gone from the ratings
+    sheet the tool decides alone, and the workbook's Status column plays no part.
 
     In use is Delivered's weaker sibling -- demonstrably being used, but not (yet) finished/
     delivered -- and ANY of these is enough on its own, independent of how the base status
@@ -2113,10 +2505,20 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
     in_use = False
     match_source = "status"
 
-    if category == "Special Project" and goals_by_name is not None:
+    if promoted:
+        match_source = "tools"
+        for v in variants:
+            if v in (tools_by_name or {}):
+                delivered = bool((tools_delivered_by_name or {}).get(v, False))
+                in_use = tools_by_name[v] not in _RETIREMENT_TAGS
+                break
+        delivered = delivered or any((goals_by_name or {}).get(v)
+                                     or (goals_delivered_by_name or {}).get(v) for v in variants)
+    elif category == "Special Project" and goals_by_name is not None:
         for v in variants:
             if v in goals_by_name:
-                delivered = bool(goals_by_name[v])
+                delivered = bool(goals_by_name[v]
+                                 or (goals_delivered_by_name or {}).get(v))
                 match_source = "ratings"
                 break
 
@@ -2142,6 +2544,15 @@ def _decide_state(category, project_name, status, goals_by_name, tools_by_name,
     if in_use or bool(served_ids) or is_parent:
         return "In use", match_source
     return "Potential", match_source
+
+
+def _still_developing(state, project_name, goals_by_name):
+    """True when a Delivered development is a Special Project that isn't finished yet (handed
+    off, and still being built on). The state stays Delivered; the counts put it under "In use
+    & developing" as well. Tools have no finished date, so they are never "developing"."""
+    goals_by_name = goals_by_name or {}
+    finished = [goals_by_name[v] for v in _name_variants(project_name) if v in goals_by_name]
+    return state == "Delivered" and bool(finished) and not any(finished)
 
 
 def _delivered_still_in_use(state, served_ids, constant_use):
@@ -2182,20 +2593,20 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         sheet's own flag, what the editor's "Constant use" checkbox actually writes, for any
         development with a Reuse row; Overview's "Use pattern" column is only a fallback for
         the hand-edited edge case of a development with no Reuse row at all), and
-        "delivered_still_in_use" (bool, see _delivered_still_in_use -- Delivered AND still
+        "still_developing" (bool, see _still_developing -- Delivered AND an unfinished Special
+        Project), "delivered_still_in_use" (bool, see _delivered_still_in_use -- Delivered AND still
         demonstrably used; purely additive, never changes "state" itself), "retired" (bool,
         from "retired_reason" below being non-empty -- the LIVE tools.xlsx/ratings tracker,
-        matched by name, tags this development with a retirement Status, Active=False, or it
-        evolved into something else per the Reuse sheet's "Came from" lineage; an "(output)"
-        parent does NOT count. Independent of "active" above, which only means "not purely
-        Potential" -- this is what the Gains & Outputs page's retired/dormant filter reads,
-        not that), "retired_reason" (str, "" when not retired -- a ready-to-render phrase for
-        why, same shape as "lineage_parent_status" below but for a TRACKED development; read
-        by kc.fig_lineage_tree to hollow a retired node even though it has its own row here),
-        and "only_deprecated" (bool -- True only for the plain "Deprecated" tag, never
-        "Evolved to other tool"/Active=False/the evolved-into-something inference; the Gains &
-        Outputs page's "🗃️ Retired / dormant" section shows exactly these -- everything else
-        that's `retired` gets no view there at all, live or retired, see
+        matched by name, tags this development with a retirement Status; for a promoted one
+        only the tool's tag counts. Neither Active nor having evolved into something else
+        hides it. Independent of "active" above, which only means "not purely Potential" --
+        this is what the Gains & Outputs page's retired filter reads, not that),
+        "retired_reason" (str, "" when not retired -- a ready-to-render phrase for why, same
+        shape as "lineage_parent_status" below but for a TRACKED development; read by
+        kc.fig_lineage_tree to hollow a retired node even though it has its own row here), and
+        "only_deprecated" (bool -- True only for the plain "Deprecated" tag, never "Evolved to
+        other tool"; the Gains & Outputs page's "🗃️ Retired" section shows exactly
+        these -- an evolved one gets no view there at all, live or retired, see
         _dev_retirement_reason's own docstring for why).
       - "gains_long": tidy, one row per (development, gain) marked "x" -- ID, Project,
         Category, Gain, Group, active, state.
@@ -2221,7 +2632,7 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         serves_n as nullable ints (came_from_n counts ONLY ids matching
         _USER_PROJECT_ID_RE -- see
         came_from_projects below), constant_use bool, led_to, came_from_relations
-        (parent label -> "evolved"/"output", see split_lineage_relation), joined to
+        (parent label -> "replaced" if that parent is retired, else "led to"), joined to
         active/state.
         came_from_ids / serves_ids keep their old meaning (the raw token lists); on top of
         those: came_from_projects (_USER_PROJECT_ID_RE matches only), came_from_developments (this
@@ -2230,23 +2641,20 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
       - "value": the Value sheet, unit_price numeric-or-None, joined to active/state.
       - "notes": the Notes sheet's free-text lines as a list of strings (title row dropped).
       - "unmatched_tools": tools_df names with no row in this workbook at all (by name, alias
-        included) that are ALSO not retired -- by an explicit retirement tag ("Deprecated" or
-        "Evolved to other tool"), by Active=False (see TOOL_STATUS_OPTIONS' own comment on why
-        "Active" is a separate column), or by having EVOLVED into something else per the Reuse
-        sheet's "Came from" lineage, regardless of Status or the independent Delivered flag
-        (see "lineage_parent_status" below and LINEAGE_EVOLVED above -- an "(output)" parent
-        does NOT count, it's still alive). A data-health check, not restricted to rows
-        categorized "Tools" (e.g. a tool that's actually catalogued here as a Special Project
-        still counts as matched).
+        included) that are ALSO not retired by their own tag ("Deprecated" or "Evolved to
+        other tool"). Something growing out of one doesn't retire it. A
+        data-health check, not restricted to rows categorized "Tools" (e.g. a tool that's
+        actually catalogued here as a Special Project still counts as matched).
       - "unmatched_projects": same idea for goals_df project names, now via goals_df's own
-        Status/Active columns (same shape as tools_df's) -- an explicit retirement tag,
-        Active=False, or having evolved into something else regardless of Status, exempts a
-        Special Project here exactly as it does a Tool.
+        Status column (same shape as tools_df's) -- a retirement tag exempts a Special Project
+        here exactly as it does a Tool.
       - "rowless_tools" / "rowless_projects": the COMPLETE version of the two lists above --
         every tools_df/goals_df name with no row in this workbook at all, with none of
-        unmatched_tools/unmatched_projects' exemptions applied. What a bulk "give everything a
-        gains-store row" action (see pages/9_Data_Health.py) iterates, since a retired-by-tag or
-        retired-by-evolution tool can still usefully hold its own lineage/lineage-parent data
+        unmatched_tools/unmatched_projects' exemptions applied, except that a promoted tool
+        (PROMOTED_FROM_COL set) is never in "rowless_tools". A promoted tool is matched, here
+        and everywhere above, under its project's name. What a bulk "give everything a
+        gains-store row" action (see pages/9_Data_Health.py) iterates, since a retired tool can
+        still usefully hold its own lineage/lineage-parent data
         even though Data Health has no reason to nag about it.
       - "unmatched_reuse_ids": project-tag ids used in the Reuse sheet's "Came from" or
         "User projects served" columns that match no project in `project_lookup` across any
@@ -2254,17 +2662,10 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         wrongly "all unmatched", when it's None).
       - "lineage_parent_status": for a lineage parent with no row in this workbook, a
         ready-to-render reason why it has no Delivered/In use/Potential state of its own,
-        keyed by normalized name. An explicit retirement tag (tools.xlsx or, now,
-        Special_Projects_Ratings.xlsx's own Status column -- "Deprecated" or "Evolved to other
-        tool") wins whenever its cell was actually filled in; when that cell is blank, a parent
-        that EVOLVED into one of its children (not merely produced an "(output)" of one) gets
-        an inferred entry instead -- evolving into something IS the retirement, whether or not
-        anyone ever set the tag by hand. The inferred entry never overrules an explicit one
-        someone set on purpose. Separately, a parent's "Delivered to" -- an independent fact,
-        never a retirement reason -- gets appended to whichever of the above applies (or stands
-        alone): a parent can be BOTH handed off externally AND believed to have evolved into
-        one of its children at once (see Request Triage Tool / Template Library below), and
-        both survive here.
+        keyed by normalized name: its retirement tag ("Deprecated" or "Evolved to other
+        tool", from tools.xlsx or the ratings sheet) if it has one. A parent's "Delivered
+        to" -- an independent fact, never a retirement reason -- is appended to it, or stands
+        alone.
       - "lineage_parent_state": for a lineage parent with no row in this workbook whose
         independent Delivered flag is True, {normalized name: "Delivered"} -- the one case
         simple enough to justify a real FILL on the lineage chart instead of the usual hollow
@@ -2282,6 +2683,14 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     """
     if not GAINS_PATH.exists():
         _seed_gains_workbook()  # first run: build the live store from the archived workbook
+    # A promoted tool goes by its project's name from here on, so every name lookup below finds
+    # the project's row even if the two names have drifted apart (see broken_promotions).
+    tagged = set()
+    if tools_df is not None and PROMOTED_FROM_COL in tools_df.columns:
+        tags = tools_df[PROMOTED_FROM_COL].map(_clean_text)
+        tagged = set(tags[tags != ""])
+        tools_df = tools_df.copy()
+        tools_df.loc[tags != "", "Name"] = tags[tags != ""]
     overview = pd.read_excel(GAINS_PATH, sheet_name="Overview")
     overview.columns = [str(c).strip() for c in overview.columns]
     overview = overview[overview["ID"].astype(str).str.strip() != ""].reset_index(drop=True)
@@ -2337,8 +2746,8 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     # TOOL_STATUS_OPTIONS' own comment on why this is no longer folded into Status), kept
     # separate from tools_by_name/goals_status_by_name above the same way "Delivered to" is:
     # tools_by_name feeds _decide_state's BASE status via this dict; goals_delivered_by_name is
-    # only for the lineage/data-health parity tools_by_name gets (a Special Project's own
-    # Delivered state for the Gains page always comes from its Completed date, unchanged).
+    # for the lineage/data-health parity tools_by_name gets and for a Special Project's own
+    # Delivered state (its tick, or its Completed date).
     tools_delivered_by_name = None
     if tools_df is not None and "Delivered" in tools_df.columns:
         tools_delivered_by_name = {
@@ -2392,37 +2801,20 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         for dev_id, fallback in zip(overview["ID"], overview["constant_use"])
     ]
 
-    came_from_projects_col, came_from_developments_col, came_from_relations_col = [], [], []
+    came_from_projects_col, came_from_developments_col = [], []
     led_to_by_name = {}
     # A lineage parent with no row in THIS workbook still has a live retirement tag in
-    # tools.xlsx (or now, the same way, in Special_Projects_Ratings.xlsx) -- "Deprecated" or
-    # "Evolved to other tool", with its reason, which is exactly what a parent that got folded
-    # into its own child looks like (Request Triage Tool -> Template Library). Collected here,
-    # keyed by the parent's normalized name, so the lineage chart can say WHY a node has no
-    # Delivered/In use/Potential state instead of just "not tracked".
-    #
-    # But a parent can have EXACTLY that shape -- an evolved-into child, no row of its own --
-    # with nobody having set a retirement tag at all. Evolving into something is itself proof
-    # the parent is done, the same "an edge implies a fact about the OTHER end" reasoning
-    # _decide_state already applies in the other direction (is_parent -> In use; see its own
-    # docstring's point 2) -- so that case is filled in too, below, once every row's "Came
-    # from" has been walked. An "(output)" parent does NOT get this treatment: it's still alive
-    # by definition, just having produced something (see LINEAGE_EVOLVED/LINEAGE_OUTPUT above).
-    # And an explicit, non-blank retirement tag always wins over the inference either way, via
-    # setdefault below: never silently overrule a tag someone set on purpose (e.g. a tool kept
-    # "Active" by hand despite something having evolved out of it).
+    # tools.xlsx or Special_Projects_Ratings.xlsx. Collected here, keyed by the parent's
+    # normalized name, so the lineage chart can say WHY a node has no Delivered/In use/
+    # Potential state instead of just "not tracked".
     #
     # "Delivered" (handed off to someone OUTSIDE this workflow) is a DIFFERENT, independent
-    # fact that says nothing about whether the parent is retired -- a parent can be both
-    # evolved-into-a-child internally AND delivered externally at the same time (see Request
-    # Triage Tool below: Delivered to the intake team, and separately believed to have evolved
-    # into Template Library). So it's never treated as a retirement reason and never replaces
-    # one -- it's collected into its own dict below and appended to whatever retirement text
-    # (explicit or inferred) was decided, so both survive into the tooltip.
+    # fact that says nothing about whether the parent is retired, so it's never treated as a
+    # retirement reason and never replaces one -- it's collected into its own dict below and
+    # appended to the retirement text, so both survive into the tooltip.
     lineage_parent_status = {}
     delivered_to_by_label = {}    # normalized parent label -> "Delivered" / "Delivered to X"
     lineage_parent_state = {}     # normalized parent label -> "Delivered" (a FILL, not just hover text)
-    evolved_parent_children = {}  # normalized parent label -> [child name, ...], evolved edges only
 
     def _parent_live_facts(label):
         """-> (retirement_reason_or_None, delivered_annotation_or_None, live_state_or_None)
@@ -2462,21 +2854,16 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
 
     for dev_id, tokens in zip(reuse["ID"], reuse["came_from_ids"]):
         child_name = project_name_by_id.get(dev_id, dev_id)
-        projects, developments_here, relations_here = [], [], {}
+        projects, developments_here = [], []
         for token in tokens:
-            kind, key, label, relation = _classify_lineage_token(token, valid_ids, live_name_lookup)
+            kind, key, label = _classify_lineage_token(token, valid_ids, live_name_lookup)
             if kind == "project":
                 projects.append(key)
             else:
                 developments_here.append(label)
-                # Keyed by the same label came_from_developments carries, so the lineage
-                # chart can look up an edge's relation with what it already iterates.
-                relations_here[label] = relation
                 led_to_by_name.setdefault(key, []).append(child_name)
                 if key not in valid_ids:
                     norm_label = _norm_name(label)
-                    if relation == LINEAGE_EVOLVED:
-                        evolved_parent_children.setdefault(norm_label, []).append(child_name)
                     retirement, delivered, live_state = _parent_live_facts(label)
                     if retirement:
                         lineage_parent_status.setdefault(norm_label, retirement)
@@ -2486,12 +2873,6 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
                         lineage_parent_state.setdefault(norm_label, live_state)
         came_from_projects_col.append(projects)
         came_from_developments_col.append(developments_here)
-        came_from_relations_col.append(relations_here)
-    # Fill the gap a blank Status leaves -- setdefault so this NEVER overrules an explicit
-    # retirement tag recorded above (see the comment block above this loop).
-    for norm_label, children in evolved_parent_children.items():
-        evolved_into = ", ".join(dict.fromkeys(children))
-        lineage_parent_status.setdefault(norm_label, f"Evolved into {evolved_into} -- treated as retired")
     # Append the independent "Delivered to" fact last, onto whatever retirement text (or lack
     # of one) was just decided -- see this block's own comment on why it's never a replacement.
     for norm_label, delivered_text in delivered_to_by_label.items():
@@ -2501,7 +2882,6 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
             lineage_parent_status[norm_label] = delivered_text
     reuse["came_from_projects"] = came_from_projects_col
     reuse["came_from_developments"] = came_from_developments_col
-    reuse["came_from_relations"] = came_from_relations_col
     # Trust the parsed ids over the "(n)" column's cached Excel-formula value whenever ids
     # were actually listed (see module docstring note on load_expected_gains) -- only fall
     # back to the typed number for rows that have a count with no ids at all. Crucially this
@@ -2528,10 +2908,12 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         for dev_id in overview["ID"]
     }
 
+    promoted_variants = set().union(*(_name_variants(n) for n in tagged))
     decided = [
         _decide_state(cat, proj, status, goals_by_name, tools_by_name,
                        served_project_ids_by_id.get(dev_id, []), is_parent_by_id.get(dev_id, False),
-                       tools_delivered_by_name)
+                       tools_delivered_by_name, bool(_name_variants(proj) & promoted_variants),
+                       goals_delivered_by_name)
         for dev_id, cat, proj, status in
         zip(overview["ID"], overview["Category"], overview["Project"], overview["Status"])
     ]
@@ -2551,43 +2933,38 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         for dev_id, state, const in zip(overview["ID"], overview["state"], overview["constant_use"])
     ]
 
-    # "active" above means "not purely Potential" (state != "Potential") -- a different thing
-    # from whether the LIVE tracker still considers this development part of ADA's active
-    # toolkit, which is what the Gains & Outputs page's retired/dormant filter (and the
-    # Lineage tree's hollow-node treatment for a TRACKED node, see fig_lineage_tree) needs.
-    # Same three signals unmatched_tools/unmatched_projects below already treat as "retired,
-    # stop nagging for a gains row": an explicit retirement tag ("Deprecated" or "Evolved to
-    # other tool"), Active=False, or having evolved into something else per the Reuse sheet's
-    # "Came from" lineage (evolved_parent_children, built above -- an "(output)" parent, e.g.
-    # OMICs Pipelines, does NOT count: it's still alive). Joined by the same _name_variants
-    # matching used everywhere else in this function, since this dataframe only ever has the
-    # gains-workbook's own Project name to match a live tools.xlsx/Ratings row on.
-    tools_active_by_name = (
-        {_norm_name(n): bool(a) for n, a in zip(tools_df["Name"], tools_df["Active"])}
-        if tools_df is not None and "Active" in tools_df.columns else {}
-    )
-    goals_active_by_name = (
-        {_norm_name(p): bool(a) for p, a in zip(goals_df["Project"], goals_df["Active"])}
-        if goals_df is not None and "Active" in goals_df.columns else {}
-    )
+    # Only a project (or a promoted one, whatever its Category) has a finished date to lack.
+    overview["still_developing"] = [
+        (cat == "Special Project" or bool(_name_variants(proj) & promoted_variants))
+        and _still_developing(state, proj, goals_by_name)
+        for cat, proj, state in
+        zip(overview["Category"], overview["Project"], overview["state"])
+    ]
 
+    # "active" above means "not purely Potential" (state != "Potential") -- a different thing
+    # from whether the development is retired, which is what the Gains & Outputs page's
+    # retired filter (and the Lineage tree's hollow-node treatment for a TRACKED node,
+    # see fig_lineage_tree) needs. Only a retirement tag retires one ("Deprecated" or "Evolved
+    # to other tool"). Active only says whether ADA uses it now, and another development
+    # growing out of it says nothing either way, whether the parent was recorded by name or by
+    # ID. Joined by the same _name_variants matching used everywhere else in this function,
+    # since this dataframe only ever has the gains-workbook's own Project name to match a live
+    # tools.xlsx/Ratings row on.
     def _dev_retirement_reason(name):
         """-> (reason, only_deprecated) for one development/tool (matched by name against the
         LIVE tracker, same _name_variants matching _parent_live_facts uses) -- reason is a
-        ready-to-render phrase, "" when it isn't retired at all. Priority mirrors
-        unmatched_tools/unmatched_projects' own exemption check: an explicit Status tag
-        first, then Active=False, then (only checked at all when NEITHER of those matched)
-        having evolved into something else per the Reuse sheet's lineage.
+        ready-to-render phrase, "" when it isn't retired at all. A promoted development is
+        judged by its tool's tag alone: the project is the record of that year's work.
 
         `only_deprecated` is True ONLY for the plain "Deprecated" tag -- the Gains & Outputs
-        page's "🗃️ Retired / dormant" section shows exactly these -- still worth a look:
-        nothing else says what became of them. "Evolved to other tool", Active=False, and the
-        evolved-into-something inference are all still `retired` (hidden from the live grid),
-        but NOT `only_deprecated` -- that page gives them no view at all, live or retired: an
-        evolved development's own successor already carries its story, and the other two have
-        no second record to point to either, so a dedicated section would just be empty
-        accounting."""
-        for by_name, page_label in ((tools_by_name, "Tools"), (goals_status_by_name, "Special Projects")):
+        page's "🗃️ Retired" section shows exactly these (still worth a look: nothing
+        else says what became of them). "Evolved to other tool" is just as `retired` (hidden
+        from the live grid) but NOT `only_deprecated` -- that page gives it no view at all,
+        live or retired: its successor already carries its story."""
+        trackers = [(tools_by_name, "Tools")]
+        if not _name_variants(name) & promoted_variants:
+            trackers.append((goals_status_by_name, "Special Projects"))
+        for by_name, page_label in trackers:
             if not by_name:
                 continue
             match = next((v for v in _name_variants(name) if v in by_name), None)
@@ -2598,15 +2975,16 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
                 return f"Deprecated -- see the {page_label} page for why", True
             if status == "evolved to other tool":
                 return f"Evolved to another tool -- see the {page_label} page for why", False
-        for active_by_name, page_label in ((tools_active_by_name, "Tools"), (goals_active_by_name, "Special Projects")):
-            match = next((v for v in _name_variants(name) if v in active_by_name), None)
-            if match is not None and active_by_name[match] is False:
-                return f"Marked not active in ADA use -- see the {page_label} page", False
-        norm_name = _norm_name(name)
-        if norm_name in evolved_parent_children:
-            children = ", ".join(dict.fromkeys(evolved_parent_children[norm_name]))
-            return f"Evolved into {children} -- treated as retired", False
         return "", False
+
+    # Keyed by the labels came_from_developments carries, a workbook ID or a name, so the
+    # lineage chart can look an edge up with what it already iterates.
+    reuse["came_from_relations"] = [
+        {label: LINEAGE_REPLACED
+         if _dev_retirement_reason(project_name_by_id.get(label, label))[0] else LINEAGE_LED_TO
+         for label in labels}
+        for labels in reuse["came_from_developments"]
+    ]
 
     _retirement = [_dev_retirement_reason(name) for name in overview["Project"]]
     overview["retired_reason"] = [r for r, _ in _retirement]
@@ -2716,30 +3094,18 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     rowless_tools = []
     unmatched_tools = []
     if tools_df is not None:
-        rowless_tools = [n for n in tools_df["Name"] if not (_name_variants(n) & overview_variants)]
+        # A promoted tool never gets a row of its own: its project's entry in rowless_projects
+        # is the one to add.
+        rowless_tools = [n for n in tools_df["Name"]
+                         if n not in tagged and not (_name_variants(n) & overview_variants)]
         # A tool tagged with EITHER retirement tag ("Deprecated" or "Evolved to other tool") is
         # deliberately NOT reported as missing: this list exists to prompt "that one still needs
         # a gains row", and a retired tool never will -- it has no gains left to expect.
-        # Flagging it would be a to-do item that can't be closed. "Active" is False reads the
-        # same way -- see TOOL_STATUS_OPTIONS' own comment on why it's a separate column rather
-        # than folded into the tag.
-        #
-        # A tool that evolved into something else gets a pass regardless of its own Status --
-        # evolved_parent_children (built above) is proof enough on its own that it's retired,
-        # same as an explicit "Evolved to other tool"/"Deprecated" tag (variant-highlighter-
-        # skill -> Template Library is the running example). This applies even when the tool's
-        # independent Delivered flag is True: being handed off externally and having evolved
-        # internally are independent facts (see TOOL_STATUS_OPTIONS' own comment), but once
-        # either retirement signal is true the tool needs no gains row of its own -- there's
-        # nothing left to track going forward.
-        active_by_name = dict(zip(tools_df["Name"], tools_df["Active"])) if "Active" in tools_df.columns else {}
+        # Flagging it would be a to-do item that can't be closed. An inactive tool with no tag
+        # is still listed: not being used by ADA now doesn't retire it.
         for name, status in zip(tools_df["Name"], tools_df["Status"]):
             status_text = str(status).strip()
             if status_text in _RETIREMENT_TAGS_DISPLAY:
-                continue
-            if active_by_name.get(name) is False:
-                continue
-            if _name_variants(name) & evolved_parent_children.keys():
                 continue
             if not (_name_variants(name) & overview_variants):
                 unmatched_tools.append(name)
@@ -2748,21 +3114,18 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     if goals_df is not None:
         rowless_projects = [n for n in goals_df["Project"] if not (_name_variants(n) & overview_variants)]
         # Same shape as unmatched_tools above, now that Special Projects carry their own
-        # Status/Active columns too: an explicit retirement tag, Active=False, or having
-        # evolved into something else regardless of Status (including the independent Delivered
-        # flag), is never flagged as missing a gains row -- same reasoning as unmatched_tools
-        # above.
-        active_by_name = dict(zip(goals_df["Project"], goals_df["Active"])) if "Active" in goals_df.columns else {}
+        # Status column too: a retired one is never flagged as missing a gains row -- same
+        # reasoning as unmatched_tools above.
         for name, status in zip(goals_df["Project"], goals_df["Status"]):
             status_text = str(status).strip()
             if status_text in _RETIREMENT_TAGS_DISPLAY:
                 continue
-            if active_by_name.get(name) is False:
-                continue
-            if _name_variants(name) & evolved_parent_children.keys():
-                continue
             if not (_name_variants(name) & overview_variants):
                 unmatched_projects.append(name)
+    # A promoted tool already listed under its project's name is one missing row, not two.
+    listed = set().union(*(_name_variants(n) for n in unmatched_projects))
+    unmatched_tools = [n for n in unmatched_tools
+                       if not (n in tagged and _name_variants(n) & listed)]
 
     # A Reuse-sheet user-project id that matches no tracker entry in ANY period is usually a
     # typo (GEN_014 vs GEN_O14, a stray space, ...) -- worth flagging, but only when there's
@@ -2873,7 +3236,7 @@ def reuse_coverage(reuse, developments):
     """(subtitle, detail) for the reuse butterfly, same split as audience_coverage.
 
     The population counted here is `developments` MINUS anything retired (Deprecated/
-    Evolved to other tool/Active=False -- developments["retired"]) and MINUS constant-use
+    Evolved to other tool -- developments["retired"]) and MINUS constant-use
     rows (developments["constant_use"]): a retired development has nothing further to
     reuse/be reused, and a constant-use one benefits everyone by design rather than a
     countable set of projects, so neither belongs in a "how much of our countable work is
@@ -2921,9 +3284,10 @@ def reuse_coverage(reuse, developments):
         f"- **{n_drawn} of the {n_total} developments** are drawn: **{n_built}** built out "
         f"of real user projects, {benefits_txt}"
         + (f", **{n_both}** both" if n_both else "") + ".",
-        "- Retired developments (Deprecated / Evolved to other tool / Active=False) and "
-        "constant-use ones are left out of this count entirely -- they're covered on their "
-        "own, in the Retired / dormant section and the Constant use tile above.",
+        "- Retired developments (Deprecated / Evolved to other tool) and "
+        "constant-use ones are left out of this count entirely. The Constant use tile above "
+        "counts the constant-use ones; Deprecated ones, if any, are in the Retired section, and "
+        "an evolved one's successor carries its story.",
     ]
     if len(counted_ids):
         n = len(counted_ids)
@@ -3485,8 +3849,9 @@ def cv_delivered_tools(gains):
     """Tools and Special Projects whose Gains-tracked state is Delivered or In use -- read
     the same way the Gains page counts them (kcache.load_expected_gains()["developments"]),
     so the CV's output tally and the Gains page can never disagree about what's been
-    delivered."""
+    delivered. Retired developments don't count, as in that page's headline numbers."""
     developments = gains["developments"]
+    developments = developments[~developments["retired"]]
 
     def rows_for(state):
         subset = developments[developments["state"] == state]
@@ -3496,8 +3861,12 @@ def cv_delivered_tools(gains):
         return sorted(names)
 
     delivered = rows_for("Delivered")
-    in_use = rows_for("In use")
-    return {"delivered": len(delivered), "in_use": len(in_use),
+    # A delivered project that isn't finished counts in both, as on the Gains page.
+    both = ([] if "still_developing" not in developments else
+            [(str(p), "Special Project")
+             for p in developments.loc[developments["still_developing"], "Project"]])
+    in_use = sorted(rows_for("In use") + both)
+    return {"delivered": len(delivered), "in_use": len(in_use), "both": len(both),
             "delivered_names": delivered, "in_use_names": in_use}
 
 
@@ -3639,7 +4008,7 @@ def cv_role_metrics(periods, load_projects_fn=load_projects, load_meetings_fn=lo
         "since": min((p["start"] for p in per_period), default=None),
         "as_of": last_activity,
     }
-    return {"periods": per_period, "totals": totals}
+    return {"periods": per_period, "totals": totals, "promoted": promoted_pairs(tools_df)}
 
 
 def cv_role_trend(metrics, gains_developments=None):
@@ -3656,8 +4025,12 @@ def cv_role_trend(metrics, gains_developments=None):
     per period, how many of that period's tools-built + Special-Projects-started are, as of
     TODAY, Delivered / In use / not yet either ("Potential") -- not what their state was back
     then (this workbook keeps no history), but what a thing started in year Y has become
-    since. A name with no row in the gains workbook at all (not yet catalogued there) counts
-    as "Potential", the same default _decide_state falls back to for anything untracked."""
+    since. A tool with no row in the gains workbook (not yet catalogued there) counts as
+    "Potential", the same default _decide_state falls back to for anything untracked. A
+    time-log project name with no row there is left out: it is not a project, or a name a
+    rename made outside the app left behind. A promoted project (metrics["promoted"])
+    is one development, counted in the year its hours start, or in its tool's Built in year
+    if none are logged; so is a promoted tool whose project was deleted. A retired development (its "retired" column) is left out altogether."""
     periods = metrics["periods"]
     if not periods:
         return {}
@@ -3685,9 +4058,36 @@ def cv_role_trend(metrics, gains_developments=None):
                     return state_by_variant[variant]
             return "Potential"
 
+        retired = gains_developments.get(
+            "retired", pd.Series(False, index=gains_developments.index)).astype(bool)
+        retired_names = set().union(
+            *(_name_variants(n) for n in gains_developments.loc[retired, "Project"]))
+
+        def catalogued(name):
+            return bool(_name_variants(name) & state_by_variant.keys())
+
+        # Either name of a promoted pair -> what gains.xlsx calls it: the project's name, or the
+        # tool's once the project is deleted.
+        tag_of = {v: name if catalogued(name) and not catalogued(tag) else tag
+                  for name, tag in metrics.get("promoted", [])
+                  for v in _name_variants(name) | _name_variants(tag)}
+
+        def promoted_as(name):
+            return next((tag_of[v] for v in _name_variants(name) if v in tag_of), None)
+
+        started = {}  # tag -> period label; the project's hours first, then the tool's Built in
+        for column in ("specials", "tools"):
+            for p in oldest_first:
+                for tag in map(promoted_as, p[column]):
+                    if tag:
+                        started.setdefault(tag, p["label"])
+
         portfolio = []
         for p in oldest_first:
-            names = list(p["tools"]) + list(p["specials"])
+            names = [n for n in p["tools"] if not promoted_as(n)]
+            names += [n for n in p["specials"] if not promoted_as(n) and catalogued(n)]
+            names += [tag for tag, label in started.items() if label == p["label"]]
+            names = [n for n in names if not _name_variants(n) & retired_names]
             states = [state_of(n) for n in names]
             portfolio.append({
                 "label": p["label"], "names": names,

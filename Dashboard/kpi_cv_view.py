@@ -414,7 +414,9 @@ def outputs_stats(counts, cv_stats, tools=None, extra=None):
         cards.append(stat(
             value=tools["delivered"], wide=True,
             label="tools & special projects delivered"
-                  + (f" · {tools['in_use']} more in active use" if tools["in_use"] else ""),
+                  # "more" would be wrong when one of them is also in the delivered count.
+                  + (f" · {tools['in_use']}{'' if tools.get('both') else ' more'} in active use"
+                     if tools["in_use"] else ""),
             mini=tools["delivered_names"]))
     cards += extra or []
     return stats_grid(cards, "Outputs")
