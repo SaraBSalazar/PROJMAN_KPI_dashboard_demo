@@ -1,7 +1,7 @@
 ﻿Entry;Category;Hours (exact);Major task name (chart);Hrs;Min;Month;Month and year (chart);Notes;Tool/AI name;Special project name;Week;Weekly entry name (chart);Year;Unnamed: 13
 DEMO_001;Projects;4.25;ProjectOrg;4;15;February;February 2026;;;;1st February;IMG_006;2026;
 DEMO_002;Projects;2.5;ProjectOrg;2;30;February;February 2026;;;;1st February;IMG_006;2026;
-DEMO_003;Projects;4.0;Plan/Study;4;0;February;February 2026;;;;1st February;CRC_030;2026;
+DEMO_003;Projects;4.0;Plan/Study;4;0;February;February 2026;;;Plan;1st February;CRC_030;2026;
 DEMO_004;Projects;4.0;Meetings/Comms;4;0;February;February 2026;;;;2nd February;IMG_006;2026;
 DEMO_005;Projects;1.0;Review;1;0;February;February 2026;;;;2nd February;IMG_006;2026;
 DEMO_006;Projects;4.0;Plan/Study;4;0;February;February 2026;;;;2nd February;IMG_006;2026;
@@ -235,7 +235,7 @@ DEMO_233;Projects;2.0;Meetings/Comms;2;0;November;November 2026;;;;2nd November;
 DEMO_234;Projects;2.0;code;2;0;November;November 2026;;;;2nd November;SEQ_019;2026;
 DEMO_235;Projects;1.5;Plan/Study;1;30;November;November 2026;;;;2nd November;IMG_006;2026;
 DEMO_236;Projects;4.25;Meetings/Comms;4;15;November;November 2026;;;;2nd November;PLNT_004;2026;
-DEMO_237;Projects;4.25;Plan/Study;4;15;November;November 2026;;;;2nd November;PLNT_004;2026;
+DEMO_237;Projects;4.25;Plan/Study;4;15;November;November 2026;;;Plan;2nd November;PLNT_004;2026;
 DEMO_238;Projects;1.0;Review;1;0;November;November 2026;;;;3rd November;SEQ_022;2026;
 DEMO_239;Projects;1.25;Report;1;15;November;November 2026;;;;3rd November;SEQ_022;2026;
 DEMO_240;Projects;2.0;Meetings/Comms;2;0;November;November 2026;;;;3rd November;SEQ_022;2026;

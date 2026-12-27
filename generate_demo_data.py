@@ -28,6 +28,8 @@ random.seed(20250101)  # fixed seed -> reproducible demo data across re-runs
 
 TODAY = date(2027, 1, 15)
 YEAR = TODAY.year - 1  # most recently completed calendar year -> 2026
+# When YEAR moves on, move FIRST_PROJECT_YEAR in Dashboard/kpi_data.py with it: the app sets up
+# every later year itself, and would carry last year's projects into the sample one.
 DATA_DIR = Path(__file__).resolve().parent / "Data"
 DATA_DIR.mkdir(exist_ok=True)
 
@@ -64,6 +66,13 @@ FAKE_PROJECT_TAGS = [
 NOT_STARTED_TAG = "MICR_009"
 QUIET_TAGS = {"PLNT_004", "IMG_006"}
 TO_CLOSE_TAG = "SEQ_022"
+
+# Carried over from the year before: the same tag and dates are in Data/KPI_2025.xlsx, a sample
+# file this script doesn't write. A tag in two years is one project, so every other tag there
+# has to differ from the ones above.
+CARRIED_TAG = "IMG_006"
+CARRIED_DATES = {"First User Meeting/Shared Data": date(YEAR - 1, 12, 10),
+                 "Register Project": date(YEAR - 1, 12, 12), "Begining": date(YEAR - 1, 12, 15)}
 
 SHORT_DESCRIPTIONS = {
     "GEN_014": "Variant calling pipeline for a non-model organism.",
@@ -180,9 +189,14 @@ def build_project_tracker():
         })
     meetings = pd.DataFrame(meetings_rows)
 
+    # Only in the workbook: the time log below is generated from this year's own dates.
+    written = projects.copy()
+    for col, day in CARRIED_DATES.items():
+        written.loc[written["Project tag"] == CARRIED_TAG, col] = _fmt(day)
+
     path = DATA_DIR / f"KPI_{YEAR}.xlsx"
     with pd.ExcelWriter(path, engine="openpyxl") as xl:
-        projects.to_excel(xl, sheet_name=f"{YEAR}_CALENDAR", index=False)
+        written.to_excel(xl, sheet_name=f"{YEAR}_CALENDAR", index=False)
         meetings.to_excel(xl, sheet_name=f"{YEAR}_CALENDAR_meetings", index=False)
     print(f"wrote {path} ({len(projects)} projects, {len(meetings)} meetings)")
     return projects
@@ -222,6 +236,8 @@ TIME_LOG_TAGS = [
      ["Open Analysis Toolkit", "Dataset Browser", "Template Library"], 3),
     # Time on retired tools, which the charts move under whatever took over.
     ("code", "Tool/AI name", ["Sample Sheet Checker", "Plot Scripts Bundle", "Manual QC Checklist"], 3),
+    # No Special Project has this name, so its bar is grey, at the right.
+    ("Plan/Study", "Special project name", ["Plan"], 40),
 ]
 
 
@@ -531,6 +547,10 @@ def build_special_projects():
     df["Why deprecated"] = [why_deprecated.get(p, "") for p in df["Project"]]
     df["Delivered"] = [p in delivered_to for p in df["Project"]]
     df["Delivered to"] = [delivered_to.get(p, "") for p in df["Project"]]
+
+    # One project in two years, so the page has a year to switch to (and an ended one to close).
+    df["Years"] = [f"{YEAR - 1}; {YEAR}" if p == "Open Analysis Toolkit" else str(YEAR)
+                   for p in df["Project"]]
 
     path = DATA_DIR / "Special_Projects_Ratings.xlsx"
     df.to_excel(path, sheet_name="Special Projects Ratings", index=False)
@@ -1234,6 +1254,19 @@ def build_custom_tags():
     print(f"wrote {path}")
 
 
+# --- What the app itself recorded about the old data --------------------------------------
+APP_RECORDS = ("year_rollovers.json", "special_projects_by_year.json")
+
+
+def remove_app_records():
+    """The years the app set up or closed. Kept, they would describe projects that are gone."""
+    for name in APP_RECORDS:
+        p = DATA_DIR / name
+        if p.exists():
+            p.unlink()
+            print(f"removed {p}")
+
+
 # --- --empty: a blank starting point for real use, not fake content -----------------------
 PROJECT_COLS = [
     "Project tag", "Short Description", "User Type", "User Location", "Grupo", "User",
@@ -1249,7 +1282,7 @@ TIMELOG_COLS = ["Entry", "Category", "Hours (exact)", "Major task name (chart)",
                  "Tool/AI name", "Special project name", "Week",
                  "Weekly entry name (chart)", "Year", "Unnamed: 13"]
 GOALS_COLS = ["Goal", "Project", "Description", "Advantages", "Limitations", "Future gain",
-              "Development", "Impact", "Maintenance", "Visibility", "Completed"]
+              "Development", "Impact", "Maintenance", "Visibility", "Completed", "Years"]
 TOOLS_COLS = ["Name", "Description", "Type of tool", "Built in", "Use", "Project Origin",
               "Limitations", "Future gain"]
 
@@ -1292,11 +1325,15 @@ def build_empty(year=None):
                   "beyond_projects.json", "Beyond_Projects.xlsx",
                   "publications.json", "Publications.xlsx",
                   "cv_outputs.json", "CV_Outputs.xlsx",
-                  "cv_data.json", "cv_data.xlsx", f"KPI_{YEAR}.xlsx"):
+                  "cv_data.json", "cv_data.xlsx",
+                  # Left behind, the sample projects would be carried into the new year.
+                  *(f"KPI_{y}.xlsx" for y in (YEAR - 1, YEAR) if y != year)):
         p = DATA_DIR / stray
         if p.exists():
             p.unlink()
             print(f"removed {p} (the app recreates the JSON ones correctly on first use)")
+
+    remove_app_records()
 
     # The Gains & Outputs page is read-only and never writes this workbook itself (openpyxl
     # would destroy hand-built charts/formulas on a real one) -- there's no "empty but present"
@@ -1327,4 +1364,5 @@ if __name__ == "__main__":
         build_tools()
         build_expected_gains()
         build_custom_tags()
+        remove_app_records()
         print(f"\nDone. Demo data covers calendar year {YEAR}.")
