@@ -15,7 +15,7 @@ A background thread polls that while the app is up and keeps two records:
            running overnight -- so it is reported separately rather than folded in.
   idle  -- the stretches where no input arrived for longer than the threshold.
 
-Deliberately Streamlit-free, like kpi_data: the page wraps the watcher in st.cache_resource
+Deliberately Streamlit-free, like kpi_data: kpi_cache wraps the watcher in st.cache_resource
 so exactly one runs per server process, and nothing here knows about that.
 
 Only the Time Tracker page uses this, and only while a timer is running. On a platform where
@@ -156,7 +156,7 @@ def acknowledge(until):
 class ActivityWatcher(threading.Thread):
     """Polls the OS idle clock and keeps the watch/idle spans up to date.
 
-    Started once per Streamlit server process (the page holds it in st.cache_resource) and
+    Started once per Streamlit server process (kpi_cache holds it in st.cache_resource) and
     runs as a daemon, so it never keeps a shutting-down server alive. It writes at most once
     a minute while nothing changes -- a span being extended is just a new end timestamp, and
     there is no reason to put that on disk three times a minute."""

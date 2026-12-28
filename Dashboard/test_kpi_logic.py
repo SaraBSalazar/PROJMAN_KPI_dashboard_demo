@@ -6454,6 +6454,55 @@ def test_time_tracker_saves_keep_what_they_should():
     return results
 
 
+def test_activity_recording_starts_with_the_dashboard():
+    """Any page starts the activity recorder, not only the Time Tracker, and a stretch nobody
+    recorded is offered unticked: it can hold hours of real work."""
+    results = []
+    import threading
+    import time
+    from streamlit.testing.v1 import AppTest
+    import streamlit
+
+    def watchers():
+        return [t for t in threading.enumerate() if t.name == "kpi-activity-watcher"]
+
+    with _Sandbox() as sb:
+        shutil.copytree(Path(__file__).resolve().parent.parent / "Data", sb.path / "Data",
+                        dirs_exist_ok=True)
+        k, ka = sb.imports("kpi_data", "kpi_activity")
+        k.create_current_year = lambda today=None: None
+        streamlit.cache_resource.clear()  # an earlier test's recorder would be handed back
+        before = watchers()
+        now = pd.Timestamp.now().floor("s")
+
+        def ago(hours):
+            return k.iso_stamp(now - pd.Timedelta(int(hours * 60), "min"))
+
+        ka.save_state({"idle_minutes": 5, "acknowledged_until": None,
+                       "watch": [{"from": ago(14), "to": ago(13)}],
+                       "idle": [{"from": ago(13.8), "to": ago(13.6)}]})
+        entries = k.load_time_entries()
+        k.save_time_entries(k.start_entry(entries[~entries["running"]],
+                                          now - pd.Timedelta(14, "h"), description="overnight"))
+        try:
+            at = AppTest.from_file(str(sb.dashboard / "KPI_Report.py"),
+                                   default_timeout=60).run()
+            time.sleep(0.5)
+            results.append(check("activity recorder: running after a page that isn't the tracker",
+                                 (len(at.exception), len(watchers()) - len(before),
+                                  len(ka.load_state()["watch"])), (0, 1, 2)))
+            at.switch_page("pages/8_Time_Tracker.py").run()
+            cuts = [list(d.value["Cut"]) for d in at.data_editor if "Cut" in d.value.columns]
+            results.append(check("away panel: idle ticked, unrecorded time not",
+                                 (len(at.exception), cuts), (0, [[True, False]])))
+        finally:
+            for t in watchers():
+                if t not in before:
+                    t.stop()
+            streamlit.cache_resource.clear()
+    return results
+
+
 def test_time_tracker_panel_adds_a_backdated_entry():
     """"Add as new entry" writes the boxes' date and times under the clicked block's tags, as a
     second entry, and never touches the block that was clicked."""
@@ -10223,6 +10272,7 @@ def main():
     all_results += test_time_tracker_tick_column_counts_the_running_timer()
     all_results += test_time_tracker_grid_guards()
     all_results += test_time_tracker_saves_keep_what_they_should()
+    all_results += test_activity_recording_starts_with_the_dashboard()
     all_results += test_time_tracker_panel_adds_a_backdated_entry()
     all_results += test_time_tracker_panel_opens_empty()
     all_results += test_planner_delete()

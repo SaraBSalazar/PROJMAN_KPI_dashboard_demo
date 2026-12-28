@@ -237,7 +237,7 @@ A running timer is **a start timestamp in a file**, not a process counting. So:
 | --- | --- | --- |
 | **Internet drops** | unaffected | Everything the tracker touches is a local file. |
 | **You close the browser tab** | still running | The entry is open in `time_entries.csv`; reopen the page and it is still going, with the right elapsed time. |
-| **You stop `streamlit run`, or reboot** | still "running" when you come back | Nothing wrote an end time, so the entry stays open. This is the one case that over-counts — and it is what the away prompt catches: the stretch shows up as *the tracker wasn't running*, with a button to cut it. |
+| **You stop `streamlit run`, or reboot** | still "running" when you come back | Nothing wrote an end time, so the entry stays open. This is the one case that over-counts — and it is what the away prompt catches: the stretch shows up as *the tracker wasn't running*; tick it, then cut it. It starts unticked, because it may have been work. |
 | **The machine sleeps** | same as above | A poll arriving late is read as a gap, not as work. |
 | **The calendar can't be reached** | unaffected | The planned layer falls back to the last downloaded copy and says when that was. Nothing else on the page needs a network. |
 

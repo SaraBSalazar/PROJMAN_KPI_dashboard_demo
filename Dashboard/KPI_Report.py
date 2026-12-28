@@ -59,6 +59,9 @@ pg = st.navigation({
         st.Page("pages/9_Data_Health.py", title="Data Health", icon=":material/health_and_safety:"),
     ],
 })
+# Started here, not on the Time Tracker page, so that time on the other pages is recorded too.
+kcache.activity_watcher()
+
 # The first load of a new calendar year sets that year up. Never from a read-only link.
 if not st.session_state.get("readonly", False):
     year = kd.reporting_year_label()

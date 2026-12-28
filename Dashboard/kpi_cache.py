@@ -28,8 +28,21 @@ from pathlib import Path
 
 import streamlit as st
 
+import kpi_activity as ka
 import kpi_calendar as kcal
 import kpi_data as kd
+
+
+@st.cache_resource(show_spinner=False)
+def activity_watcher():
+    """The one kpi_activity.ActivityWatcher of this server process, started on the first call.
+
+    The router calls it on every page load, so recording starts with the dashboard and not
+    with the first visit to the Time Tracker: a timer can be running while only other pages
+    are open."""
+    watcher = ka.ActivityWatcher()
+    watcher.start()
+    return watcher
 
 
 def _mtime(path):

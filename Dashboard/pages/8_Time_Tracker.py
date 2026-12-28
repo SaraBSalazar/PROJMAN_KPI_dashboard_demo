@@ -867,18 +867,10 @@ if len(unreadable):
 
 
 # --- "were you actually here?" ----------------------------------------------------------
-# One watcher per Streamlit server process, which is exactly what st.cache_resource is for.
-# It polls the OS idle clock in a daemon thread for as long as the app is up -- including
-# while another page is open, which is the whole point: the timer runs while you work, not
-# while you look at this page.
-@st.cache_resource(show_spinner=False)
-def activity_watcher():
-    watcher = ka.ActivityWatcher()
-    watcher.start()
-    return watcher
-
-
-watcher = activity_watcher()
+# One watcher per Streamlit server process, already started by the router. It polls the OS idle
+# clock in a daemon thread for as long as the app is up -- including while another page is open,
+# which is the whole point: the timer runs while you work, not while you look at this page.
+watcher = kcache.activity_watcher()
 activity_snapshot = watcher.snapshot()
 away = []
 if running is not None and activity_snapshot is not None:
@@ -893,12 +885,12 @@ if away:
         st.markdown("#### ⏸ You were away while this timer ran")
         st.caption("Tick what shouldn't count as work. Cutting a stretch out of the middle "
                    "splits the entry in two — the work before it and the work after — since "
-                   "there's nowhere in one entry to record a hole.")
+                   "there's nowhere in one entry to record a hole. Time when the tracker "
+                   "wasn't running starts unticked, because it may have been work.")
         away_rows = pd.DataFrame([{
             # Idle is ticked by default: it is what you asked to be asked about. A window
-            # nobody was watching is only ticked when it is long enough to be suspicious --
-            # restarting the dashboard mid-morning leaves a short one that IS work.
-            "Cut": p["kind"] == "idle" or p["minutes"] >= 15,
+            # nobody was watching never is, however long: it can hold hours of real work.
+            "Cut": p["kind"] == "idle",
             "What happened": ("no keyboard or mouse" if p["kind"] == "idle"
                               else "the tracker wasn't running"),
             "From": p["from"].strftime("%a %H:%M"), "To": p["to"].strftime("%a %H:%M"),
