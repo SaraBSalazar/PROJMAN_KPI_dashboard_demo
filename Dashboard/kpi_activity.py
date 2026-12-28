@@ -169,8 +169,13 @@ class ActivityWatcher(threading.Thread):
         # and shadowing it breaks is_alive() and the interpreter's thread cleanup.
         self._stopping = threading.Event()
         self._lock = threading.RLock()
-        self._state = None  # the live spans; snapshot() hands out a copy
         self.started_at = datetime.now()
+        self._state = load_state()  # the live spans; snapshot() hands out a copy
+        # A fresh watch span every start: the process was not running before this moment,
+        # whatever the file says. Added here, before start(), so snapshot() never holds only
+        # the previous session's spans -- away_periods would stretch the last one up to now.
+        self._state["watch"].append(
+            {"from": _iso(self.started_at), "to": _iso(self.started_at)})
 
     def stop(self):
         self._stopping.set()
@@ -180,7 +185,7 @@ class ActivityWatcher(threading.Thread):
         so reading it would miss up to a minute of the stretch the page most needs to know
         about -- the one that just ended when you came back and clicked something."""
         with self._lock:
-            state = copy.deepcopy(self._state) if self._state is not None else load_state()
+            state = copy.deepcopy(self._state)
         # ...except for the two fields the PAGE owns, which it writes straight to the file.
         # Those have to come from disk, or dismissing a prompt would appear to do nothing
         # until this thread's next persist tick picked the change up a minute later -- which
@@ -191,14 +196,11 @@ class ActivityWatcher(threading.Thread):
         return state
 
     def run(self):
-        state = self._state = load_state()
+        state = self._state
         threshold = timedelta(minutes=state.get("idle_minutes", DEFAULT_IDLE_MINUTES))
         last_poll = None
         last_saved = datetime.min
-        # A fresh watch span every start: the process was not running before this moment,
-        # whatever the file says, so the time up to here is unwatched by definition.
-        watch = {"from": _iso(self.started_at), "to": _iso(self.started_at)}
-        state["watch"].append(watch)
+        watch = state["watch"][-1]  # this process's own span, added by __init__
         open_idle = None  # the idle span currently being extended, held by reference
 
         while not self._stopping.is_set():
@@ -312,12 +314,10 @@ def away_periods(start, end, state=None, min_minutes=None, watcher_started=None)
     # span instead would bridge over every real gap since this process started -- including
     # the one that matters most, the machine asleep overnight while the dashboard was left
     # running, which is exactly the "unwatched" stretch this is supposed to catch.
-    if watcher_started is not None:
-        if watch:
-            last_from, last_to = watch[-1]
-            watch[-1] = (last_from, max(last_to, end))
-        else:
-            watch = [(watcher_started, max(end, watcher_started))]
+    # A started watcher always holds a span of its own, so `watch` is only empty without one.
+    if watcher_started is not None and watch:
+        last_from, last_to = watch[-1]
+        watch[-1] = (last_from, max(last_to, end))
 
     periods = []
     for lo, hi in idle:

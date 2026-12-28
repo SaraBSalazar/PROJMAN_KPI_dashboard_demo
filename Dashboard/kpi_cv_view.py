@@ -12,6 +12,8 @@ the tracker is passed in already computed -- this module never reads a file.
 import html as html_mod
 import re
 
+from kpi_data import duration_bits, scale_bit
+
 # Dashboard tokens, same values as kpi_style/.streamlit/config.toml. Kept as one dict per
 # theme so the whole sheet below is written once against token names.
 LIGHT = dict(surface="#eef1f4", ink="#1a1a1a", ink2="#52514e", muted="#898781",
@@ -305,12 +307,6 @@ def current_role(metrics, outputs, pubs, format_days, heading="Current role", co
 
     taught = kind(["Course taught"])
     if taught:
-        # Students is logged as a bare number -- "students" is added here rather than asked
-        # for on every row.
-        def students(t):
-            n = str(t.get("scale") or "").strip()
-            return f"{n} students" if n else ""
-
         cards.append(stat(
             value=len(taught), wide=True,
             label=("course" if len(taught) == 1 else "courses") + " taught, built and taught",
@@ -320,7 +316,7 @@ def current_role(metrics, outputs, pubs, format_days, heading="Current role", co
             # materials only" would blow straight through, squeezing the title into single
             # words down the left instead of overflowing the card.
             mini=[(_join([t.get("title"), t.get("where"), t.get("detail")]),
-                   [t.get("length"), students(t), fmt_date(t.get("date"))])
+                   [*duration_bits(t), scale_bit(t), fmt_date(t.get("date"))])
                   for t in taught]))
 
     if pubs:

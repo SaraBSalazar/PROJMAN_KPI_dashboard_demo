@@ -3955,12 +3955,14 @@ def export_publications_to_excel(all_pubs):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Publications"
-    ws.append(["Period", "Title", "Venue", "Date", "URL", "Related projects"])
+    ws.append(["Period", "Title", "Venue", "Date", "Preprint", "URL", "Related projects"])
     for period_label, pubs in all_pubs.items():
         for pub in pubs:
+            # Same test the CV uses (is_preprint), so the mirror agrees with the CV's badge.
             ws.append([period_label, pub.get("title", ""), pub.get("venue", ""),
-                       pub.get("date", ""), pub.get("url", ""), pub.get("projects", "")])
-    for col, width in zip("ABCDEF", (18, 45, 18, 14, 45, 20)):
+                       pub.get("date", ""), "Yes" if is_preprint(pub) else "No",
+                       pub.get("url", ""), pub.get("projects", "")])
+    for col, width in zip("ABCDEFG", (18, 45, 18, 14, 10, 45, 20)):
         ws.column_dimensions[col].width = width
     wb.save(PUBLICATIONS_XLSX_PATH)
 
@@ -4167,8 +4169,8 @@ CV_OUTPUT_SECTION = {
     "Other": None,
 }
 
-CV_OUTPUT_FIELDS = ["kind", "title", "where", "date", "length", "financing", "detail", "scale",
-                    "projects", "url"]
+CV_OUTPUT_FIELDS = ["kind", "title", "where", "date", "days", "hours", "financing", "detail",
+                    "scale", "projects", "url"]
 
 
 def load_cv_outputs():
@@ -4181,12 +4183,12 @@ def export_cv_outputs_to_excel(all_outputs):
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "ADA outputs"
-    ws.append(["Period", "Kind", "Title", "Where", "Date", "Length", "Financing", "Detail",
-               "Scale", "Related projects", "URL"])
+    ws.append(["Period", "Kind", "Title", "Where", "Date", "Length (days)", "Hours", "Financing",
+               "Detail", "Scale", "Related projects", "URL"])
     for period_label, entries in all_outputs.items():
         for entry in entries:
             ws.append([period_label] + [entry.get(f, "") for f in CV_OUTPUT_FIELDS])
-    for col, width in zip("ABCDEFGHIJK", (18, 20, 50, 30, 14, 14, 30, 50, 18, 20, 40)):
+    for col, width in zip("ABCDEFGHIJKL", (18, 20, 50, 30, 14, 14, 10, 30, 50, 18, 20, 40)):
         ws.column_dimensions[col].width = width
     wb.save(CV_OUTPUTS_XLSX_PATH)
 
@@ -4201,6 +4203,28 @@ def save_cv_outputs(all_outputs):
         return (f"Saved, but couldn't update {CV_OUTPUTS_XLSX_PATH.name} (close it in Excel to "
                 "refresh the mirror on the next edit).")
     return None
+
+
+def duration_bits(entry):
+    """An output's length as card text, e.g. ['1 day', '7h']; a blank one is left out.
+    Not format_days: that rounds, and half a day is a real length here."""
+    days = pd.to_numeric(entry.get("days"), errors="coerce")
+    hours = pd.to_numeric(entry.get("hours"), errors="coerce")
+    bits = []
+    if pd.notna(days):
+        bits.append(f"{days:g} day" + ("" if days == 1 else "s"))
+    if pd.notna(hours):
+        bits.append(format_hm(hours))
+    return bits
+
+
+def scale_bit(entry):
+    """An output's `scale` as card text. On a taught course it counts students, so a bare
+    number says so; anything already worded is shown as typed."""
+    text = str(entry.get("scale") or "").strip()
+    if entry.get("kind") == "Course taught" and text.isdigit():
+        return f"{text} student" + ("" if text == "1" else "s")
+    return text
 
 
 def cv_outputs_flat(all_outputs, kinds=None, period_label=None):
@@ -4362,6 +4386,102 @@ def table_rows(frame, columns, required=None):
             continue
         rows.append(row)
     return rows
+
+
+# --- The Publications & Courses editors --------------------------------------------------
+# Every Publications & Courses editor has a "date" and/or "projects" column rendered as a DateColumn /
+# MultiselectColumn -- a date picker instead of free-typed text, and a pick-from-the-tracker
+# multiselect instead of a comma-separated string. num_rows has to stay "fixed" once a
+# list-valued column (MultiselectColumn) is involved: Streamlit's dynamic row-adding assigns a
+# new row with df.loc[i, :] = [...], which pandas can't do when one of those values is itself
+# a list. So a fixed pool of blank rows is appended up front instead, and row deletion
+# piggybacks on a plain 🗑 checkbox column rather than num_rows="dynamic"'s built-in
+# row-selection checkboxes (same trick the Overview page's Week editor uses).
+N_BLANK_ROWS = 6
+
+
+def tagged_editor_frame(rows, columns):
+    if "preprint" in columns:
+        # table_frame only keeps a column boolean when EVERY non-blank value already is one --
+        # a store where nobody has ticked it yet would otherwise read as all-blank text, and
+        # CheckboxColumn needs real booleans to render as ticks rather than a text column.
+        rows = [{**row, "preprint": bool(row.get("preprint"))} for row in rows]
+    frame = table_frame(rows, columns)
+    if "date" in columns:
+        frame["date"] = pd.Series([date_to_cell(v) for v in frame["date"]],
+                                  index=frame.index, dtype=object)
+    if "projects" in columns:
+        frame["projects"] = pd.Series([tags_to_cell(v) for v in frame["projects"]],
+                                      index=frame.index, dtype=object)
+    # A NumberColumn needs a numeric dtype even while every row is still blank, and blank has
+    # to stay NaN: it saves back as "", not 0.
+    numeric = [c for c in ("days", "hours") if c in columns]
+    for col in numeric:
+        frame[col] = pd.to_numeric(frame[col], errors="coerce").astype(float)
+    blank_idx = range(len(frame), len(frame) + N_BLANK_ROWS)
+    blanks = {
+        col: pd.Series([float("nan")] * N_BLANK_ROWS, index=blank_idx) if col in numeric
+        else pd.Series(
+            [[] for _ in range(N_BLANK_ROWS)] if col == "projects"
+            else [None] * N_BLANK_ROWS if col == "date"
+            else [False] * N_BLANK_ROWS if col == "preprint"
+            else [""] * N_BLANK_ROWS,
+            index=blank_idx, dtype=object)
+        for col in columns
+    }
+    frame = pd.concat([frame, pd.DataFrame(blanks, index=blank_idx)])
+    frame.insert(0, "🗑", False)
+    return frame
+
+
+def cell_text(value):
+    """An editor cell as text, "" for a blank of any kind."""
+    v = "" if value is None else str(value).strip()
+    return "" if v in ("nan", "None", "NaT") else v
+
+
+def unreadable_cells(rows):
+    """{(row position, column): stored value} for each date that isn't one and each days/hours
+    that isn't a number. The editor can only show these as blank."""
+    def unreadable(col, value):
+        if col == "date":
+            return date_to_cell(value) is None
+        return pd.isna(pd.to_numeric(value, errors="coerce"))
+
+    return {(i, col): row[col] for i, row in enumerate(rows) for col in ("date", "days", "hours")
+            if cell_text(row.get(col)) and unreadable(col, row[col])}
+
+
+def tagged_editor_rows(edited, columns, required, originals=()):
+    """tagged_editor_frame's inverse: drop ticked rows, convert 'date'/'projects' cells back
+    to the text that gets stored, then hand off to table_rows.
+
+    Also returns how many filled-in rows have nothing in `required`: table_rows drops
+    those without a word, so a caller must not save while there are any.
+
+    `originals` are the rows the frame was built from: an unreadable days/hours in one is
+    kept unless a number was typed over it, not erased by its blank cell. A date nobody
+    changed keeps its stored text, so "2026-03" doesn't become "2026-03-01"."""
+    edited = edited.copy()
+    for (i, col), value in unreadable_cells(originals).items():
+        if col != "date" and col in columns and pd.isna(edited[col].iloc[i]):
+            edited[col] = edited[col].astype(object)
+            edited.iat[i, edited.columns.get_loc(col)] = value
+    if "date" in columns:
+        dates = [date_from_cell(v) for v in edited["date"]]
+        for i, row in enumerate(originals):
+            if dates[i] == date_from_cell(date_to_cell(row.get("date"))):
+                dates[i] = cell_text(row.get("date"))
+        edited["date"] = dates
+    ticked = edited["🗑"].fillna(False).astype(bool)
+    edited = edited.loc[~ticked].drop(columns="🗑")
+    if "projects" in columns:
+        edited["projects"] = [tags_from_cell(v) for v in edited["projects"]]
+    untitled = sum(
+        not cell_text(record[required])
+        and any(record[c] is not False and cell_text(record[c]) for c in columns)
+        for record in edited.to_dict("records"))
+    return table_rows(edited, columns, required=required), untitled
 
 
 # --- Output counts -------------------------------------------------------------------------

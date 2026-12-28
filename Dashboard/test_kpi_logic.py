@@ -19,6 +19,7 @@ Plain script, no pytest/unittest -- same shape as test_dashboard.py: a check() h
 prints OK/FAIL, a main() that calls it, sys.exit(main()) at the bottom.
 """
 
+import copy
 import importlib
 import json
 import os
@@ -324,6 +325,207 @@ def test_cv_publications():
     results.append(check("cv_publications: every ADA row is tagged for the CV's own badge",
                           all(r.get("ada") for r in merged), True))
 
+    return results
+
+
+# --- The editor round-trip helpers behind Publications & Courses (and the CV editors) ----
+
+def test_content_sig():
+    results = []
+    rows = [{"title": "A", "projects": ["DNA_001", "STAT_002"]},
+            {"title": "B", "projects": []}]
+    added = rows + [{"title": "C", "projects": []}]
+    changed = [rows[0], {"title": "B2", "projects": []}]
+    retagged = [{"title": "A", "projects": ["DNA_001"]}, rows[1]]
+
+    for name, make in (("list", list), ("DataFrame", pd.DataFrame)):
+        sig = kd.content_sig(make(rows))
+        results.append(check(f"content_sig ({name}, list cells): same rows, same signature",
+                             kd.content_sig(make([dict(r) for r in rows])), sig))
+        for what, other in (("changed", changed), ("retagged", retagged), ("added", added),
+                            ("removed", rows[:1]), ("reordered", rows[::-1])):
+            results.append(check(f"content_sig ({name}): a {what} row changes it",
+                                 kd.content_sig(make(other)) != sig, True))
+
+    # A set isn't JSON: it must be stringified, not raise.
+    results.append(check("content_sig: a cell json can't serialise still signs",
+                         len(kd.content_sig([{"projects": {"DNA_001"}}])), 12))
+    return results
+
+
+def test_duration_and_scale_bits():
+    results = []
+    for name, entry, want in (
+            ("days only", {"days": 3, "hours": ""}, ["3 days"]),
+            ("one day", {"days": 1}, ["1 day"]),
+            ("hours only", {"days": "", "hours": 7}, ["7h"]),
+            ("both", {"days": 4, "hours": 2.5}, ["4 days", "2h30min"]),
+            ("neither, blank", {"days": "", "hours": ""}, []),
+            ("neither, older row without the keys", {}, []),
+            ("fractional days are not rounded", {"days": 2.5}, ["2.5 days"]),
+            ("unparsable text is left out", {"days": "3 Weeks"}, [])):
+        results.append(check(f"duration_bits: {name}", kd.duration_bits(entry), want))
+
+    taught = "Course taught"
+    for name, entry, want in (
+            ("a taught course counts students", {"kind": taught, "scale": "20"},
+             "20 students"),
+            ("one student", {"kind": taught, "scale": "1"}, "1 student"),
+            ("worded text is shown as typed", {"kind": taught, "scale": "20 people"},
+             "20 people"),
+            ("another kind gets no suffix", {"kind": "Conference poster", "scale": "20"}, "20"),
+            ("no kind gets no suffix", {"scale": "20"}, "20"),
+            ("blank", {"kind": taught, "scale": ""}, ""),
+            ("None", {"kind": taught, "scale": None}, "")):
+        results.append(check(f"scale_bit: {name}", kd.scale_bit(entry), want))
+    return results
+
+
+def test_table_frame_and_rows():
+    results = []
+    columns = ["title", "preprint", "days", "note"]
+    rows = [{"title": "  A  ", "preprint": False, "days": 3, "note": "x"},
+            {"title": "B", "preprint": True, "days": 2.5},
+            {"title": "C", "days": "", "note": None}]
+    frame = kd.table_frame(rows, columns)
+    results.append(check("table_frame: a tick column stays boolean, a missing tick is False",
+                         (frame["preprint"].dtype == bool, frame["preprint"].tolist()),
+                         (True, [False, True, False])))
+    results.append(check("table_frame: a numeric column with a blank stays numeric",
+                         (pd.api.types.is_numeric_dtype(frame["days"]),
+                          bool(pd.isna(frame["days"][2]))), (True, True)))
+    results.append(check("table_frame: missing and None text read blank",
+                         frame["note"].tolist(), ["x", "", ""]))
+
+    back = kd.table_rows(frame, columns, required="title")
+    results.append(check(
+        "table_rows: round-trip keeps booleans, strips text, blanks stay blank",
+        back, [{"title": "A", "preprint": False, "days": 3, "note": "x"},
+               {"title": "B", "preprint": True, "days": 2.5, "note": ""},
+               {"title": "C", "preprint": False, "days": "", "note": ""}]))
+    results.append(check("table_rows: a whole number comes back an int, not 3.0",
+                         type(back[0]["days"]), int))
+    results.append(check("table_rows: an unticked row never reads as a preprint afterwards",
+                         [kd.is_preprint(r) for r in back], [False, True, False]))
+
+    dropped = pd.DataFrame([{"title": "", "venue": ""},
+                            {"title": "   ", "venue": "Nature"},
+                            {"title": None, "venue": float("nan")},
+                            {"title": "Kept", "venue": ""}])
+    results.append(check("table_rows: blank rows and rows without `required` are dropped",
+                         kd.table_rows(dropped, ["title", "venue"], required="title"),
+                         [{"title": "Kept", "venue": ""}]))
+    results.append(check("table_rows: `required` defaults to the first column",
+                         kd.table_rows(dropped, ["venue", "title"]),
+                         [{"venue": "Nature", "title": ""}]))
+    results.append(check("table_frame: no rows still gives every column",
+                         list(kd.table_frame([], columns).columns), columns))
+    return results
+
+
+def test_date_and_tag_cells():
+    results = []
+    for text, want in (("2026-03-15", date(2026, 3, 15)), ("2026", date(2026, 1, 1)),
+                       ("2026-03", date(2026, 3, 1)), ("", None), ("  ", None), (None, None),
+                       ("nan", None), ("NaT", None), ("March sometime", None),
+                       ("2026-13-01", None)):
+        results.append(check(f"date_to_cell({text!r})", kd.date_to_cell(text), want))
+    for cell, want in ((date(2026, 3, 15), "2026-03-15"),
+                       (datetime(2026, 3, 15, 9, 30), "2026-03-15"),
+                       (pd.Timestamp("2026-03-15"), "2026-03-15"),
+                       (None, ""), (float("nan"), ""), (pd.NaT, ""),
+                       (" 2026-03 ", "2026-03")):
+        results.append(check(f"date_from_cell({cell!r})", kd.date_from_cell(cell), want))
+
+    for text, want in (("", []), (None, []), (float("nan"), []), ("DNA_001", ["DNA_001"]),
+                       (" DNA_001 ,STAT_002, ", ["DNA_001", "STAT_002"])):
+        results.append(check(f"tags_to_cell({text!r})", kd.tags_to_cell(text), want))
+    for cell, want in ((None, ""), (float("nan"), ""), ([], ""), (["DNA_001"], "DNA_001"),
+                       (["DNA_001", " ", "STAT_002 "], "DNA_001, STAT_002"),
+                       (" DNA_001, STAT_002 ", "DNA_001, STAT_002")):
+        results.append(check(f"tags_from_cell({cell!r})", kd.tags_from_cell(cell), want))
+    return results
+
+
+def test_tagged_editor_frame_and_rows():
+    results = []
+    columns = ["title", "date", "preprint", "days", "hours", "projects"]
+    rows = [{"title": "A", "date": "2026-03", "days": 3, "hours": "",
+             "projects": "DNA_001, STAT_002"},
+            {"title": "B", "date": "", "preprint": True, "days": "", "hours": 2.5,
+             "projects": ""}]
+    frame = kd.tagged_editor_frame(rows, columns)
+    n = kd.N_BLANK_ROWS
+    results.append(check("tagged_editor_frame: a delete column, then the fields",
+                         list(frame.columns), ["🗑"] + columns))
+    results.append(check("tagged_editor_frame: the blank rows follow the stored ones",
+                         (len(frame), frame.index.tolist()), (2 + n, list(range(2 + n)))))
+    results.append(check("tagged_editor_frame: cells are a date, a list and a real tick",
+                         (frame["date"][0], frame["projects"][0],
+                          frame["preprint"].tolist()[:3]),
+                         (date(2026, 3, 1), ["DNA_001", "STAT_002"], [False, True, False])))
+    results.append(check("tagged_editor_frame: days/hours stay numeric",
+                         [pd.api.types.is_float_dtype(frame[c]) for c in ("days", "hours")],
+                         [True, True]))
+
+    typed = [{"title": "C", "date": "", "days": "", "hours": "2,5", "projects": ""}]
+    typed_frame = kd.tagged_editor_frame(typed, columns)
+    kept, _ = kd.tagged_editor_rows(typed_frame, columns, required="title", originals=typed)
+    typed_frame.loc[0, "hours"] = 4.0
+    fixed, _ = kd.tagged_editor_rows(typed_frame, columns, required="title", originals=typed)
+    results.append(check("tagged_editor_rows: unreadable hours kept until a number replaces it",
+                         (kept[0]["hours"], fixed[0]["hours"]), ("2,5", 4)))
+
+    dated = [{"title": t, "date": d} for t, d in (
+        ("Unreadable", "Spring 2026"), ("Month", "2026-03"), ("Changed", "2026-03"),
+        ("Cleared", "2026-03"), ("Deleted", "2026"), ("After", "2026"))]
+    dated_frame = kd.tagged_editor_frame(dated, ["title", "date"])
+    dated_frame.at[2, "date"] = date(2026, 4, 2)
+    dated_frame.at[3, "date"] = None
+    dated_frame.loc[4, "🗑"] = True
+    kept, _ = kd.tagged_editor_rows(dated_frame, ["title", "date"], required="title",
+                                    originals=dated)
+    results.append(check("tagged_editor_rows: a date nobody changed keeps its stored text",
+                         {r["title"]: r["date"] for r in kept},
+                         {"Unreadable": "Spring 2026", "Month": "2026-03",
+                          "Changed": "2026-04-02", "Cleared": "", "After": "2026"}))
+    results.append(check("unreadable_cells: text dates and lengths, not partial dates",
+                         kd.unreadable_cells(dated + typed),
+                         {(0, "date"): "Spring 2026", (6, "hours"): "2,5"}))
+
+    saved, untitled = kd.tagged_editor_rows(frame, columns, required="title")
+    results.append(check(
+        "tagged_editor_rows: round-trip, blank rows gone and blank numbers not 0",
+        saved,
+        [{"title": "A", "date": "2026-03-01", "preprint": False, "days": 3, "hours": "",
+          "projects": "DNA_001, STAT_002"},
+         {"title": "B", "date": "", "preprint": True, "days": "", "hours": 2.5,
+          "projects": ""}]))
+    results.append(check("tagged_editor_rows: untouched blank rows are not 'untitled'",
+                         untitled, 0))
+
+    ticked = frame.copy()
+    ticked.loc[0, "🗑"] = True
+    saved, untitled = kd.tagged_editor_rows(ticked, columns, required="title")
+    results.append(check("tagged_editor_rows: a ticked row is deleted, only that one",
+                         ([r["title"] for r in saved], untitled), (["B"], 0)))
+
+    for column, value in (("date", date(2026, 1, 2)), ("preprint", True), ("days", 1.0),
+                          ("hours", 0.0), ("projects", ["DNA_001"])):
+        filled = frame.copy()
+        filled.at[2, column] = value
+        results.append(check(f"tagged_editor_rows: only {column} filled in counts as untitled",
+                             kd.tagged_editor_rows(filled, columns, required="title")[1], 1))
+
+    cleared = frame.copy()
+    cleared.loc[0, "title"] = "  "
+    results.append(check("tagged_editor_rows: a cleared title is counted",
+                         kd.tagged_editor_rows(cleared, columns, required="title")[1], 1))
+    cleared.loc[0, "🗑"] = True
+    results.append(check("tagged_editor_rows: unless that row is ticked for deletion",
+                         kd.tagged_editor_rows(cleared, columns, required="title")[1], 0))
+    results.append(check("tagged_editor_rows: the edited frame is left as it was",
+                         "🗑" in cleared.columns, True))
     return results
 
 
@@ -1497,6 +1699,23 @@ def _iso(dt):
 
 def test_away_periods():
     results = []
+
+    # A watcher that hasn't run yet (just after a restart) must already hold its own span, or
+    # the previous session's last span is stretched over the time the dashboard was shut.
+    real_load = ka.load_state
+    before = datetime.now() - timedelta(hours=10)
+    old = {"watch": [{"from": _iso(before), "to": _iso(before + timedelta(hours=1))}],
+           "idle": [], "acknowledged_until": None}
+    ka.load_state = lambda: copy.deepcopy(old)
+    try:
+        watcher = ka.ActivityWatcher()
+        periods = ka.away_periods(before, datetime.now(), state=watcher.snapshot(),
+                                  min_minutes=5, watcher_started=watcher.started_at)
+    finally:
+        ka.load_state = real_load
+    results.append(check("away_periods: the shut stretch shows before the first poll",
+                         [(p["kind"], round(p["minutes"] / 60)) for p in periods],
+                         [("unwatched", 9)]))
 
     # Case 1: an idle stretch inside a fully-watched window is reported as "idle".
     base = datetime(2026, 2, 2, 9, 0, 0)
@@ -8022,6 +8241,13 @@ def test_saved_grids_do_not_reapply_edits():
                               (0, True, {"Newest": "2026-12-01", "Middle": "2026-11-01",
                                          "Oldest": "2026-12-20"})))
 
+        at = page("6_Publications_Courses.py").run()
+        save_twice(at, "outputs_courses", "💾 Save courses & training",
+                   {"3": {"title": "No kind"}})
+        results.append(check("Publications & Courses: a new row with no Kind blocks the save",
+                              (len(at.exception), ["“Kind”" in e.value for e in at.error],
+                               len(k.load_cv_outputs()[period])), (0, [True], 3)))
+
         week = k.week_start_of(today)
         if week < year_now["start"]:  # a year's first days: that week is the year before's
             week += pd.Timedelta(7, "D")
@@ -10301,6 +10527,11 @@ def main():
     all_results += test_cv_counts_a_carried_project_once()
     all_results += test_reporting_year_pages()
     all_results += test_inherited_value()
+    all_results += test_content_sig()
+    all_results += test_duration_and_scale_bits()
+    all_results += test_table_frame_and_rows()
+    all_results += test_date_and_tag_cells()
+    all_results += test_tagged_editor_frame_and_rows()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

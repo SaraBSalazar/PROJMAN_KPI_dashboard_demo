@@ -359,7 +359,7 @@ def switch(group, label, options, build_body):
             f'<select id="sel-{esc(group)}">{opts}</select></div>{bodies}</div>')
 
 
-def output_card(title, url, meta_bits, detail, tags_text, badge=None):
+def output_card(title, url, meta_bits, detail, tags_text, badge=None, financing=None):
     """One publications/courses/teaching/conference/outreach card -- the static-page version
     of pages/6_Publications_Courses.py's render_card(): a linked title, its meta bits joined
     with " · ", the detail body, and the project tags as pills. `tags_text` is the stored
@@ -375,33 +375,52 @@ def output_card(title, url, meta_bits, detail, tags_text, badge=None):
     return (f'<div class="card">{badge_html}<h4>{title_html}</h4>'
             + (f'<div class="meta">{meta}</div>' if meta else "")
             + (f'<p>{esc(detail)}</p>' if detail else "")
+            + (f'<div class="meta">Financing/Contributors: {esc(financing)}</div>' if financing else "")
             + (f'<div>{tags_html}</div>' if tags_html else "")
             + "</div>")
 
 
-def output_cards(rows, kinds=None):
+def output_cards(rows, kinds):
     """A `.cards` grid for one Publications & Courses section, or its empty-section note --
     same fallback text page 6 shows when nothing has been logged for a period yet."""
     if not rows:
         return note("Nothing logged for this period yet.")
-    multi_kind = kinds is not None and len(kinds) > 1
+    multi_kind = len(kinds) > 1
     cards = "".join(
         output_card(row.get("title"), row.get("url"),
-                    [row.get("where"), row.get("date"), row.get("length"), row.get("scale")],
+                    [row.get("where"), row.get("date"), *kd.duration_bits(row), kd.scale_bit(row)],
                     row.get("detail"), row.get("projects"),
-                    badge=row.get("kind") if multi_kind else None)
+                    badge=row.get("kind") if multi_kind else None,
+                    financing=row.get("financing"))
         for row in rows
     )
     return f'<div class="cards">{cards}</div>'
 
 
-def publications_body(period_label, all_pubs, all_outputs):
-    """Publications & Courses for one reporting period -- the five sections page 6 has
-    (Publications; Courses & training; Teaching & juries; Conferences; Outreach & other),
-    read-only: no editing controls, and the storage mechanics (publications.json/
-    cv_outputs.json, mirrored to Excel) are working detail that belongs on the live page,
-    not here."""
-    pub_entries = all_pubs.get(period_label, [])
+def beyond_cards(cards):
+    """The Other Outputs grid: page 6's free-form cards, without the edit controls."""
+    if not cards:
+        return note("Nothing logged for this period yet.")
+    html = []
+    for card in cards:
+        color = esc(card.get("color") or "#2A9D8F")
+        html.append(
+            f'<div class="card" style="border-left:6px solid {color}">'
+            f'<span style="color:{color}; font-size:1.5em; font-weight:bold">'
+            f'{esc(card.get("value")) or "—"}</span><br>'
+            f'<b>{esc(card.get("title")) or "(untitled card)"}</b>'
+            f'<p style="white-space:pre-line">{esc(card.get("description"))}</p></div>')
+    return f'<div class="cards">{"".join(html)}</div>'
+
+
+def publications_body(period_label, all_pubs, all_outputs, all_beyond):
+    """Publications & Courses for one reporting period -- the six sections page 6 has
+    (Publications; Courses & training; Teaching & juries; Conferences; Outreach & other;
+    Other Outputs), read-only: no editing controls, and the storage mechanics
+    (publications.json/cv_outputs.json/beyond_projects.json, mirrored to Excel) are working
+    detail that belongs on the live page, not here."""
+    pub_entries = sorted(all_pubs.get(period_label, []),
+                         key=lambda p: str(p.get("date") or ""), reverse=True)
     entries = all_outputs.get(period_label, [])
 
     def _count(kinds):
@@ -412,9 +431,11 @@ def publications_body(period_label, all_pubs, all_outputs):
                       key=lambda r: str(r.get("date") or ""), reverse=True)
         return f"<h3>{heading}</h3>" + output_cards(rows, kinds)
 
-    pub_cards = output_cards([{"title": p.get("title"), "url": p.get("url"),
-                              "where": p.get("venue"), "date": p.get("date"),
-                              "projects": p.get("projects")} for p in pub_entries])
+    # Same card as the live page's publications list (render_card with badge="Preprint").
+    pub_cards = '<div class="cards">' + "".join(
+        output_card(p.get("title"), p.get("url"), [p.get("venue"), p.get("date")], "",
+                    p.get("projects"), badge="Preprint" if kd.is_preprint(p) else None)
+        for p in pub_entries) + "</div>" if pub_entries else note("Nothing logged for this period yet.")
 
     return (
         f'<h2>Publications &amp; Courses — {esc(period_label)}</h2>'
@@ -423,12 +444,14 @@ def publications_body(period_label, all_pubs, all_outputs):
             tile("Courses & training", _count(["Course attended", "Certification"])),
             tile("Teaching & juries", _count(["Course taught", "Thesis jury"])),
             tile("Conference contributions", _count(["Conference poster", "Conference talk"])),
+            tile("Outreach & other", _count(["Outreach", "Other"])),
         )
         + "<h3>Publications</h3>" + pub_cards
         + section("Courses &amp; training", ["Course attended", "Certification"])
         + section("Teaching &amp; juries", ["Course taught", "Thesis jury"])
         + section("Conferences", ["Conference poster", "Conference talk"])
         + section("Outreach &amp; other", ["Outreach", "Other"])
+        + "<h3>Other Outputs</h3>" + beyond_cards(all_beyond.get(period_label, []))
     )
 
 
@@ -438,12 +461,12 @@ def publications_body(period_label, all_pubs, all_outputs):
 # ================================================================================================
 
 def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_category, today,
-                  all_pubs, all_outputs, all_years):
+                  all_pubs, all_outputs, all_beyond, all_years):
     """Every panel belonging to one reporting period, keyed so the period picker can swap
     the whole set at once (as choosing another period in the dashboard would). `all_pubs`/
-    `all_outputs` are publications.json/cv_outputs.json loaded once in build() -- neither
-    store is split per-period on disk, so re-reading them here for every period would just
-    repeat work."""
+    `all_outputs`/`all_beyond` are publications.json/cv_outputs.json/beyond_projects.json
+    loaded once in build() -- none of them is split per-period on disk, so re-reading them
+    here for every period would just repeat work."""
     df_period = kd.filter_to_period(df, period)
     projects = kd.load_projects(period["file"], period["sheet"])
     # Real, tracker-registered projects -- for "Projects touched" tiles (see the same set
@@ -681,7 +704,7 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     out.append(panel("turnaround", "".join(turn), period=pkey))
 
     # ---- Publications & Courses ------------------------------------------------------------
-    out.append(panel("publications", publications_body(period["label"], all_pubs, all_outputs),
+    out.append(panel("publications", publications_body(period["label"], all_pubs, all_outputs, all_beyond),
                      period=pkey))
 
     return out
@@ -1091,10 +1114,13 @@ def build():
     periods = kd.discover_periods()
     generated = datetime.datetime.now().strftime("%d %b %Y, %H:%M")
 
-    # Read once here rather than inside period_panels: neither store is split per reporting
+    # Read once here rather than inside period_panels: none of these stores is split per reporting
     # period on disk, so re-reading them for every period would just repeat the same work.
     all_pubs = kd.load_publications()
     all_outputs = kd.load_cv_outputs()
+    # Not kd.load_beyond_projects(): that writes a seed file when there is none, and an export
+    # must not write to Data/.
+    all_beyond = kd.read_json_store(kd.BEYOND_PATH)
 
     all_years = kd.project_hours_all_years(periods, df)
     current = kd.current_year(periods)
@@ -1105,7 +1131,8 @@ def build():
         period_options.append(f'<option value="{pkey}"{" selected" if period["label"] == current else ""}>'
                               f'{esc(period["label"])}</option>')
         panels.extend(period_panels(pkey, period, df, raw_df, category_order, cat_colors,
-                                    task_category, today, all_pubs, all_outputs, all_years))
+                                    task_category, today, all_pubs, all_outputs, all_beyond,
+                                    all_years))
     panels.append(special_panel())
     panels.append(tools_panel(tl_palette, df))
     panels.append(gains_panel())
