@@ -342,6 +342,7 @@ output_section(
 st.divider()
 st.caption(f"Stored in publications.json and cv_outputs.json, mirrored to "
            f"{kd.PUBLICATIONS_XLSX_PATH.name} and {kd.CV_OUTPUTS_XLSX_PATH.name} on every save.")
+st.page_link("pages/7_CV.py", label="See these in career context on the CV page", icon="🧬")
 
 # --- Other Outputs: free-form cards, display-only, no CV link --------------------------------
 # Everything above is a structured record (a kind, a date, optional project tags) stored in
