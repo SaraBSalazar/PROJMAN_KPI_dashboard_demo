@@ -8154,6 +8154,22 @@ def test_blank_project_tag():
     attention = kd.project_attention(projects, today=pd.Timestamp("2026-06-01"))
     results.append(check("blank tag: not flagged for attention",
                           list(attention["Project tag"]), ["STAT_001"]))
+    # Consulting rows are skipped by project_attention (as by lead_time_table); an
+    # Internal row with the same stalled dates must still be flagged, so the guard is proven.
+    stalled = {"Begining": pd.Timestamp("2026-01-12"), "Final Report Sent": None,
+               "Closing Day": None}
+    consult = kd.project_attention(
+        pd.DataFrame([{"Project tag": "CONSULT_A", "Project Trigger": "Consulting", **stalled},
+                      {"Project tag": "STAT_002", "Project Trigger": "Internal", **stalled}]),
+        today=pd.Timestamp("2026-06-01"))
+    results.append(check("consulting: a stalled Consulting row is not flagged, an Internal one is",
+                          list(consult["Project tag"]), ["STAT_002"]))
+    sent = kd.project_attention(
+        pd.DataFrame([{"Project tag": "CONSULT_A", "Project Trigger": "Consulting", **stalled,
+                       "Final Report Sent": pd.Timestamp("2026-02-02")}]),
+        today=pd.Timestamp("2026-06-01"))
+    results.append(check("consulting: a sent report with no Closing Day is still 'to close'",
+                          list(sent["kind"]), ["to close"]))
     lead = kd.lead_time_table(projects, period_end=pd.Timestamp("2026-10-15"))
     results.append(check("blank tag: not in the turnaround table",
                           list(lead["Project tag"]), ["STAT_001"]))
@@ -9622,6 +9638,45 @@ def test_retired_not_counted():
     return results
 
 
+def test_snapshot_sheet_missing_columns():
+    """A sheet short of a column the Projects tab reads costs that chart, never the export."""
+    results = []
+    day = datetime(2026, 11, 2)
+    row = {**_PAGE_FIELDS, "Project tag": "DNA_001", "Grupo": "A", "Register Project": day,
+           "Hours in Timesheet": 4, "Non-quantifiable outputs": "A talk"}
+    with _Sandbox() as sb:
+        k, es = sb.imports("kpi_data", "export_snapshot")
+        _write_empty_timelog(k)
+        _write_year(k, 2026, [row])
+        df, order, colors, cats, raw = k.load_timelog(dark=False)
+        period = k.discover_periods()[0]
+        load_projects, load_meetings = k.load_projects, k.load_meetings
+
+        def export(no_project_cols=(), no_meeting_cols=()):
+            k.load_projects = lambda *a: load_projects(*a).drop(columns=list(no_project_cols))
+            k.load_meetings = lambda *a: pd.DataFrame(
+                [{"Grupo": "A", "Time": 1, "Meeting Outputs": "Advice"}]
+            ).drop(columns=list(no_meeting_cols))
+            html = "".join(es.period_panels("p0", period, df, raw, order, lambda dark: colors,
+                                            cats, pd.Timestamp(day), {}, {}, {}, {}))
+            k.load_projects, k.load_meetings = load_projects, load_meetings
+            return html, re.findall(r"Not drawn: this period's sheet has no (.*?) column", html)
+
+        results.append(check("snapshot Projects tab: a full sheet draws every chart",
+                             export()[1], []))
+        html, noted = export(
+            ["User Location", "Grupo", "Type of Data", "Project Trigger", "Project Outputs"],
+            ["Meeting Outputs"])
+        results.append(check("snapshot Projects tab: missing columns are named, not raised",
+                             noted, ["'Type of Data', 'Project Trigger', 'Project Outputs'",
+                                     "'User Location', 'Grupo'", "'Meeting Outputs'"]))
+        results.append(check("snapshot Projects tab: the outputs table does without Grupo",
+                             "<td>A talk</td>" in html, True))
+        results.append(check("snapshot Projects tab: one definition column is enough to draw it",
+                             export(["Type of Data", "Project Trigger"])[1], []))
+    return results
+
+
 def test_inherited_value():
     """A development that evolved hands its market price to its successor; Deprecated doesn't."""
     results = []
@@ -10193,6 +10248,65 @@ def test_project_hours_all_years():
     return results
 
 
+def test_turnaround_row_order():
+    """Earliest first by when a project started for Sara, in the table and on the chart."""
+    results = []
+
+    def row(tag, register, begun, first=None, trigger="User-Requested"):
+        done = pd.Timestamp(begun) + pd.Timedelta(5, "D")
+        return {"Project tag": tag, "Project Trigger": trigger,
+                "First User Meeting/Shared Data": pd.Timestamp(first or register),
+                "Register Project": pd.Timestamp(register), "Begining": pd.Timestamp(begun),
+                "Final Report Sent": done, "Closing Day": done, "Hours in Timesheet": 1}
+
+    projects = pd.DataFrame([
+        row("LATE", "2026-03-01", "2026-03-02"),
+        row("INHERITED", "2025-05-01", "2026-02-01", trigger="Inherited Project"),
+        row("NO_REGISTER", None, "2026-04-01", first="2026-01-20"),
+        row("EARLY", "2026-01-05", "2026-01-06"),
+    ])
+    table = kd.lead_time_table(projects, period_end=pd.Timestamp("2026-10-15"))
+    order = ["EARLY", "NO_REGISTER", "INHERITED", "LATE"]
+    results.append(check("turnaround order: inherited by Begining, blank register by first contact",
+                          list(table["Project tag"]), order))
+    yaxis = kc.fig_lead_time_stages(table).layout.yaxis
+    results.append(check("turnaround order: the chart keeps the table's, top to bottom",
+                          (list(yaxis.categoryarray), yaxis.autorange), (order, "reversed")))
+    return results
+
+
+def test_forgiven_pause_hatch():
+    """Clear stripes when only working time is forgiven, faint when total turnaround is."""
+    results = []
+    mondays = list(pd.date_range("2026-01-05", periods=9, freq="7D"))
+    log = pd.DataFrame({"Project": "A", "Hours (exact)": 1.0, "_week_sort": mondays[::2]})
+    log["_week_end"] = log["_week_sort"] + pd.Timedelta(6, "D")
+    report = mondays[-1] + pd.Timedelta(4, "D")
+    projects = pd.DataFrame({"Project tag": ["A"], "Register Project": [mondays[0]],
+                             "First User Meeting/Shared Data": [mondays[0]],
+                             "Begining": [mondays[0]], "Final Report Sent": [report],
+                             "Closing Day": [report], "Hours in Timesheet": [0]})
+    # The four empty weeks. Total-only comes first: a swatch taken from it would be faint.
+    ticks = [(False, True), (True, False), (True, True), (False, False)]
+    notes = {"A": {str(week.date()): {"note": "", "forgive_working": w, "forgive_total": t}
+                   for week, (w, t) in zip(mondays[1::2], ticks)}}
+    table = kd.lead_time_table(projects, log, period_end=pd.Timestamp("2026-10-15"),
+                               pause_notes=notes)
+    pauses = [t for t in kc.fig_lead_time_stages(table, pause_notes=notes).data
+              if t.type == "bar" and str(t.name).startswith("Paused")]
+    drawn = [(t.marker.pattern.shape, t.marker.pattern.solidity) for t in pauses if t.base]
+    results.append(check("pause hatch: total-only and both faint, working-only clear",
+                          [(shape, solid) for shape, solid in drawn[:3]],
+                          [("/", 0.12), ("/", 0.35), ("/", 0.12)]))
+    results.append(check("pause hatch: an unforgiven week has none",
+                          [shape for shape, _ in drawn[3:]], [""]))
+    results.append(check("pause hatch: the forgiven legend swatch is the clear one",
+                          [t.marker.pattern.solidity for t in pauses
+                           if t.name == "Paused (forgiven)" and t.showlegend is not False],
+                          [0.35]))
+    return results
+
+
 def test_carried_project_keeps_its_history():
     """In the new year a carried project shows its hours, pauses and forgiven weeks from before."""
     results = []
@@ -10523,9 +10637,12 @@ def main():
     all_results += test_pages_without_the_workbooks()
     all_results += test_project_sheet_has_no_limit()
     all_results += test_project_hours_all_years()
+    all_results += test_turnaround_row_order()
+    all_results += test_forgiven_pause_hatch()
     all_results += test_carried_project_keeps_its_history()
     all_results += test_cv_counts_a_carried_project_once()
     all_results += test_reporting_year_pages()
+    all_results += test_snapshot_sheet_missing_columns()
     all_results += test_inherited_value()
     all_results += test_content_sig()
     all_results += test_duration_and_scale_bits()

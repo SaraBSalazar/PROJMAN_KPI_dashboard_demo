@@ -5,7 +5,7 @@ or publish it as a hosted web page -- it keeps working with your computer off, a
 in it is editable.
 
 The page mirrors the dashboard's own navigation instead of being one long scroll: a
-reporting-period selector, tabs for Week / Month / Year / Turnaround / Special projects /
+reporting-period selector, tabs for Week / Month / Year / Turnaround / Projects / Special projects /
 Tools, and week / month / project pickers inside them. Every view is built at export time
 and the browser only switches between them, so browsing feels live while the numbers stay
 frozen at the moment of export.
@@ -284,7 +284,7 @@ RUNTIME_JS = """
 """
 
 # Ordered to match the dashboard's own sidebar grouping (KPI_Report.py's st.navigation
-# call): "Reporting" is Overview (+ the Week/Month/Year/Turnaround views built from it) then
+# call): "Reporting" is Overview (+ the Week/Month/Year/Turnaround/Projects views built from it) then
 # Publications & Courses, "Development" is Special projects, Tools, then Gains & Outputs.
 TABS = [
     ("overview", "Overview"),
@@ -292,6 +292,7 @@ TABS = [
     ("month", "Month"),
     ("year", "Year"),
     ("turnaround", "Turnaround"),
+    ("projects", "Projects"),
     ("publications", "Publications &amp; Courses"),
     ("special", "Special projects"),
     ("tools", "Tools &amp; AI Skills"),
@@ -456,7 +457,7 @@ def publications_body(period_label, all_pubs, all_outputs, all_beyond):
 
 
 # ================================================================================================
-# Period-dependent views: Overview / Week / Month / Year / Turnaround / Publications for one
+# Period-dependent views: Overview / Week / Month / Year / Turnaround / Projects / Publications for one
 # reporting period
 # ================================================================================================
 
@@ -636,7 +637,10 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
         'Consulting blocks are not shown here at all — a standing advisory thread has no '
         'turnaround to measure. Gray segments are <strong>pauses</strong>: '
         f'{kd.PAUSE_MIN_WEEKS}+ consecutive weeks with no hours logged (hover one for the '
-        'reason, when noted). Tiles are medians over projects with usable dates; delivery '
+        'reason, when noted). A hatched pause is <strong>forgiven</strong>, its days left '
+        'out of a median: clear stripes when only working time is forgiven (the user was '
+        'still waiting), faint stripes when total turnaround is forgiven, with or without '
+        'working time. Tiles are medians over projects with usable dates; delivery '
         'medians count delivered projects only.'))
     turn.append(tiles(
         tile("Typical wait to start", kd.format_days(stats["median_waiting"])),
@@ -702,6 +706,56 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     if pause_lines:
         turn.append('<h3>Pauses</h3><ul class="section-note">' + "".join(pause_lines) + "</ul>")
     out.append(panel("turnaround", "".join(turn), period=pkey))
+
+    # ---- Projects --------------------------------------------------------------------------
+    # The rest of the dashboard's Projects Review page, in its order (Turnaround has its own tab).
+    proj = [f'<h2>Projects — {esc(period["label"])}</h2>']
+    proj.append(note(
+        'Only projects the tracker has registered. Hours use the time log when a project has '
+        'entries there, and Timesheet otherwise (hover a bar to see which). A project carried over '
+        'shows its hours from every year, so the bars can add up to more than the year\'s total.'))
+    proj.append(fig(lambda d: kc.fig_hours_by_project(projects, df_period, all_years)))
+    proj.append(fig(lambda d: kc.fig_project_complexity(projects, df_period, all_years)))
+
+    def chart_or_note(title, frame, needed, draw):
+        """A chart, or a line naming what this period's sheet lacks: the chart would raise, and
+        that would stop the whole export."""
+        missing = [c for c in needed if c not in frame.columns]
+        if not missing:
+            return fig(draw)
+        names = ", ".join(f"'{esc(c)}'" for c in missing)
+        return (f"<h3>{title}</h3>"
+                + note(f"Not drawn: this period's sheet has no {names} column."))
+
+    # Draws whichever of its three panels the sheet has, so it only needs one.
+    definition = ["Type of Data", "Project Trigger", "Project Outputs"]
+    proj.append(chart_or_note("Definition of Project", projects,
+                              [] if set(definition) & set(projects.columns) else definition,
+                              lambda d: kc.fig_project_definition(projects)))
+    proj.append(chart_or_note("Who we work with and why", projects,
+                              ["User Location", "User Type", "Grupo"],
+                              lambda d: kc.fig_who_we_work_with(projects)))
+    proj.append('<h3>Non-quantifiable project outputs</h3>')
+    if "Non-quantifiable outputs" not in projects.columns:
+        proj.append(note("No 'Non-quantifiable outputs' column in this period's sheet."))
+    else:
+        impact_cols = [c for c in ["Project tag", "Short Description", "Grupo",
+                                   "Non-quantifiable outputs"] if c in projects.columns]
+        outputs = projects["Non-quantifiable outputs"]
+        impact = projects.loc[outputs.notna() & (outputs.astype(str).str.strip() != ""), impact_cols]
+        if not len(impact):
+            proj.append(note("No project has a recorded non-quantifiable output yet."))
+        else:
+            head = "".join(f"<th>{esc(c)}</th>" for c in impact_cols)
+            rows = "".join("<tr>" + "".join(f"<td>{esc(r[c])}</td>" for c in impact_cols) + "</tr>"
+                           for _, r in impact.iterrows())
+            proj.append(f'<div class="tablewrap"><table><thead><tr>{head}</tr></thead>'
+                        f'<tbody>{rows}</tbody></table></div>')
+    # With no meetings the chart only says so, and reads no column.
+    proj.append(chart_or_note("Consulting", meetings,
+                              ["Grupo", "Meeting Outputs"] if len(meetings) else [],
+                              lambda d: kc.fig_consulting_overview(meetings)))
+    out.append(panel("projects", "".join(proj), period=pkey))
 
     # ---- Publications & Courses ------------------------------------------------------------
     out.append(panel("publications", publications_body(period["label"], all_pubs, all_outputs, all_beyond),

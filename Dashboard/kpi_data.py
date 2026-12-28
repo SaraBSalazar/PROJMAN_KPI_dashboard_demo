@@ -5263,6 +5263,11 @@ def project_attention(projects, timelog=None, quiet_days=ATTENTION_QUIET_DAYS, t
                              "last_activity": report, "days": days})
             continue
 
+        # A standing advisory thread has no work start to chase, so it is never "not started"
+        # or "quiet" (lead_time_table skips it too). A sent report still asks to be closed.
+        if str(p.get("Project Trigger") or "").strip() == "Consulting":
+            continue
+
         if pd.notna(begun) and begun > today:
             continue  # scheduled to start later, not late
 
@@ -5527,7 +5532,18 @@ def lead_time_table(projects, df_period=None, period_end=None, pause_notes=None,
             "weeks_paused": sum(1 for g in gaps for w in g["weeks_detail"] if not w["forgiven"]),
             "gaps": gaps,
         })
-    return pd.DataFrame(rows)
+    table = pd.DataFrame(rows)
+    if not len(table):
+        return table
+    # Earliest first by when the project started for Sara -- the same rule as
+    # effective_received_date: an Inherited Project's registration was its previous owner's,
+    # so it goes by Begining. A blank Register Project falls back to first contact, which
+    # keeps the row in chronological place rather than last (start is never blank here).
+    received = table["start"].where(table["inherited"], table["register"])
+    return (table.assign(_received=received.fillna(table["first_contact"]))
+            .sort_values(["_received", "first_contact"], kind="stable")
+            .drop(columns="_received")
+            .reset_index(drop=True))
 
 
 # --- Pause notes: why a project stopped ("waiting for user", ...), and whether to forgive

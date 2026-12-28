@@ -1296,8 +1296,8 @@ def fig_who_we_work_with(projects):
     # Absence of an output isn't a category of its own -- muted gray keeps it recessive.
     stack_colors["No output yet"] = TL_INK_MUTED
 
-    fig = make_subplots(rows=1, cols=3, subplot_titles=["User type", "Group", "User location"], horizontal_spacing=0.18)
-    for i, col in enumerate(["User Type", "Grupo"], start=1):
+    fig = make_subplots(rows=1, cols=3, subplot_titles=["User location", "User type", "Group"], horizontal_spacing=0.18)
+    for i, col in enumerate(["User Type", "Grupo"], start=2):
         pivot = projects.groupby([col, "_output"]).size().unstack("_output", fill_value=0)
         pivot = pivot.reindex(columns=[c for c in stack_order if c in pivot.columns])
         order = pivot.sum(axis=1).sort_values(ascending=True).index
@@ -1310,7 +1310,7 @@ def fig_who_we_work_with(projects):
                 go.Bar(x=pivot[out], y=wrapped_y, orientation="h", name=out,
                        marker=dict(color=stack_colors[out],
                                    line=dict(color=TL_SURFACE, width=2)),  # gap between segments
-                       width=0.4, showlegend=(i == 1),
+                       width=0.4, showlegend=(i == 2),
                        hovertext=[hovers.get(v, f"<b>{v}</b> (0)<br>(no projects)") for v in pivot.index],
                        hoverinfo="text"),
                 row=1, col=i,
@@ -1324,20 +1324,23 @@ def fig_who_we_work_with(projects):
         )
         fig.update_xaxes(visible=False, range=[0, (pivot.sum(axis=1).max() or 1) * 1.3], row=1, col=i)
 
+    # A neutral gray, because the Project Outputs legend doesn't describe this panel. Not
+    # TL_INK_MUTED, which means "No output yet" in the other two.
     counts = projects["User Location"].value_counts().sort_values(ascending=True)
     hovers = category_hover(projects, "User Location")
     fig.add_trace(
         go.Bar(x=counts.values, y=[_wrap_label(v) for v in counts.index], orientation="h",
-               marker_color=RECEIVED_COLOR, width=0.4,
+               marker_color=TL_BASELINE, width=0.4,
                text=counts.values, textposition="outside", textfont=dict(color=INK, size=11), cliponaxis=False,
                hovertext=[hovers[c] for c in counts.index], hoverinfo="text", showlegend=False),
-        row=1, col=3,
+        row=1, col=1,
     )
-    fig.update_xaxes(visible=False, range=[0, (counts.max() or 1) * 1.3], row=1, col=3)
+    fig.update_xaxes(visible=False, range=[0, (counts.max() or 1) * 1.3], row=1, col=1)
     fig.update_yaxes(showgrid=False)
     fig.update_layout(
         **base_layout("Who we work with and why", width=1300, height=500),
         barmode="stack", bargap=0.05,
+        # Above the plot on purpose, unlike the turnaround chart's legend.
         legend=dict(title=dict(text="Project Outputs"), orientation="h",
                     yanchor="bottom", y=1.1, xanchor="center", x=0.5),
         margin=dict(l=70, r=40, t=120, b=40),
@@ -1352,7 +1355,7 @@ def fig_consulting_overview(meetings):
         group_meetings = meetings["Grupo"].value_counts().sort_values(ascending=True)
         fig.add_trace(
             go.Bar(x=group_meetings.values, y=[_wrap_label(v) for v in group_meetings.index], orientation="h",
-                   marker_color=FINISHED_COLOR, width=0.4,
+                   marker_color=TL_BASELINE, width=0.4,
                    text=group_meetings.values, textposition="outside", textfont=dict(color=INK, size=11), cliponaxis=False,
                    customdata=group_meetings.index,
                    hovertemplate="<b>%{customdata}</b><br>Consultation meetings: %{x}<extra></extra>", showlegend=False),
@@ -1363,7 +1366,7 @@ def fig_consulting_overview(meetings):
         outputs_counts = meetings["Meeting Outputs"].value_counts().sort_values(ascending=True)
         fig.add_trace(
             go.Bar(x=outputs_counts.values, y=[_wrap_label(v, width=24) for v in outputs_counts.index], orientation="h",
-                   marker_color=FINISHED_COLOR, width=0.4,
+                   marker_color=TL_BASELINE, width=0.4,
                    text=outputs_counts.values, textposition="outside", textfont=dict(color=INK, size=11), cliponaxis=False,
                    customdata=outputs_counts.index,
                    hovertemplate="<b>%{customdata}</b><br>Meetings: %{x}<extra></extra>", showlegend=False),
@@ -1851,10 +1854,11 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     pause hasn't been annotated or forgiven. A week ticked forgiven from either median is its
     own legend entry ("Paused (forgiven)") and draws hatched -- but the same solid gray fill
     as a plain pause, not faded toward white the way Internal mutes its (much more saturated)
-    color, since lead_time_summary excuses its days from whichever median(s) it was forgiven
-    for the same way. The hovertext names which one(s), since a week can now be forgiven from
-    Typical time to deliver (effective working time), Typical total turnaround to user, both,
-    or neither.
+    color. The hatch has two weights: clear when the week is forgiven from effective working
+    time only (the user was still waiting), faint when it is forgiven from total turnaround,
+    with or without working time (nobody was kept waiting). The legend swatch is always the
+    clear one. The hovertext names which median(s) the week is excused from: Typical time to
+    deliver (effective working time), Typical total turnaround to user, both, or neither.
     The two *real* dates -- as opposed to the bar's formal ones -- draw as diamonds on the
     row: a solid black diamond at `real_start` (first week with logged hours: when work
     *really* began, before or after the tracker's Begining), and a hollow black diamond at
@@ -1872,9 +1876,9 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     Every hovertext also carries the project's `description` (Short Description), when set.
     A span too short to see at this zoom is widened to MIN_BAR_SPAN (tooltips keep the real
     figure), so a project delivered in a day still shows up instead of vanishing.
-    Rows are ordered by Register Project, earliest first. `period_start` (the reporting
-    year's own 1 January boundary), when given and inside the drawn span, gets a dotted vline
-    alongside the dashed "today" one."""
+    Rows keep lead_df's order (see kd.lead_time_table): earliest first. `period_start`
+    (the reporting year's own 1 January boundary), when given and inside the drawn span, gets
+    a dotted vline alongside the dashed "today" one."""
     fig = go.Figure()
     clean = lead_df[lead_df["flag"] == ""] if len(lead_df) else lead_df
     if not len(clean):
@@ -1884,10 +1888,8 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         fig.update_layout(**base_layout(title, width=950, height=240))
         return fig
 
-    # Earliest Register Project first (first_contact as a tiebreaker when two projects
-    # registered the same day) -- so the chart reads chronologically top-to-bottom rather
-    # than by whichever project happened to make first contact earliest.
-    clean = clean.sort_values(["register", "first_contact"], ascending=True).copy()
+    # Row order is lead_time_table's (shared with the table under the chart) -- don't re-sort.
+    clean = clean.copy()
     ms = 86_400_000  # one day
 
     # The chart's right edge: normally the latest bar_end (the formal bar), but the `report`
@@ -2016,7 +2018,9 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         # plain pause, not faded toward white the way Internal/Inherited mute their (much
         # more saturated) colors: TL_BASELINE is already a pale, understated gray, so fading
         # it further the same way would read as "this bar vanished," not "this bar is
-        # excused." The hatch lines alone are the signal here. Every tooltip always carries
+        # excused." The hatch alone is the signal, in three weights: none (not forgiven),
+        # clear (forgiven from working time only -- the user was still waiting) and faint
+        # (forgiven from total turnaround, with or without working time). Every tooltip always carries
         # a reason line and a forgiveness line, even when neither applies, so hovering never
         # comes up blank.
         #
@@ -2030,6 +2034,14 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
         # usual two entries ("Paused" / "Paused (forgiven)"), and clicking either still
         # toggles every week in that group at once.
         legend_shown = {False: False, True: False}
+
+        def pause_marker(forgiven, total_excused):
+            return dict(color=TL_BASELINE, cornerradius=4,
+                        line=dict(color=TL_SURFACE, width=2),
+                        pattern=dict(shape="/" if forgiven else "", fgcolor=TL_INK_MUTED,
+                                     bgcolor=TL_BASELINE,  # unset, the app shows the bar under it
+                                     solidity=0.12 if total_excused else 0.35, size=7))
+
         # ...and even then the pause bar still loses the *tooltip* to the working bar it sits
         # on: Plotly scores a bar hover by how near the cursor is to that bar's END, so a
         # week-wide pause only wins where its own end is nearer than the working bar's --
@@ -2064,14 +2076,19 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
                             f"<i>{note if note else 'No reason given yet'}</i><br>"
                             f"<i>{forgive_line}</i>")
                     name = "Paused (forgiven)" if forgiven else "Paused"
+                    if forgiven and not legend_shown[True]:
+                        # A data-less trace owns the forgiven swatch: taken from a real
+                        # week, it would be clear or faint depending on which row drew first.
+                        fig.add_trace(go.Bar(
+                            y=[None], x=[None], orientation="h", name=name, legendgroup=name,
+                            marker=pause_marker(True, False), hoverinfo="skip",
+                        ))
+                        legend_shown[True] = True
                     fig.add_trace(go.Bar(
                         y=[_wrap_label(r["Project tag"], 20)], base=[w["start"]],
                         x=[week_days * ms], orientation="h", name=name, legendgroup=name,
                         showlegend=not legend_shown[forgiven],
-                        marker=dict(color=TL_BASELINE, cornerradius=4,
-                                    line=dict(color=TL_SURFACE, width=2),
-                                    pattern=dict(shape="/" if forgiven else "", fgcolor=TL_INK_MUTED,
-                                                solidity=0.35, size=7)),
+                        marker=pause_marker(forgiven, ft),
                         hovertext=[text], hoverinfo="text",
                     ))
                     legend_shown[forgiven] = True
@@ -2163,7 +2180,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     # span being drawn, same reasoning as "today" below.
     if period_start is not None and clean["first_contact"].min() <= period_start <= right_edge:
         fig.add_vline(x=period_start, line=dict(color=TL_BASELINE, width=1, dash="dot"))
-        fig.add_annotation(x=period_start, y=1.02, yref="paper",
+        fig.add_annotation(x=period_start, y=1, yshift=4, yref="paper",
                            text=period_start.strftime("%d %b"), showarrow=False,
                            font=dict(color=TL_INK_MUTED, size=11), yanchor="bottom")
 
@@ -2172,7 +2189,7 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     # out past the period just to label a date the review doesn't cover.
     if clean["first_contact"].min() <= today <= right_edge:
         fig.add_vline(x=today, line=dict(color=TL_BASELINE, width=1, dash="dash"))
-        fig.add_annotation(x=today, y=1.02, yref="paper", text="today", showarrow=False,
+        fig.add_annotation(x=today, y=1, yshift=4, yref="paper", text="today", showarrow=False,
                            font=dict(color=TL_INK_MUTED, size=11), yanchor="bottom")
 
     # type="date" is required, not cosmetic: the bars carry numeric day-lengths in `x` and
@@ -2184,35 +2201,22 @@ def fig_lead_time_stages(lead_df, title="Project turnaround", pause_notes=None, 
     left_pad = pd.Timedelta(max(2, round(span * 0.02)), "D")
     fig.update_xaxes(type="date", showgrid=True, gridcolor=TL_GRID, tickformat="%d %b",
                      range=[clean["first_contact"].min() - left_pad, right_edge])
-    fig.update_yaxes(showgrid=False, tickfont=dict(size=12, color=TL_INK_SECONDARY))
-    layout = base_layout(title, width=950, height=max(260, 120 + 34 * len(clean)))
-    # This legend can carry up to ten entries (Waiting/Waiting (inherited)/Working
-    # (closed)/Working (open)/Internal project/Paused/Paused (forgiven)/Really working/Final
-    # report sent/Update sent to user), which wraps to two or three lines at this width --
-    # Plotly auto-expands margin.t to fit all of them, but the title's default position is
-    # anchored to the PLOT's top edge, not to the top of that grown margin, so it rode down
-    # into the legend's own lines instead of clearing them. Same fix fig_week_calendar uses for
-    # its title/day-header collision: pin title+subtitle to the very top of the (auto-grown)
-    # margin instead, so it stays clear of the legend whatever it wraps to.
-    layout["title"]["automargin"] = True
-    layout["title"]["yref"] = "container"
+    # The row order has to be pinned: left alone, plotly orders categories by which trace
+    # first mentions them (inherited and internal rows would jump the queue), bottom-up.
+    fig.update_yaxes(showgrid=False, tickfont=dict(size=12, color=TL_INK_SECONDARY),
+                     categoryorder="array", autorange="reversed",
+                     categoryarray=[_wrap_label(t, 20) for t in clean["Project tag"]])
+    # 34px a row, but never shorter than the legend beside it needs.
+    height = max(330, 110 + 34 * len(clean))
     fig.update_layout(
-        **layout,
+        **base_layout(title, width=950, height=height),
         # "overlay", not "stack": every bar trace here sets its own explicit `base` (an
-        # absolute date), so nothing actually needs Plotly's stacking math -- these bars are
-        # positioned, not accumulated. "stack" matters because a multi-week pause puts
-        # several bars at the *same* y-category (the same project) within one trace (the
-        # "Paused"/"Paused (forgiven)" trace), and Plotly's stack bookkeeping is built around
-        # one value per category per trace: with a repeated category it only keeps the first
-        # occurrence hoverable, silently dropping the rest -- exactly why only the first week
-        # of a multi-week pause ever showed a tooltip. "overlay" has no such per-category
-        # bookkeeping, so every week's own segment stays independently hoverable.
-        barmode="overlay", bargap=0.35, margin=dict(l=10, r=30, t=80, b=40),
-        # y=1.12, not 1.04: at 1.04 the legend's own bottom row sat close enough to the plot's
-        # top edge to read as crowding it (and the "01 Jan"/"today" labels just below, at
-        # y=1.02, made that gap feel smaller still) -- this is purely the legend-to-PLOT gap,
-        # separate from the title-to-legend gap the automargin/yref fix above already handles.
-        legend=dict(orientation="h", yanchor="bottom", y=1.12, xanchor="right", x=1),
+        # absolute date), so these bars are positioned, not accumulated, and nothing needs
+        # Plotly's stacking math. The pause weeks are meant to lie over the working bar.
+        barmode="overlay", bargap=0.35, margin=dict(l=10, r=150, t=70, b=40),
+        # tracegroupgap=0: the pause entries carry a legendgroup, which would otherwise space
+        # every entry 10px further apart and outgrow a short chart.
+        legend=dict(x=1.02, y=1, xanchor="left", yanchor="top", tracegroupgap=0),
         hovermode="closest",
     )
     return fig

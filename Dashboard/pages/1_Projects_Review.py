@@ -138,9 +138,11 @@ with st.expander("ℹ️ How these numbers are calculated"):
 - **Forgiven pauses** — each pause (below) is forgiven **week by week**, not as a single
   block: a pause spanning several weeks can have one week forgiven and another not. Every
   week carries two separate forgive checkboxes, one for *effective working time*, one for
-  *total turnaround to user*: tick either (or both) to draw that week **faded and hatched
-  in gray** and subtract its days from just that figure, without excusing the rest of the
-  project the way Internal does. They're independent on purpose — a week that shouldn't
+  *total turnaround to user*: tick either (or both) to subtract that week's days from just
+  that figure, without excusing the rest of the project the way Internal does. A forgiven
+  week is **hatched** on its gray bar: clear stripes when only working time is forgiven (the
+  user was still waiting), faint stripes when total turnaround is forgiven, with or without
+  working time. They're independent on purpose — a week that shouldn't
   count as real work might still be time the user genuinely spent waiting (forgive working
   time only), or the reverse.
 - **Update sent to user (● dot)** — logged on the **Add Data** page's Edit a project
@@ -303,7 +305,7 @@ if paused_rows:
             "Internal does. A pause spanning more than one week is forgiven **week by "
             "week** — tick a box for one week of a two-week pause without ticking it for "
             "the other. Kept in project_pause_notes.json; both show in the chart's "
-            "tooltip, and a forgiven week draws faded and hatched."
+            "tooltip, and a forgiven week is hatched on its gray bar."
             if not READONLY else pause_def
         )
         default_entry = {"note": "", "forgive_working": False, "forgive_total": False}
