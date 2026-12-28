@@ -1309,15 +1309,45 @@ def test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview():
         "constant_use: Overview is still the fallback when there is no Reuse row at all",
         const_by_id.get("SP03"), True))
 
-    # And the fix actually reaches the caption it was reported against: _reuse_coverage's
-    # "absent, constant-use" count (pages/5_Gains.py) should be 2 (SP01 and SP03), not 0 (the
-    # pre-fix read) or 3. That function lives on the page here, not in kpi_data.py, so this
-    # just checks the fixed input it reads -- developments["constant_use"] -- directly.
+    # Current contract: reuse_coverage drops a constant-use row that lists no project
+    # (SP01, SP03 are constant_use=True per const_by_id above; SP02 is constant_use=False).
+    subtitle, detail = kd.reuse_coverage(result["reuse"], result["developments"])
     results.append(check(
-        "constant_use: exactly SP01 + SP03 read True (what _reuse_coverage's absent_constant sums)",
-        sorted(i for i, c in const_by_id.items() if c), ["SP01", "SP03"]))
+        "reuse_coverage: constant-use developments with no listed projects (SP01, SP03) are excluded",
+        "of 1 drawn" in subtitle, True))
+    results.append(check(
+        "reuse_coverage: no stale 'of those' constant-use footnote remains in the detail text",
+        "of those" in detail, False))
 
     return results
+
+
+def test_reuse_coverage_retired_and_constant_use():
+    # A live, an evolved, a deprecated and three constant-use rows (projects listed, none,
+    # and only a typed count).
+    ids = ["live", "evolved", "deprecated", "const-with", "const-without", "const-typed"]
+    developments = pd.DataFrame({
+        "ID": ids,
+        "retired": [False, True, True, False, False, False],
+        "constant_use": [False, False, False, True, True, True],
+    })
+    reuse = pd.DataFrame({
+        "ID": ids,
+        "Development / tool": ids,
+        "came_from_projects": [["P1"], ["P2"], ["P3"], [], [], []],
+        "serves_project_ids": [[], [], [], ["P4"], [], []],
+        "came_from_n": [1, 1, 1, None, None, 3],
+    })
+    subtitle, detail = kd.reuse_coverage(reuse, developments)
+    live_subtitle, _ = kd.reuse_coverage(reuse.iloc[[0]], developments.iloc[[0]])
+    return [
+        check("reuse_coverage: retired rows are not counted, constant-use with projects is",
+              subtitle, "2 of 3 drawn  ·  1 not listed  ·  2 retired, not counted"),
+        check("reuse_coverage: retired rows are named in the detail text",
+              "(evolved, deprecated)" in detail, True),
+        check("reuse_coverage: nothing said about retired ones when there are none",
+              "retired" in live_subtitle, False),
+    ]
 
 
 # --- _delivered_still_in_use: a Delivered development that's ALSO still being actively used --
@@ -9310,8 +9340,89 @@ def test_retired_not_counted():
                                                          "Constant use (Project Management)")],
                              ["1", "1", "1"]))
         results.append(check("Gains page: nor in the sentence under the grid",
-                             any("/1)" in c.value and "Efficiency gains" in c.value
+                             any("Efficiency: 0 delivered, 0 in use & developing, "
+                                 "1 potential." in c.value
+                                 and "(visibility & reach): no dots." in c.value
                                  for c in at.caption), True))
+    return results
+
+
+def test_inherited_value():
+    """A development that evolved hands its market price to its successor; Deprecated doesn't."""
+    results = []
+    from streamlit.testing.v1 import AppTest
+    names = ["Evolved", "Heir", "Middle", "End", "Dropped", "After dropped", "Rich old",
+             "Rich heir", "Blank heir", "Orphan"]
+    ids = {n: f"SP{i:02d}" for i, n in enumerate(names, 1)}
+    evolved, dropped = "Evolved to other tool", "Deprecated"
+    status = {"Evolved": evolved, "Middle": evolved, "Dropped": dropped, "Rich old": evolved,
+              "Orphan": evolved}
+    grew_from = {"Heir": "Evolved", "Middle": "Evolved", "End": "Middle",
+                 "After dropped": "Dropped", "Rich heir": "Rich old", "Blank heir": "Rich old"}
+    prices = {"Evolved": 150, "Dropped": 30, "Rich old": 40, "Rich heir": 99, "Orphan": 7,
+              "Blank heir": None}
+    with _Sandbox() as sb:
+        k, es, _ = sb.imports("kpi_data", "export_snapshot", "kpi_cache")
+        _write_empty_timelog(k)
+        _write_test_gains_workbook(
+            k.GAINS_PATH, [{"ID": i, "Project": n} for n, i in ids.items()],
+            {ids[n]: ids[parent] for n, parent in grew_from.items()})
+        sheets = k.load_gains_sheets()
+        sheets["Value"] = pd.DataFrame([
+            {"ID": ids[n], "Project": n, "Audience": "Internal", "Value basis": f"basis {n}",
+             "Unit price (€)": p, "Unit": "sample"} for n, p in prices.items()])
+        # Else the live and the retired grid are both empty, and Streamlit refuses twin charts.
+        sheets["Gains"]["Faster project completion"] = "x"
+        k.save_gains_sheets(sheets)
+        k.save_goals(pd.DataFrame([_rating_row(n, Status=status.get(n, "")) for n in names]))
+        k.save_tools(pd.DataFrame([_tool_row(k, "Solo")]))
+        before = k.GAINS_PATH.read_bytes()
+
+        data = k.load_expected_gains(k.load_goals(), k.load_tools())
+        value = data["value"]
+        live = value[value["retired_as"] == ""]
+        results.append(check(
+            "inherited value: to the successor, down a chain, over a blank price, never over "
+            "its own, never from a Deprecated one",
+            sorted(zip(live["Project"], live["unit_price"], live["inherited_from"])),
+            [("Blank heir", 40.0, "Rich old"), ("End", 150.0, "Evolved"),
+             ("Heir", 150.0, "Evolved"), ("Rich heir", 99.0, "")]))
+        results.append(check("inherited value: a retired row nobody took over is named",
+                             k.value_not_listed(value), ["Dropped", "Orphan"]))
+        flags = data["developments"].set_index("Project")["Market-equivalent value"]
+        results.append(check("inherited value: the heir carries the market-equivalent flag",
+                             [n for n in names if flags[n]], ["Heir", "End", "Blank heir"]))
+        results.append(check("inherited value: nothing is written to gains.xlsx",
+                             k.GAINS_PATH.read_bytes() == before, True))
+        results.append(check("value_price: the unit reads the same with or without 'per'",
+                             [k.value_price({"unit_price": p, "Unit": u}) for p, u in
+                              ((150.0, "sample"), (150.0, "per sample"), (None, "sample"))],
+                             [("€150", "per sample")] * 2 + [("—", "")]))
+
+        at = AppTest.from_file(str(sb.dashboard / "pages" / "5_Gains.py"),
+                               default_timeout=60).run()
+
+        def rows_of(at):
+            table = next(h.proto.body for h in at.get("html") if "gv-table" in h.proto.body)
+            return re.findall(r'<th scope="row">([^<]*)', table)
+
+        current = rows_of(at)
+        results.append(check("Gains page: Current lists live developments only",
+                             sorted(current), ["Blank heir", "End", "Heir", "Rich heir"]))
+        results.append(check("Gains page: and says what it leaves out",
+                             any(c.value == "2 retired and not listed: Dropped, Orphan."
+                                 for c in at.caption), True))
+        at.segmented_control(key="gains_value_scope").set_value("Include retired").run()
+        results.append(check("Gains page: Include retired adds the retired ones",
+                             sorted(set(rows_of(at)) - set(current)),
+                             ["Dropped", "Evolved", "Orphan", "Rich old"]))
+        html = es.gains_panel()
+        section = html[html.index("<h3>Value potential</h3>"):html.index("<h3>Reuse")]
+        main, retired = section.split("<details>")
+        results.append(check("snapshot gains: same split, retired ones collapsed",
+                             (re.findall(r"<strong>([^<]*)", main) == current,
+                              sorted(re.findall(r"<strong>([^<]*)", retired))),
+                             (True, ["Dropped", "Evolved", "Orphan", "Rich old"])))
     return results
 
 
@@ -10028,6 +10139,7 @@ def main():
     all_results += test_load_expected_gains_only_a_tag_retires_a_parent()
     all_results += test_load_expected_gains_delivered_is_independent_of_retirement()
     all_results += test_load_expected_gains_constant_use_reads_reuse_sheet_not_overview()
+    all_results += test_reuse_coverage_retired_and_constant_use()
     all_results += test_delivered_still_in_use()
     all_results += test_parent_carryover()
     all_results += test_save_delivered()
@@ -10138,6 +10250,7 @@ def main():
     all_results += test_carried_project_keeps_its_history()
     all_results += test_cv_counts_a_carried_project_once()
     all_results += test_reporting_year_pages()
+    all_results += test_inherited_value()
 
     n_ok = sum(1 for r in all_results if r)
     n_total = len(all_results)

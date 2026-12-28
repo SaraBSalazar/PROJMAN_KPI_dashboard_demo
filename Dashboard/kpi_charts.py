@@ -3138,13 +3138,15 @@ def fig_reuse_both_directions(reuse, state_colors, project_lookup=None, subtitle
     id list routinely overflowed into neighbouring rows at this chart's width -- they're hover
     only now (see hover() below), same as every other chart on this page.
 
-    `serves_project_ids` is empty for EVERY row in today's workbook (nothing has been typed
-    under "User projects served" yet), so the right half renders empty -- deliberately: the
-    axis frame stays two-sided and symmetric around zero rather than collapsing to a one-sided
-    bar chart just because one side currently has nothing, so "empty, for now" reads as half a
-    picture waiting to be filled in rather than as something broken. The page-level caption
-    spells this out in words; this function only has to not break when it happens, which a
-    plain "sum to 0 on this side -> skip adding a trace for it" guard handles cleanly.
+    `serves_project_ids` can be empty on one side (no "User projects served" typed in for any
+    row). The axis stays two-sided and symmetric around zero, deliberately, rather than
+    collapsing to a one-sided bar chart because one side has nothing, so an empty side reads as
+    data still to be filled in rather than as something broken. The page-level caption spells
+    this out in words; this function only has to not break when it happens, which a plain
+    "sum to 0 on this side -> skip adding a trace for it" guard handles cleanly.
+
+    Retired developments are drawn on purpose (the chart shows how work evolved and connects);
+    kd.reuse_coverage leaves them out of the totals only, so do not filter them out here.
 
     Rows with nothing on EITHER side are dropped (same spirit as the old chart's notna()
     filter); the rest are sorted by combined involvement (both sides) descending, so the
@@ -3402,8 +3404,8 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     thing" rule as the rest of this page:
       - SHAPE = kind (circle Special Project / diamond Tool-AI-Skill) -- _LINEAGE_KIND_SYMBOLS.
       - SHAPE SUFFIX = collaboration level (kd.GAIN_COLLAB_COL, kd.GAIN_COLLAB_LEVELS) --
-        _LINEAGE_COLLAB_SYMBOL_SUFFIX layers a cross ("Collaborative") or an X ("Most
-        collaborative") through the kind shape above; blank/default draws the plain shape.
+        _LINEAGE_COLLAB_SYMBOL_SUFFIX layers a cross ("Collaborative") or an X ("Minor
+        contribution from me") through the kind shape above; blank/default draws the plain shape.
         Only a TRACKED node (its own row in this workbook) has a grade -- an untracked lineage
         parent always draws plain, same reason it gets no state fill of its own (see
         node_collab_level).
@@ -3610,12 +3612,11 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     }
     ARROW_HEAD_STANDOFF = 14    # px clear of the target marker's own radius+line (markers are
     # size=16, same clearance LABEL_XSHIFT below uses for the same reason)
-    ARROW_TAIL_STANDOFF = 120   # px clear of the SOURCE node's own label -- generous on purpose:
-    # a same-row edge (parent and child both landing at the span's midpoint, the common case for
-    # a simple one-parent one-child chain -- see this function's own docstring) would otherwise
-    # run the arrow straight through the source's own label text, which sits immediately beside
-    # it at the identical height. 120px comfortably clears a label wrapped at _wrap_label's
-    # 16-character width in this chart's 10pt font even at its longest.
+    ARROW_TAIL_STANDOFF = 120   # px clear of a label sitting to the RIGHT of its source node,
+    # where the arrow leaves: only a node in the middle of a chain. 120px clears a label wrapped
+    # at _wrap_label's 16-character width in this chart's 10pt font. A first-column node's label
+    # sits on its left, so its arrow starts at the marker -- holding it back instead left a
+    # sloped arrow looking as if it started from empty space.
     for src, dst in edges:
         relation = edge_relation.get((src, dst), LINEAGE_LED_TO)
         style = _LINEAGE_EDGE_STYLE[relation]
@@ -3624,7 +3625,8 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             xref="x", yref="y", axref="x", ayref="y",
             showarrow=True, arrowhead=style["arrowhead"], arrowsize=1.1, arrowwidth=1.8,
             arrowcolor=edge_colors[relation],
-            standoff=ARROW_HEAD_STANDOFF, startstandoff=ARROW_TAIL_STANDOFF,
+            standoff=ARROW_HEAD_STANDOFF,
+            startstandoff=ARROW_HEAD_STANDOFF if depth_memo[src] == 0 else ARROW_TAIL_STANDOFF,
         )
 
     node_groups = {"Special Project": [], "Tool / AI Skill": []}
@@ -3696,9 +3698,11 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
             hovertext=hovers, hoverinfo="text",
         ))
         for (node_id, _), x, y in zip(entries, xs, ys):
+            first = depth_memo[node_id] == 0
             fig.add_annotation(
-                x=x, y=y, xref="x", yref="y", xanchor="left", yanchor="middle",
-                xshift=LABEL_XSHIFT, showarrow=False, align="left",
+                x=x, y=y, xref="x", yref="y", xanchor="right" if first else "left",
+                yanchor="middle", xshift=-LABEL_XSHIFT if first else LABEL_XSHIFT,
+                showarrow=False, align="right" if first else "left",
                 text=_wrap_label(node_label(node_id), 16),
                 font=dict(size=10, color=TL_INK_SECONDARY),
             )
@@ -3776,7 +3780,7 @@ def fig_lineage_tree(developments, reuse, state_colors, project_lookup=None,
     tick_positions = list(range(max_depth + 1))
     tick_labels = [_depth_col_label(d) for d in tick_positions]
     fig.update_xaxes(
-        range=[-0.3, max_depth + 1.3], tickvals=tick_positions, ticktext=tick_labels,
+        range=[-0.9, max_depth + 0.9], tickvals=tick_positions, ticktext=tick_labels,
         showgrid=True, gridcolor=TL_GRID, zeroline=False,
         tickfont=dict(size=11, color=TL_INK_SECONDARY),
     )

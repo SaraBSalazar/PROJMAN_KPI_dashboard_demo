@@ -955,7 +955,7 @@ def gains_panel():
     n_in_use = int((live["state"] == "In use").sum()) + n_developing
     n_potential = int((live["state"] == "Potential").sum())
     n_gain_types = len(gain_summary)
-    n_untouched = n_gain_types - live_long.loc[live_long["active"], "Gain"].nunique()
+    n_reached = live_long.loc[live_long["state"] == "Delivered", "Gain"].nunique()
     n_built_out = int(reuse.loc[reuse["ID"].isin(live["ID"]), "came_from_n"].notna().sum())
     n_external = int(live["External users"].sum())
     n_market = int(live["Market-equivalent value"].sum())
@@ -970,7 +970,7 @@ def gains_panel():
         body.append(note(f"{n_developing} delivered Special Project(s) still being developed "
                          f"count under both Delivered and {esc(in_use_label)}."))
     body.append(tiles(
-        tile("Gains with nothing delivered yet", f"{n_untouched} of {n_gain_types}"),
+        tile("Gains with something delivered", f"{n_reached} of {n_gain_types}"),
         tile("Built out of real user projects", n_built_out),
         tile("With potential external reach", n_external),
         tile("With a market equivalent", n_market),
@@ -1001,26 +1001,39 @@ def gains_panel():
     body.append(note("Researched market prices for what an equivalent service would cost "
                      "elsewhere -- shown only to convey potentiality, never totalled."))
     if len(value):
-        def _price(row):
-            # Blank rather than an invented number when no price was researched, same as
-            # page 5's own _price() -- the basis text already sits in its own column.
-            if row["unit_price"] is None:
-                return "—"
-            unit = str(row.get("Unit", "")).strip()
-            unit = "" if unit.lower() in ("", "nan", "none") else f" / {unit}"
-            return f"€{row['unit_price']:,.0f}{unit}"
+        # The same sub-line under the state as page 5's table.
+        developing = set(developments.loc[developments["still_developing"], "ID"])
+        in_use = set(developments.loc[developments["delivered_still_in_use"], "ID"])
 
-        rows_html = "".join(
-            f"<tr><td>{esc(row['Project'])}</td><td>{esc(row['Audience'])}</td>"
-            f"<td>{esc(row['Value basis'])}</td><td class=\"num\">{esc(_price(row))}</td>"
-            f"<td>{esc(kd.GAIN_STATE_LABELS.get(row['state'], row['state']))}</td></tr>"
-            for _, row in value.iterrows()
-        )
-        body.append(
-            '<div class="tablewrap"><table><thead><tr><th>Development/tool</th>'
-            '<th>Audience</th><th>What the price is based on</th><th>Market equivalent</th>'
-            f'<th>Status</th></tr></thead><tbody>{rows_html}</tbody></table></div>'
-        )
+        def value_table(rows):
+            cells = []
+            for _, row in rows.iterrows():
+                price, unit = kd.value_price(row)
+                basis, audience = ("" if pd.isna(row[c]) else esc(row[c])
+                                   for c in ("Value basis", "Audience"))
+                origin = (f'<br><small>Price taken over from {esc(row["inherited_from"])}</small>'
+                          if row["inherited_from"] else "")
+                status = row["retired_as"] or kd.GAIN_STATE_LABELS.get(row["state"], row["state"])
+                extra = ("" if row["retired_as"]
+                         else "still developing" if row["ID"] in developing
+                         else "still in use" if row["ID"] in in_use else "")
+                sub = f"<br><small>{extra}</small>" if extra else ""
+                cells.append(
+                    f"<tr><td><strong>{esc(row['Project'])}</strong>{origin}</td>"
+                    f'<td class="num">{esc(price)}<br><small>{esc(unit)}</small></td>'
+                    f"<td>{basis}</td><td>{audience}</td>"
+                    f'<td><span class="tag">{esc(status)}</span>{sub}</td></tr>')
+            body_rows = "".join(cells) or '<tr><td colspan="5">No current rows.</td></tr>'
+            return ('<div class="tablewrap"><table><thead><tr><th>Development / tool</th>'
+                    '<th style="text-align:right">Market equivalent</th>'
+                    '<th>What the price is based on</th><th>Audience</th>'
+                    f'<th>Status</th></tr></thead><tbody>{body_rows}</tbody></table></div>')
+
+        retired_value = value["retired_as"] != ""
+        body.append(value_table(value[~retired_value]))
+        if retired_value.any():
+            body.append(f"<details><summary>🗃️ Retired ({int(retired_value.sum())})</summary>"
+                        + value_table(value[retired_value]) + "</details>")
     else:
         body.append(note("No value rows recorded yet."))
 
@@ -1040,7 +1053,8 @@ def gains_panel():
                          "user project, never another development/tool."))
     else:
         body.append(fig(lambda d: kc.fig_lineage_tree(
-            developments, reuse, state_colors(d), parent_status=data["lineage_parent_status"])))
+            developments, reuse, state_colors(d), parent_status=data["lineage_parent_status"],
+            parent_state=data["lineage_parent_state"])))
 
     # Data health: only worth a section if there's actually something to flag -- same
     # condition page 5 uses to decide whether this heading appears at all.

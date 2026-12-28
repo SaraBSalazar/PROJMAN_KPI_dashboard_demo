@@ -7,6 +7,9 @@ Projects and Tools cards, not here) all write back to gains.xlsx through kpi_gai
 The 3-state rule is never editable anywhere -- it is derived, in kpi_data.py (kd._decide_state).
 """
 
+import html
+
+import pandas as pd
 import streamlit as st
 
 import kpi_cache as kcache
@@ -19,6 +22,7 @@ from kpi_style import anchor, page_nav
 st.set_page_config(page_title="Gains & Outputs", page_icon="💡", layout="wide")
 kc.set_theme(dark=st.context.theme.type == "dark")
 ks.inject(dark=st.context.theme.type == "dark")
+TOKENS = ks.DARK if st.context.theme.type == "dark" else ks.LIGHT
 # Delivered green / In use blue / Potential grey -- a named status palette, not a sequential
 # ramp (see kd.GAIN_STATE_COLORS' own docstring comment for why). The dark triple is picked
 # independently so Delivered stays the most prominent against a dark surface too.
@@ -89,14 +93,18 @@ anchor("gains-overview")
 # "Developments" excludes anything retired (Deprecated / Evolved to other tool
 # -- developments["retired"], same signal the "Retired" section elsewhere on this
 # page already hides behind) -- a retired development isn't part of the live count any more.
-# Constant-use ones stay counted here (unlike the three discounted metrics below): a
-# constant-use development is still a real, active one, just not tied to a countable project.
-n_dev = int((~developments["retired"]).sum())
-# Same non-retired population as n_dev above, so the three ladder counts sum to it (plus
-# the delivered projects still being developed, which count twice) -- a retired development still carries a last-known state, but it's no longer "live"
-# the way n_dev isn't, so counting it here while excluding it from n_dev would leave the
-# four numbers in row 1 silently not adding up.
+# Constant-use ones stay counted here: a constant-use development is still a real, active one,
+# just not tied to a countable project.
+#
+# _live_devs is the one non-retired population for the whole page (the grid, the matrix, the
+# editors and every count below). Defined once here and used wherever the page means "live".
+# The three ladder counts below sum to n_dev (plus the delivered projects still being
+# developed, which count twice) -- a retired development still carries a last-known state, but
+# it's no longer "live", so counting it here while excluding it from n_dev would leave the four
+# numbers in row 1 silently not adding up.
 _live_devs = developments[~developments["retired"]]
+n_dev = len(_live_devs)
+n_retired = int(developments["retired"].sum())
 n_delivered = int((_live_devs["state"] == "Delivered").sum())
 n_developing = int(_live_devs["still_developing"].sum())
 n_in_use = int((_live_devs["state"] == "In use").sum()) + n_developing
@@ -104,8 +112,8 @@ n_potential = int((_live_devs["state"] == "Potential").sum())
 # "Built out of real user projects": x = how many (non-retired) developments have a typed
 # Came-from count at all, y = how many DISTINCT real user projects that actually names --
 # only the rows that list ids (not just a bare number) can contribute to y, same split
-# _reuse_coverage's own "counted but not listed" bucket already draws.
-_non_retired_ids = set(developments.loc[~developments["retired"], "ID"])
+# kd.reuse_coverage's own "not listed" bucket already draws.
+_non_retired_ids = set(_live_devs["ID"])
 _reuse_nr = reuse[reuse["ID"].isin(_non_retired_ids)]
 n_built_out = int(_reuse_nr["came_from_n"].notna().sum())
 n_built_from_projects = len({p for ids in _reuse_nr["came_from_projects"] for p in ids})
@@ -140,10 +148,10 @@ n_ada_live = n_deliverable_pop - len(_non_ada_live)
 r1 = st.columns(4)
 r1[0].metric("Developments", n_dev,
               help="All Tools & Special Projects in the gains workbook EXCEPT retired ones "
-                   "(tagged Deprecated or Evolved to other tool). Delivered + In use + "
-                   "Still potential (right) are counted over this same set; a Delivered "
-                   f"Special Project that isn't finished is in two of them ({n_developing} "
-                   "today).")
+                   f"(tagged Deprecated or Evolved to other tool) -- {n_retired} excluded. "
+                   "Delivered + In use + Still potential (right) are counted over this same "
+                   "set; a Delivered Special Project that isn't finished is in two of them "
+                   f"({n_developing} today).")
 r1[1].metric("Delivered to be used by users", n_delivered,
               help="Of the Developments count (left): handed off or finished, gains banked. "
                    "See 'How Delivered/In use/Potential are decided' below for the full rule.")
@@ -164,8 +172,8 @@ r2[0].metric("Built out of real user projects", n_built_out,
                    f"from a total of {n_built_from_projects} distinct real user projects "
                    f"those actually name (a development recording only a bare NUMBER under "
                    f"'Came from (n)', with no ids typed, counts toward the tile but not "
-                   f"toward that project total -- see the Reuse chart's own 'counted but not "
-                   f"listed' note below). Retired (Deprecated/Evolved to other tool) "
+                   f"toward that project total -- see the Reuse chart's own 'not listed' "
+                   f"note below). Retired (Deprecated/Evolved to other tool) "
                    f"developments excluded from both numbers.")
 r2[1].metric("Projects that benefited from tools", n_projects_benefited,
               help="Distinct real user projects with something recorded under 'User "
@@ -174,22 +182,15 @@ r2[1].metric("Projects that benefited from tools", n_projects_benefited,
                    "excluded.")
 r2[2].metric("Constant use (Project Management)", n_constant_use,
               help="Developments used daily / by everyone rather than tied to a countable "
-                   "project -- counted in 'Developments' above (still real, active work), "
-                   "but excluded from the three Reuse-shaped counts here, since that "
-                   "question isn't answerable for something uncountable by design.")
+                   "project. Counted in 'Developments'; one with projects recorded also "
+                   "counts in the Reuse tiles to the left.")
 
 # Gaps & potential: what's still unaccounted for, and the audience/value upside.
 r3 = st.columns(3)
 r3[0].metric("Developments with deliverables", f"{n_with_deliverable} of {n_deliverable_pop}",
-              help=f"How many have at least one gain column marked 'x' -- same shape as "
-                   f"'Audience & outputs' below ('X of N developments carry at least one "
-                   f"flag'), same question for gains instead of audience. The 'of N' is the "
-                   f"same Developments count as the tile at the very top -- but a development "
-                   f"ticked 'ADA or Project organization only' never counts toward the LEFT "
-                   f"number, even if it carries a gain tick: that's internal/ADA output, not "
-                   f"a deliverable to anyone else. So this is the one card on the page where "
-                   f"the two numbers are NOT the same population -- {n_ada_live} ADA-only "
-                   f"development(s) today, hence {n_with_deliverable} of {n_deliverable_pop}.")
+              help=f"Developments with at least one gain ticked, out of all {n_deliverable_pop}. "
+                   f"Those ticked 'ADA or Project organization only' ({n_ada_live}) never "
+                   f"count in the first number.")
 # Not "with external users" -- the workbook's x marks a development that COULD reach past the
 # institution, which is a potential, not a count of users who already exist out there (same
 # rename as kc._AUDIENCE_FLAG_LABELS applies to the audience chart's own row, so they agree).
@@ -197,7 +198,8 @@ r3[1].metric("With potential external reach", n_external,
               help="Of the Developments count (top), so retired ones are left out. A "
                    "potential, not a count of external users who exist today.")
 r3[2].metric("With a market equivalent", n_market,
-              help="Of the Developments count (top), so retired ones are left out.")
+              help="Of the Developments count (top), so retired ones are left out. One that "
+                   "took over a retired one's price counts.")
 
 with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are decided"):
     st.markdown(
@@ -248,19 +250,23 @@ with st.expander(f"ℹ️ How 'Delivered', '{IN_USE_LABEL}' and 'Potential' are 
 
 
 def _insight_caption(gains_long):
-    """Derived from the data each time, not hardcoded to today's counts -- stays true to the
-    rule ('inward-facing gains are largely banked, outward-facing ones are still ahead') even
-    as the underlying numbers shift."""
-    efficiency = gains_long[gains_long["Group"] == "Efficiency"]
-    outward = gains_long[gains_long["Group"].isin(["Innovation & visibility", "Reach & relationships"])]
-    eff_active, eff_total = int(efficiency["active"].sum()), len(efficiency)
-    out_active, out_total = int(outward["active"].sum()), len(outward)
-    eff_pct = f"{eff_active / eff_total:.0%}" if eff_total else "—"
-    out_pct = f"{out_active / out_total:.0%}" if out_total else "—"
-    return (f"Efficiency gains are {eff_pct} delivered so far ({eff_active}/{eff_total}) -- "
-            f"outward-facing gains (innovation & visibility, reach & relationships) are "
-            f"only {out_pct} delivered ({out_active}/{out_total}). The internal payoff is "
-            f"largely banked; the outward-facing one is still ahead.")
+    """How many of the matrix's dots are in each state, theme by theme (the two outward-facing
+    themes together), so the counts cover every dot. A dot is one development x one gain, not a development, and counts once
+    under its row's colour: a Delivered development that is still being developed is Delivered
+    here, unlike in the state tiles, so the three counts add up to the group's total."""
+    def split(label, groups):
+        states = gains_long.loc[gains_long["Group"].isin(groups), "state"]
+        if states.empty:
+            return f"{label}: no dots."
+        counts = ", ".join(f"{int((states == state).sum())} {name.lower()}"
+                           for state, name in kd.GAIN_STATE_LABELS.items())
+        return f"{label}: {counts}."
+
+    # Capability is also where a gain column the code doesn't know yet lands.
+    return ("Dots by state. "
+            + " ".join([split("Efficiency", ["Efficiency"]), split("Capability", ["Capability"]),
+                        split("Outward-facing (visibility & reach)",
+                              ["Innovation & visibility", "Reach & relationships"])]))
 
 
 # _audience_coverage/_reuse_coverage used to live here as page-local functions; moved into
@@ -281,13 +287,12 @@ st.subheader("What delivers what", anchor="gains-matrix")
 # record needed), so giving it a section would just be empty accounting.
 # It is still excluded from the live grid/editor above like any other retired development --
 # this only decides which retired ones ALSO get a dedicated view of their own.
-developments_shown = developments[~developments["retired"]]
 developments_hidden = developments[developments["retired"] & developments["only_deprecated"]]
-gains_long_shown = gains_long[gains_long["ID"].isin(developments_shown["ID"])]
+gains_long_shown = gains_long[gains_long["ID"].isin(_live_devs["ID"])]
 gains_long_hidden = gains_long[gains_long["ID"].isin(developments_hidden["ID"])]
 
 st.plotly_chart(
-    kc.fig_gains_matrix(gains_long_shown, developments_shown, STATE_COLORS, gain_columns, gain_groups, GROUP_COLORS),
+    kc.fig_gains_matrix(gains_long_shown, _live_devs, STATE_COLORS, gain_columns, gain_groups, GROUP_COLORS),
     width="stretch",
 )
 st.caption(_insight_caption(gains_long_shown))
@@ -307,13 +312,16 @@ with st.expander("ℹ️ How these numbers are calculated"):
         "its successor already carries the story."
     )
 
+# Lookups for the grid editors below, defined here so both the live and the retired editor
+# can use them whatever READONLY is.
+state_by_id = dict(zip(developments["ID"], developments["state"]))
+still_in_use_ids = set(developments.loc[developments["delivered_still_in_use"], "ID"])
+developing_ids = set(developments.loc[developments["still_developing"], "ID"])
+
 if not READONLY:
     # Directly under the chart it feeds, not in a settings corner: ticking a box here is the
     # same action as adding a dot up there, and the two being adjacent is what makes that
     # obvious without explaining it.
-    state_by_id = dict(zip(developments["ID"], developments["state"]))
-    still_in_use_ids = set(developments.loc[developments["delivered_still_in_use"], "ID"])
-    developing_ids = set(developments.loc[developments["still_developing"], "ID"])
     with st.expander("✏️ Edit what delivers what"):
         st.caption("Tick a box and that development claims that gain. **State** is derived "
                    "from live Special Projects / Tools status and can't be set here -- mark a "
@@ -325,7 +333,7 @@ if not READONLY:
                      "OneDrive). Close it and refresh.")
         else:
             kge.render_gain_toggles(gains_sheets, gain_columns, state_by_id, still_in_use_ids,
-                                     row_ids=set(developments_shown["ID"]),
+                                     row_ids=set(_live_devs["ID"]),
                                      developing_ids=developing_ids)
             st.divider()
             st.markdown("**Add a development**")
@@ -381,18 +389,19 @@ with st.expander("ℹ️ How these numbers are calculated"):
 
 if not READONLY:
     with st.expander("✏️ Edit audience & outputs"):
-        st.caption("Tick a box to flag that audience, including **ADA or Project "
-                   "organization only** (its own independent tick, pinned first in the chart "
-                   "below) -- **Output level** is a separate dropdown, untouched by it. "
-                   "Retired developments are edited in their own section below, same "
-                   "split as the gains grid above.")
+        st.caption("Tick a box to flag that audience. **ADA or Project organization only** "
+                   "is its own tick; **Output level** is a separate dropdown. A development "
+                   "that took over a retired one's price counts as Market-equivalent value "
+                   "even if unticked."
+                   + (" Deprecated ones are edited in their own section below."
+                      if len(developments_hidden) else ""))
         try:
             audience_sheets = kcache.load_gains_sheets()
         except (FileNotFoundError, PermissionError):
             st.error("Couldn't open gains.xlsx to edit — it's open in Excel (or locked by "
                      "OneDrive). Close it and refresh.")
         else:
-            kge.render_audience_editor(audience_sheets, row_ids=set(developments_shown["ID"]))
+            kge.render_audience_editor(audience_sheets, row_ids=set(_live_devs["ID"]))
 
     if len(developments_hidden):
         with st.expander(
@@ -420,48 +429,79 @@ st.caption(
     "for. They are not income, and nothing below is ever totalled."
 )
 if len(value):
-    display = value.copy()
-
-    def _price(row):
-        """Blank rather than an invented number when no price was researched -- the basis
-        text already sits in its own column, so repeating it here would just read as a
-        price that isn't one."""
-        if row["unit_price"] is None:
-            return "—"
-        unit = str(row.get("Unit", "")).strip()
-        unit = "" if unit.lower() in ("", "nan", "none") else f" / {unit}"
-        return f"€{row['unit_price']:,.0f}{unit}"
-
-    display["Price"] = [_price(row) for _, row in display.iterrows()]
-    # The live Delivered/In use/Potential wording, not the raw internal state string -- "In
-    # use" alone is the one state whose label spells out more than its key does (see
-    # kd.GAIN_STATE_LABELS), and this table should read the same as every chart above it.
-    # " · still in use" is appended as plain text, same as render_gain_toggles' State column --
-    # see kd._delivered_still_in_use's own docstring for why this is additive, not a 4th state.
+    value_retired = value["retired_as"] != ""
+    value_scope = st.segmented_control(
+        "Show", ["Current", "Include retired"], default="Current", required=True,
+        key="gains_value_scope", disabled=not value_retired.any(),
+        help="When a development evolves into another one, the new one takes over its price, "
+             "unless it already has its own. That needs the old one tagged Evolved to other "
+             "tool, and picked under Grew out of on the new one's card. Greyed out while no "
+             "development in this table is retired.")
+    value_shown = value if value_scope == "Include retired" else value[~value_retired]
     still_in_use_by_id = dict(
         zip(developments["ID"], developments["delivered_still_in_use"]))
     developing_by_id = dict(zip(developments["ID"], developments["still_developing"]))
-    display["Status"] = [
-        kd.GAIN_STATE_LABELS.get(st_, st_)
-        + (" · still developing" if developing_by_id.get(i)
-           else " · still in use" if still_in_use_by_id.get(i) else "")
-        for st_, i in zip(display["state"], display["ID"])
-    ]
-    st.dataframe(
-        display[["Project", "Audience", "Value basis", "Price", "Status"]],
-        hide_index=True, width="stretch",
-        # Explicit height = header + every row, so a 4-row table never renders inside its own
-        # scrollbox (Streamlit's default caps the body at ~10 rows and scrolls past that --
-        # fine for a long table, needless chrome for this one).
-        height=38 * (len(display) + 1) + 3,
-        column_config={
-            "Project": st.column_config.TextColumn("Development / tool", width="medium"),
-            "Audience": st.column_config.TextColumn("Audience", width="small"),
-            "Value basis": st.column_config.TextColumn("What the price is based on", width="large"),
-            "Price": st.column_config.TextColumn("Market equivalent", width="small"),
-            "Status": st.column_config.TextColumn("Status", width="small"),
-        },
-    )
+
+    def _value_row(row):
+        """One table row. A retired one shows its tag instead of the state it last had."""
+        note = f"Price taken over from {row['inherited_from']}" if row["inherited_from"] else ""
+        if row["retired_as"]:
+            color, status, extra = TOKENS["ink3"], row["retired_as"], ""
+        else:
+            color = STATE_COLORS[row["state"]]
+            # Same wording as every chart above. "still in use" / "still developing" adds to
+            # the state, it isn't a 4th one (see kd._delivered_still_in_use).
+            status = kd.GAIN_STATE_LABELS.get(row["state"], row["state"])
+            extra = ("still developing" if developing_by_id.get(row["ID"])
+                     else "still in use" if still_in_use_by_id.get(row["ID"]) else "")
+        price, unit = kd.value_price(row)
+        text = lambda v: "" if pd.isna(v) else html.escape(str(v))
+        sub = lambda v: f'<div class="gv-sub">{html.escape(v)}</div>' if v else ""
+        return (f'<tr{" class=gv-retired" if row["retired_as"] else ""}>'
+                f'<th scope="row">{text(row["Project"])}{sub(note)}</th>'
+                f'<td class="gv-price">{price}{sub(unit)}</td>'
+                f'<td>{text(row["Value basis"])}</td><td>{text(row["Audience"])}</td>'
+                f'<td><span class="gv-pill"><span class="gv-dot" style="background:{color}">'
+                f'</span>{html.escape(status)}</span>{sub(extra)}</td></tr>')
+
+    # Plain HTML because st.dataframe can't wrap a cell: the basis text was cut short.
+    st.html(f"""<style>
+.gv-wrap {{ overflow-x: auto; border: 1px solid {TOKENS['line']}; border-radius: 12px; }}
+.gv-table {{ width: 100%; border-collapse: collapse; font-size: 0.92rem; }}
+.gv-table th, .gv-table td {{ padding: 0.7rem 0.8rem; text-align: left; vertical-align: top; }}
+.gv-table thead th {{
+  background: {TOKENS['card']}; color: {TOKENS['ink2']}; font-size: 0.72rem; font-weight: 600;
+  text-transform: uppercase; letter-spacing: 0.06em; vertical-align: bottom;
+}}
+.gv-table tbody tr {{ border-top: 1px solid {TOKENS['line']}; }}
+.gv-table tbody th {{ font-weight: 600; min-width: 9rem; }}
+.gv-table td:nth-child(3) {{ min-width: 11rem; }}
+.gv-table td:nth-child(4) {{ min-width: 9.8rem; }}
+.gv-table .gv-price {{
+  font-family: "IBM Plex Mono", ui-monospace, monospace; font-weight: 600; font-size: 1.05rem;
+  text-align: right; white-space: nowrap;
+}}
+.gv-table thead th.gv-num {{ text-align: right; }}
+.gv-sub {{
+  font-family: "IBM Plex Sans", sans-serif; font-size: 0.78rem; font-weight: 400;
+  color: {TOKENS['ink2']}; margin-top: 0.1rem;
+}}
+.gv-pill {{
+  display: inline-flex; align-items: center; gap: 0.4rem; white-space: nowrap;
+  border: 1px solid {TOKENS['line']}; border-radius: 999px; padding: 0.08rem 0.65rem;
+  font-size: 0.8rem; font-weight: 600;
+}}
+.gv-dot {{ width: 0.55rem; height: 0.55rem; border-radius: 50%; }}
+.gv-retired th, .gv-retired .gv-price {{ color: {TOKENS['ink2']}; font-weight: 400; }}
+</style><div class="gv-wrap"><table class="gv-table"><thead><tr>
+<th scope="col">Development / tool</th><th scope="col" class="gv-num">Market equivalent</th>
+<th scope="col">What the price is based on</th><th scope="col">Audience</th>
+<th scope="col">Status</th></tr></thead>
+<tbody>{"".join(_value_row(r) for _, r in value_shown.iterrows())
+         or '<tr><td colspan="5">No current rows.</td></tr>'}</tbody></table></div>""")
+    value_hidden = kd.value_not_listed(value)
+    if value_hidden and value_scope == "Current":
+        st.caption(f"{len(value_hidden)} retired and not listed: {', '.join(value_hidden)}.")
 else:
     st.caption("No value rows recorded yet.")
 
@@ -469,7 +509,8 @@ if not READONLY:
     with st.expander("✏️ Edit value potential"):
         st.caption("A development can only be picked from the list -- the row is stored "
                    "against its id, so a free-typed name would have nothing to attach to. "
-                   "Leave the price blank when none was researched; the basis text still shows.")
+                   "Leave the price blank when none was researched. A successor with no price "
+                   "of its own shows the retired development's row instead; edit it there.")
         try:
             value_sheets = kcache.load_gains_sheets()
         except (FileNotFoundError, PermissionError):
@@ -506,26 +547,6 @@ link_cols[0].page_link("pages/3_Tools.py", icon="🛠️",
                         label="Edit a tool's Status / Delivered to / lineage")
 link_cols[1].page_link("pages/2_Special_Projects.py", icon="🎯",
                         label="Edit a Special Project's Status / Delivered to / lineage")
-with st.expander("ℹ️ How to read this tree"):
-    st.markdown(
-        "- **Only** development → development edges: a Special Project or tool literally "
-        "spawning another, e.g. an AI skill later rebuilt as a full Special Project. No "
-        "user-project id is ever drawn here — those are the Reuse chart above.\n"
-        "- **Shape** is Special Project / Tool / AI Skill. **Fill** is the same "
-        f"Delivered / {IN_USE_LABEL} / Potential colour as every chart on this page.\n"
-        "- A **hollow** node has no state to show — either deprecated (the usual, healthy "
-        "end for a parent its child took over; the Tools/Special Projects page holds the "
-        "reason) or simply not tracked in the gains workbook. Hover it to see which — a node "
-        "can ALSO say it was **delivered** to someone outside this workflow, independently of "
-        "(and even alongside) being deprecated: the two are separate facts, see **Delivered "
-        "to** on the link above.\n"
-        "- The **arrow** runs from the older one to the one that grew out of it. A violet "
-        "arrow means it was **replaced by** it (the older one is tagged **Deprecated** or "
-        "**Evolved to other tool** — Request Triage Tool → Template Library); a sienna one "
-        "means it **led to** it and carries on (QC Dashboard → Dataset "
-        "Browser). Record only what a development grew out of, on its own card under "
-        "**🔗 Reuse & lineage** (links above)."
-    )
 n_evolved = int(reuse["came_from_developments"].map(len).sum())
 if not n_evolved:
     st.info("No development has grown out of another yet -- every **Came from** entry on the "
@@ -539,6 +560,26 @@ else:
                             parent_state=data["lineage_parent_state"]),
         width="stretch",
     )
+    with st.expander("ℹ️ How to read this tree"):
+        st.markdown(
+            "- **Only** development → development edges: a Special Project or tool literally "
+            "spawning another, e.g. an AI skill later rebuilt as a full Special Project. No "
+            "user-project id is ever drawn here — those are the Reuse chart above.\n"
+            "- **Shape** is Special Project / Tool / AI Skill. **Fill** is the same "
+            f"Delivered / {IN_USE_LABEL} / Potential colour as every chart on this page.\n"
+            "- A **hollow** node has no state to show — either deprecated (the usual, healthy "
+            "end for a parent its child took over; the Tools/Special Projects page holds the "
+            "reason) or simply not tracked in the gains workbook. Hover it to see which — a node "
+            "can ALSO say it was **delivered** to someone outside this workflow, independently of "
+            "(and even alongside) being deprecated: the two are separate facts, see **Delivered "
+            "to** on the link above.\n"
+            "- The **arrow** runs from the older one to the one that grew out of it. A violet "
+            "arrow means it was **replaced by** it (the older one is tagged **Deprecated** or "
+            "**Evolved to other tool** — Request Triage Tool → Template Library); a sienna one "
+            "means it **led to** it and carries on (QC Dashboard → Dataset "
+            "Browser). Record only what a development grew out of, on its own card under "
+            "**🔗 Reuse & lineage** (links above)."
+        )
     st.caption("A development can be expected to spawn more than one tool -- each new one "
                "joins this chart on its own the moment its card names that parent under "
                "**Grew out of**.")

@@ -3034,6 +3034,77 @@ def _delivered_still_in_use(state, served_ids, constant_use):
     return state == "Delivered" and (bool(served_ids) or bool(constant_use))
 
 
+def _inherit_value(value, overview, reuse):
+    """The Value rows plus one for every price a live development takes over from a retired one
+    that evolved into it, with two columns added: "retired_as" (the row's own retirement tag, ""
+    when live) and "inherited_from" (the retired development's name, "" for a typed row).
+
+    Derived on every load, never written: tagging the old one "Evolved to other tool" and
+    naming it under the new one's "Grew out of" is all it takes. A development with a price of
+    its own keeps it; one whose own row has no price shows the inherited row instead. A chain
+    of evolutions is followed to the first development that is live or has a price. Deprecated
+    passes nothing on."""
+    names = dict(zip(overview["ID"], overview["Project"]))
+    id_by_name = {str(name): dev_id for dev_id, name in names.items()}
+    tags = {
+        dev_id: "" if not retired else "Deprecated" if deprecated else "Evolved to other tool"
+        for dev_id, retired, deprecated in
+        zip(overview["ID"], overview["retired"], overview["only_deprecated"])
+    }
+    value = value.assign(retired_as=value["ID"].map(tags), inherited_from="")
+    has_price = value["unit_price"].notna()
+    priced, listed = set(value.loc[has_price, "ID"]), set(value["ID"])
+    lineage = {"developments": overview, "reuse": reuse}
+
+    inherited = []
+    for row in value[value["retired_as"] != ""].to_dict("records"):
+        # A row with no price has only its text to offer, so any row of the heir's own wins.
+        keeps_own = priced if row["ID"] in priced else listed
+        queue, seen = [row["ID"]], {row["ID"]}
+        while queue:
+            current = queue.pop(0)
+            if tags[current] != "Evolved to other tool":
+                continue
+            for name in evolved_successors(lineage, names[current]):
+                heir = id_by_name.get(name)
+                if heir is None or heir in seen or heir in keeps_own:
+                    continue
+                seen.add(heir)
+                if tags[heir]:
+                    queue.append(heir)
+                else:
+                    inherited.append({**row, "ID": heir, "Project": names[heir],
+                                      "retired_as": "", "inherited_from": row["Project"]})
+    if not inherited:
+        return value
+    now_priced = {row["ID"] for row in inherited if row["unit_price"] is not None}
+    value = pd.DataFrame(value.to_dict("records") + inherited, columns=value.columns)
+    # Rebuilding turns a blank price back into NaN; callers check "is None".
+    value["unit_price"] = pd.array(
+        [None if pd.isna(p) else p for p in value["unit_price"]], dtype=object)
+    superseded = value["ID"].isin(now_priced) & value["unit_price"].isna()
+    return value[~superseded].reset_index(drop=True)
+
+
+def value_price(row):
+    """-> ("€150", "per sample") for a Value row, or ("—", "") when no price was researched.
+    The unit is typed either as "sample" or "per sample"; both read the same."""
+    if row["unit_price"] is None:
+        return "—", ""
+    unit = str(row.get("Unit", "")).strip()
+    if unit.lower() in ("", "nan", "none"):
+        unit = ""
+    elif not unit.lower().startswith("per "):
+        unit = f"per {unit}"
+    return f"€{row['unit_price']:,.0f}", unit
+
+
+def value_not_listed(value):
+    """Names of the retired developments whose Value row no live development took over."""
+    retired = value.loc[value["retired_as"] != "", "Project"]
+    return [n for n in dict.fromkeys(retired) if n not in set(value["inherited_from"])]
+
+
 def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     """Read gains.xlsx -- the catalogue of Special Projects' and Tools' expected (or
     already-delivered) gains -- and fold it together with
@@ -3099,7 +3170,9 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
         those: came_from_projects (_USER_PROJECT_ID_RE matches only), came_from_developments (this
         workbook's own ids, or a bare name, for anything in "Came from" that is NOT a user
         project -- lineage, not reuse).
-      - "value": the Value sheet, unit_price numeric-or-None, joined to active/state.
+      - "value": the Value sheet, unit_price numeric-or-None, joined to active/state, plus the
+        rows a live development inherits from a retired one (see _inherit_value for these and
+        for the retired_as / inherited_from columns).
       - "notes": the Notes sheet's free-text lines as a list of strings (title row dropped).
       - "unmatched_tools": tools_df names with no row in this workbook at all (by name, alias
         included) that are ALSO not retired by their own tag ("Deprecated" or "Evolved to
@@ -3538,6 +3611,11 @@ def load_expected_gains(goals_df=None, tools_df=None, project_lookup=None):
     value["unit_price"] = pd.array(
         [float(p) if pd.notna(p) else None for p in unit_price], dtype=object
     )
+    value = _inherit_value(value, overview, reuse)
+    # Whoever takes over a price takes over the flag, so the tile and the audience chart agree
+    # with the Value table. Only in memory: the audience editor reads the sheet itself.
+    heirs = value.loc[value["inherited_from"] != "", "ID"]
+    overview.loc[overview["ID"].isin(heirs), "Market-equivalent value"] = True
     value["active"] = value["ID"].map(active_by_id)
     value["state"] = value["ID"].map(state_by_id)
 
@@ -3696,24 +3774,30 @@ def audience_coverage(developments):
 def reuse_coverage(reuse, developments):
     """(subtitle, detail) for the reuse butterfly, same split as audience_coverage.
 
-    The population counted here is `developments` MINUS anything retired (Deprecated/
-    Evolved to other tool -- developments["retired"]) and MINUS constant-use
-    rows (developments["constant_use"]): a retired development has nothing further to
-    reuse/be reused, and a constant-use one benefits everyone by design rather than a
-    countable set of projects, so neither belongs in a "how much of our countable work is
-    covered" denominator. This is scoped to THIS function's own numbers only -- it does not
-    touch `state`/`active`, fig_reuse_both_directions' drawn bars (still plotted from the
-    full, unfiltered `reuse`), or the "Built out of real user projects" tile at the top of
-    the page (n_built_out there is intentionally left as-is, counting every typed
-    `came_from_n`, retired or constant-use included).
+    The population counted here is every live development (not developments["retired"]),
+    except that a constant-use one (developments["constant_use"]) counts only if it records a
+    project: listed on either side, or as a typed "Came from (n)", as the tile counts it. One
+    that benefits everyone and records none stays out of both numbers. A retired development
+    (Deprecated / Evolved to other tool) is never counted, but the chart still draws its bar,
+    so the subtitle and detail text say so. None of this touches `state`/`active`, the drawn
+    bars (plotted from the full, unfiltered `reuse`), or the "Built out of real user projects"
+    tile at the top of the page, which counts live developments with a typed `came_from_n`,
+    constant-use included.
 
     fig_reuse_both_directions drops any row that is empty on both sides (an all-zero row is
     noise), so the chart draws a subset while looking like it draws everything. The
-    subtitle's numbers add up to this discounted development count, not the raw one."""
-    countable = developments[~(developments["retired"] | developments["constant_use"])]
+    subtitle's numbers add up to this development count, not the raw one."""
+    listed = (reuse["came_from_projects"].map(len) + reuse["serves_project_ids"].map(len)) > 0
+    recorded_ids = set(reuse.loc[listed | reuse["came_from_n"].notna(), "ID"])
+    countable = developments[~developments["retired"]
+                             & (~developments["constant_use"]
+                                | developments["ID"].isin(recorded_ids))]
     countable_ids = set(countable["ID"])
     n_total = len(countable)
     reuse_c = reuse[reuse["ID"].isin(countable_ids)]
+    retired_ids = set(developments.loc[developments["retired"], "ID"])
+    retired_drawn = reuse[listed & reuse["ID"].isin(retired_ids)]
+    n_retired_drawn = len(retired_drawn)
     left_n = reuse_c["came_from_projects"].map(len)
     right_n = reuse_c["serves_project_ids"].map(len)
     n_built = int((left_n > 0).sum())
@@ -3728,11 +3812,13 @@ def reuse_coverage(reuse, developments):
     # together) has nothing recorded just as much as one with a row of empty cells.
     absent = countable[~countable["ID"].isin(drawn_ids | counted_ids)]
 
-    bits = [f"{n_drawn} of {n_total} developments drawn"]
+    bits = [f"{n_drawn} of {n_total} drawn"]
     if len(counted_ids):
-        bits.append(f"{len(counted_ids)} counted but not listed")
+        bits.append(f"{len(counted_ids)} not listed")
     if len(absent):
         bits.append(f"{len(absent)} nothing recorded")
+    if n_retired_drawn:
+        bits.append(f"{n_retired_drawn} retired, not counted")
     subtitle = "  ·  ".join(bits)
 
     benefits_txt = (f"**{n_benefits}** have a project benefiting from them"
@@ -3745,10 +3831,8 @@ def reuse_coverage(reuse, developments):
         f"- **{n_drawn} of the {n_total} developments** are drawn: **{n_built}** built out "
         f"of real user projects, {benefits_txt}"
         + (f", **{n_both}** both" if n_both else "") + ".",
-        "- Retired developments (Deprecated / Evolved to other tool) and "
-        "constant-use ones are left out of this count entirely. The Constant use tile above "
-        "counts the constant-use ones; Deprecated ones, if any, are in the Retired section, and "
-        "an evolved one's successor carries its story.",
+        "- Retired developments (Deprecated / Evolved to other tool) are left out of this "
+        "count. A constant-use one is counted only if it records a project.",
     ]
     if len(counted_ids):
         n = len(counted_ids)
@@ -3763,7 +3847,13 @@ def reuse_coverage(reuse, developments):
     if len(absent):
         detail.append(f"- Nothing at all is recorded in either direction for the remaining "
                       f"**{len(absent)}**.")
-    if not int(right_n.sum()):
+    if n_retired_drawn:
+        detail.append(
+            f"- **{n_retired_drawn}** retired {_vb(n_retired_drawn, 'development is', 'developments are')} "
+            f"also drawn, to show how the work evolved, but not counted "
+            f"({', '.join(retired_drawn['Development / tool'])}).")
+    # Off the whole sheet, not reuse_c: this sentence describes the bars, retired ones included.
+    if not reuse["serves_project_ids"].map(len).sum():
         detail.append("- The right-hand *benefits* side is empty because nothing is listed "
                       "under **User projects served** on the Reuse sheet yet -- not broken, "
                       "just unfilled. The axis stays two-sided so that reads as half a "
