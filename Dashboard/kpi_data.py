@@ -315,6 +315,10 @@ def load_timelog(dark=False):
     without reshuffling the file. `dark` picks the light/dark variant of the category
     palette (TL_PALETTE / TL_PALETTE_DARK)."""
     raw_df = pd.read_csv(TIMELOG_PATH, sep=";", encoding="utf-8-sig")
+    # Stray all-empty columns (a trailing separator from Excel) would be written back by every
+    # save. One holding data is kept.
+    raw_df = raw_df.drop(columns=[c for c in raw_df.columns
+                                  if c.startswith("Unnamed:") and raw_df[c].isna().all()])
     df = raw_df.rename(columns={"Weekly entry name (chart)": "Project"}).copy()
 
     df["Hrs"] = pd.to_numeric(df["Hrs"], errors="coerce").fillna(0)
@@ -733,14 +737,28 @@ def load_projects(xlsx_path, sheet_name):
         if col in projects.columns:
             projects[col] = parse_tracker_date(projects[col])
 
-    bad_close = projects["Closing Day"] < projects["Register Project"]
-    projects.loc[bad_close, "Closing Day"] = pd.NaT
+    # A sheet without the column has nothing closed: every view reads it unguarded.
+    if "Closing Day" not in projects.columns:
+        projects["Closing Day"] = pd.Series(pd.NaT, index=projects.index, dtype="datetime64[ns]")
+
+    if "Register Project" in projects.columns:
+        bad_close = projects["Closing Day"] < projects["Register Project"]
+        projects.loc[bad_close, "Closing Day"] = pd.NaT
 
     projects = _fill_blank_formula_cells(
         xlsx_path, sheet_name, projects, ["Hours in Timesheet", "Number of Meetings", "Number of Reports"],
     )
     # Filtered last: _fill_blank_formula_cells finds each cell from the index.
     return projects.loc[is_project]
+
+
+def project_descriptions(projects):
+    """Short Description by Project tag, a repeated tag keeping its first row; None for a
+    sheet without that column."""
+    if "Short Description" not in projects.columns:
+        return None
+    tagged = projects[projects["Project tag"] != ""].drop_duplicates("Project tag")
+    return tagged.set_index("Project tag")["Short Description"]
 
 
 def load_meetings(xlsx_path, meetings_sheet):
@@ -971,20 +989,33 @@ def split_hm(hours):
     return divmod(total_minutes, 60)
 
 
+def incomplete_new_rows(orig_index, edited):
+    """Labels in `edited` of new rows (see apply_week_edits) with something typed but no
+    Project, Category or Major task yet. An untouched blank row isn't one."""
+    needed = ("Weekly entry name (chart)", "Category", "Major task name (chart)")
+    typed = needed + ("Tool/AI name", "Special project name", "Notes")
+    return [
+        i for i, r in edited.iterrows()
+        if i >= len(orig_index)
+        and not all(_key_text(r.get(col)) for col in needed)
+        and (any(_key_text(r.get(col)) for col in typed) or any(_row_hours(r)))
+    ]
+
+
 def apply_week_edits(raw_df, orig_index, edited, week_start):
     """Merge a data_editor result for one week back into the raw time-log frame.
 
     The editor is fed the week's rows with a 0..n-1 index (orig_index[i] is the raw_df
-    label behind editor position i); st.data_editor(num_rows="dynamic") keeps those labels
-    on surviving rows, drops the labels of deleted rows, and gives added rows labels >= n.
-    So: surviving labels < n overwrite their raw row (Hours (exact) recomputed), labels
-    missing from `edited` delete their raw row, and labels >= n append brand-new entries
-    with Month/Year/Week filled in from `week_start` -- except a new row with Project
-    filled in but Category or Major task still blank, which is held back rather than
-    written half-filled (every chart that colors by category assumes neither is ever
-    blank). Returns (updated raw frame, project names held back for that reason) --
-    caller is responsible for writing the frame to disk and telling the user about any
-    held-back rows."""
+    label behind editor position i). The page's editor is num_rows="fixed" with blank rows at
+    the bottom, and drops the rows selected for removal before calling this: surviving rows
+    keep their labels, deleted ones are missing, and new ones have labels >= n. So: surviving
+    labels < n overwrite their raw row (Hours (exact) recomputed), labels missing from
+    `edited` delete their raw row, and labels >= n append brand-new entries with
+    Month/Year/Week filled in from `week_start` -- except the incomplete_new_rows, which are
+    held back rather than written half-filled (every chart that colors by category assumes
+    neither is ever blank). A row whose project changes has `Entry` (the file's second project
+    column) set to match. Returns the updated raw frame -- caller is responsible for writing it
+    to disk and keeping the held-back rows on screen."""
     n_orig = len(orig_index)
     updated_raw = raw_df.copy()
 
@@ -997,6 +1028,10 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
             updated_raw.loc[idx, "Hrs"] = hrs
             updated_raw.loc[idx, "Min"] = mins
             updated_raw.loc[idx, "Hours (exact)"] = hrs + mins / 60
+            # Only on a changed project, so saving a week doesn't rewrite old mismatches.
+            project = _key_text(edited.loc[i, "Weekly entry name (chart)"])
+            if "Entry" in updated_raw.columns and project != _key_text(raw_df.loc[idx, "Weekly entry name (chart)"]):
+                updated_raw.loc[idx, "Entry"] = project
         else:
             to_delete.append(idx)
     if to_delete:
@@ -1004,17 +1039,10 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
 
     new_rows = edited.loc[[i for i in edited.index if i >= n_orig]]
     rows_to_add = []
-    skipped_incomplete = []
-    for _, r in new_rows.iterrows():
+    held = set(incomplete_new_rows(orig_index, edited))
+    for i, r in new_rows.iterrows():
         project = str(r.get("Weekly entry name (chart)", "") or "").strip()
-        if not project:
-            continue
-        # Category and Major task are otherwise never blank in this file -- every chart that
-        # colors by category assumes each row has one. A row with just the Project cell typed
-        # in (the rest left at the blank row's defaults) isn't a usable entry yet, so it's held
-        # back rather than silently written half-filled; the caller can tell the user why.
-        if not str(r.get("Category", "") or "").strip() or not str(r.get("Major task name (chart)", "") or "").strip():
-            skipped_incomplete.append(project)
+        if i in held or not project:
             continue
         hrs, mins = _row_hours(r)
         rows_to_add.append(new_timelog_row(
@@ -1026,7 +1054,7 @@ def apply_week_edits(raw_df, orig_index, edited, week_start):
         ))
     if rows_to_add:
         updated_raw = pd.concat([updated_raw, pd.DataFrame(rows_to_add)], ignore_index=True)
-    return updated_raw, skipped_incomplete
+    return updated_raw
 
 
 # --- Tag cells in the week editor ---------------------------------------------------------
@@ -1180,12 +1208,14 @@ def weeks_in_period(df, period):
     return list(pairs.itertuples(index=False, name=None))
 
 
-def selectable_weeks(df, period, today, lookahead=2):
+def selectable_weeks(df, period, today, lookahead=2, keep=()):
     """Weeks with logged entries, plus the current week and a short lookahead window --
     so upcoming weeks are always choosable for pre-filling, even before any hours are
     logged for them. Past/closed periods just get their existing weeks (today won't fall
-    inside them, so the lookahead loop below is a no-op there)."""
+    inside them, so the lookahead loop below is a no-op there). `keep` adds weeks of this
+    period that must stay choosable with nothing logged (a row still held by the editor)."""
     starts = {s for s, _ in weeks_in_period(df, period)}
+    starts |= {s for s in keep if period["start"] <= s < period["end"]}
     this_monday = today - pd.Timedelta(today.dayofweek, "D")
     for i in range(lookahead + 1):
         candidate = this_monday + pd.Timedelta(7 * i, "D")
@@ -5112,6 +5142,20 @@ def effective_workload_start(projects):
         inherited = (projects["Project Trigger"] == "Inherited Project") & projects["Begining"].notna()
         start = start.where(~inherited, projects["Begining"])
     return start
+
+
+def workload_dates(projects):
+    """(start, end) of the time each project counts as current work -- the Year tab's workload
+    line and the Month tab's active list. Start is effective_workload_start, blank for a
+    Consulting row so it never counts. End is Final Report Sent whenever it is dated, even
+    after Closing Day; with no report, Closing Day."""
+    start = effective_workload_start(projects)
+    if "Project Trigger" in projects.columns:
+        start = start.where(projects["Project Trigger"] != "Consulting")
+    end = projects["Final Report Sent"]
+    if "Closing Day" in projects.columns:
+        end = end.fillna(projects["Closing Day"])
+    return start, end
 
 
 def effective_closing_date(projects):

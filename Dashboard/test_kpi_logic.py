@@ -704,7 +704,7 @@ def test_apply_week_edits():
     # position 1 (ProjB, label 20) is missing -> deleted; positions 3/4 (>= n_orig=3) are new
 
     week_start = pd.Timestamp("2026-01-05")
-    updated, skipped = kd.apply_week_edits(raw_df, orig_index, edited, week_start)
+    updated = kd.apply_week_edits(raw_df, orig_index, edited, week_start)
     # A new row got appended, and apply_week_edits concats with ignore_index=True, so the
     # whole frame's index is fresh afterwards -- look rows up by content, not by old label.
     by_name = {n: r for n, r in updated.set_index("Weekly entry name (chart)").iterrows()}
@@ -730,9 +730,28 @@ def test_apply_week_edits():
     results.append(check("apply_week_edits: incomplete new row not written",
                           "ProjE" in set(updated["Weekly entry name (chart)"]), False))
     results.append(check("apply_week_edits: incomplete new row reported back",
-                          skipped, ["ProjE"]))
+                          list(edited.loc[kd.incomplete_new_rows(orig_index, edited),
+                                          "Weekly entry name (chart)"]), ["ProjE"]))
     results.append(check("apply_week_edits: final row count (2 survivors + 1 new)",
                           len(updated), 3))
+
+    # Entry is the file's second project column. It follows a changed project; a row whose
+    # project is unchanged keeps whatever it held, mismatched or not.
+    log = raw_df.assign(Entry=["ProjA", "StaleB", "StaleC"])
+    grid = log.drop(columns=["Entry", "Hours (exact)"]).reset_index(drop=True)
+    grid.loc[[0, 2], "Weekly entry name (chart)"] = ["ProjX", "ProjC"]
+    grid.loc[1, "Notes"] = "edited"
+    after = kd.apply_week_edits(log, orig_index, grid, week_start)
+    results += [
+        check("apply_week_edits: changed project sets Entry and the chart name",
+              (after.loc[10, "Entry"], after.loc[10, "Weekly entry name (chart)"]),
+              ("ProjX", "ProjX")),
+        check("apply_week_edits: unchanged project leaves a mismatched Entry alone",
+              list(after.loc[[20, 30], "Entry"]), ["StaleB", "StaleC"]),
+        check("apply_week_edits: no Entry column is added to a log without one",
+              "Entry" in kd.apply_week_edits(raw_df, orig_index, edited.loc[[0, 2]], week_start),
+              False),
+    ]
 
     return results
 
@@ -1232,6 +1251,10 @@ def test_default_week():
     results.append(check("default_week: a closed year opens on its last logged week",
                           kd.default_week(past, pd.Timestamp("2027-06-01")),
                           pd.Timestamp("2025-03-10")))
+    kept = [pd.Timestamp("2025-01-06"), pd.Timestamp("2027-08-02")]
+    weeks = kd.selectable_weeks(log, period, pd.Timestamp("2027-02-01"), keep=kept)
+    results.append(check("selectable_weeks: keeps an empty week of this period, not another's",
+                          [s for s, _ in weeks if s in kept], kept[1:]))
     results.append(check("default_week: no weeks, no default",
                           kd.default_week([], pd.Timestamp("2027-06-01")), None))
     return results
@@ -10414,6 +10437,146 @@ def test_cv_counts_a_carried_project_once():
     return results
 
 
+def test_closing_day_and_duplicate_tags():
+    """A sheet with no Closing Day column loads and draws the Year tab's chart, a repeated
+    Project tag keeps its first description, and the dates and held rows the Overview uses
+    (workload_dates, incomplete_new_rows)."""
+    results = []
+    base = {"Project Trigger": "User Request", "Short Description": "d",
+            "Register Project": pd.Timestamp("2026-01-05"), "Begining": pd.Timestamp("2026-01-12"),
+            "First User Meeting/Shared Data": pd.Timestamp("2026-01-05"),
+            "Final Report Sent": None, "Hours in Timesheet": 5,
+            "Number of Meetings": 1, "Number of Reports": 1}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "no_closing.xlsx"
+        pd.DataFrame([{"Project tag": "STAT_001", **base}]).to_excel(
+            path, sheet_name="Projects", index=False)
+        projects = kd.load_projects(path, "Projects")
+    results.append(check("load_projects: no Closing Day column loads without error",
+                          list(projects["Project tag"]), ["STAT_001"]))
+    start = pd.Timestamp("2026-01-01")
+    fig = kc.fig_received_vs_finished(
+        projects, pd.period_range("2026-01", "2027-01", freq="M"), start, None)
+    results.append(check("received vs finished: draws for a sheet with no Closing Day column",
+                          len(fig.data) > 0, True))
+    frame = pd.DataFrame([{"Project tag": "STAT_001", "Short Description": "first"},
+                          {"Project tag": "STAT_001", "Short Description": "second"},
+                          {"Project tag": "", "Short Description": "blank"}])
+    results.append(check("project_descriptions: a repeated tag keeps its first description",
+                          kd.project_descriptions(frame).to_dict(), {"STAT_001": "first"}))
+
+    # One project each: report after closing, closed with no report, open, Consulting.
+    day = pd.Timestamp
+    frame = pd.DataFrame({
+        "Project Trigger": ["User Request"] * 3 + ["Consulting"],
+        "First User Meeting/Shared Data": [day("2026-01-05")] * 4,
+        "Register Project": [day("2026-01-05")] * 4,
+        "Final Report Sent": [day("2026-04-02"), pd.NaT, pd.NaT, day("2026-04-02")],
+        "Closing Day": [day("2026-03-02"), day("2026-03-02"), pd.NaT, pd.NaT],
+    })
+    begun, ended = kd.workload_dates(frame)
+    results.append(check("workload_dates: a report ends it, even after Closing Day; else Closing Day",
+                          list(ended[:3].dt.strftime("%m-%d").fillna("")), ["04-02", "03-02", ""]))
+    results.append(check("workload_dates: a Consulting row never counts",
+                          list(begun.notna()), [True, True, True, False]))
+
+    edited = pd.DataFrame([
+        {"Weekly entry name (chart)": "A", "Category": "", "Major task name (chart)": ""},
+        {"Weekly entry name (chart)": "", "Category": "", "Major task name (chart)": "", "Hrs": 2},
+        {"Weekly entry name (chart)": "", "Category": "", "Major task name (chart)": ""},
+        {"Weekly entry name (chart)": "B", "Category": "Projects", "Major task name (chart)": "Code"},
+    ])
+    results.append(check("incomplete_new_rows: typed rows missing a tag, never an untouched blank",
+                          kd.incomplete_new_rows([], edited), [0, 1]))
+    return results
+
+
+def test_overview_held_rows_and_picks():
+    """A row a save couldn't write keeps its week offered and on screen, even once the week's
+    last saved row is removed and the default has moved on; a week picked after the default
+    moved is the week shown; a row selected for removal locks the week until discarded."""
+    results = []
+    import streamlit as st
+    from streamlit.proto.WidgetStates_pb2 import WidgetState
+    from streamlit.testing.v1 import AppTest
+    with _Sandbox() as sb, _server_already_running():
+        k = _tracker_and_planner_sandbox(sb)
+        k.LAST_SAMPLE_YEAR = "2000"
+        k.create_current_year = lambda today=None: None
+        st.cache_data.clear()  # an earlier test's list of reporting years would be handed back
+        year = k.reporting_year_start().year - 1  # a closed year: it opens on its last logged week
+        _write_year(k, year, [{**_PAGE_FIELDS, "Project tag": "GEN_001", "Grupo": "A",
+                               "Short Description": "d", "Register Project": datetime(year, 2, 2),
+                               "Begining": datetime(year, 2, 2)}])
+        first = k.week_start_of(datetime(year, 1, 1)) + pd.Timedelta(14, "D")
+        early, last, newer = (first + pd.Timedelta(7 * i, "D") for i in range(3))
+
+        def log(*weeks):
+            k.save_timelog(pd.DataFrame([
+                k.new_timelog_row(w, "GEN_001", "Projects", "a", 1, 0) for w in weeks]))
+
+        def page():
+            return AppTest.from_file(str(sb.dashboard / "KPI_Report.py"),
+                                     default_timeout=60).switch_page("pages/0_Overview.py").run()
+
+        def widget_id(at, prefix):
+            return next(e for e in at.dataframe if f"-{prefix}_" in e.proto.id).proto.id
+
+        def send(at, *changes):
+            states = at._tree.get_widget_states()
+            for wid, value in changes:
+                states.widgets.append(WidgetState(id=wid, string_value=json.dumps(value)))
+            at._run(states)
+
+        def removal(at, rows):
+            return widget_id(at, "delrows"), {"selection": {"rows": rows, "columns": [], "cells": []}}
+
+        def shown(at):
+            return (len(at.exception), at.selectbox(key="week_select").value,
+                    sum("Not saved yet" in w.value for w in at.warning))
+
+        log(early, last)
+        at = page()
+        at.selectbox(key="week_select").set_value(early).run()
+        # Row 0 selected for removal, row 1 (the first blank one) given hours only.
+        next(b for b in at.button if b.label == "💾 Save changes to track_time.csv").click()
+        send(at, (widget_id(at, "editor"), {"edited_rows": {"1": {"Hrs": 2}},
+                                            "added_rows": [], "deleted_rows": []}),
+             removal(at, [0]))
+        results.append(check("Overview: a held row keeps a week whose last saved row is gone",
+                              (shown(at), len(k.load_timelog()[0])), ((0, early, 1), 1)))
+        log(last, newer)
+        at.run()
+        results.append(check("Overview: a held row keeps its week when the default moves on",
+                              shown(at), (0, early, 1)))
+
+        log(early, last)
+        picking, idle = page(), page()
+        log(early, last, newer)
+        picking.selectbox(key="week_select").set_value(early).run()
+        idle.run()
+        results.append(check("Overview: a pick made after the default moved is the week shown",
+                              (picking.selectbox(key="week_select").value,
+                               idle.selectbox(key="week_select").value), (early, newer)))
+
+        log(early, last)
+        at = page()
+        at.selectbox(key="week_select").set_value(early).run()
+        log(early, last, newer)
+        at.button(key="week_select_today").click().run()
+        results.append(check("Overview: Today goes to the default as it stands on the click",
+                              at.selectbox(key="week_select").value, newer))
+
+        at = page()
+        send(at, removal(at, [0]))
+        locked = at.button(key="week_select_prev").disabled and at.selectbox(key="week_select").disabled
+        next(b for b in at.button if b.label == "↩ Discard unsaved changes").click().run()
+        results.append(check("Overview: a row selected for removal locks the week until discarded",
+                              (locked, at.button(key="week_select_prev").disabled,
+                               len(k.load_timelog()[0])), (True, False, 3)))
+    return results
+
+
 def test_reporting_year_pages():
     """The router creates the year (never read-only) and the selector opens on the current one."""
     results = []
@@ -10642,6 +10805,8 @@ def main():
     all_results += test_carried_project_keeps_its_history()
     all_results += test_cv_counts_a_carried_project_once()
     all_results += test_reporting_year_pages()
+    all_results += test_closing_day_and_duplicate_tags()
+    all_results += test_overview_held_rows_and_picks()
     all_results += test_snapshot_sheet_missing_columns()
     all_results += test_inherited_value()
     all_results += test_content_sig()

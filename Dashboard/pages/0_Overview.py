@@ -16,8 +16,9 @@ import kpi_style as ks
 from kpi_style import anchor, page_nav
 
 st.set_page_config(page_title="KPI Report", page_icon="📊", layout="wide")
-kc.set_theme(dark=st.context.theme.type == "dark")
-ks.inject(dark=st.context.theme.type == "dark")
+dark_theme = st.context.theme.type == "dark"
+kc.set_theme(dark=dark_theme)
+ks.inject(dark=dark_theme)
 
 # A link with ?readonly=true hides every editing control on every page (session_state keeps
 # it in effect across page navigation even if the URL's query string itself gets dropped by
@@ -38,7 +39,54 @@ PROJECT_CATEGORIES = ["Projects", "Projects-Development"]
 DEV_MAJOR_TASKS = ["Tools", "AI Skills"]
 
 
-df, CATEGORY_ORDER, CATEGORY_COLORS, task_category, raw_df = kcache.load_timelog(dark=st.context.theme.type == "dark")
+def _keep_choice(key, options, default, hold=False):
+    """The stored pick for `key`, moved to `default` first if there is none, it isn't offered
+    any more (a remembered week of another period), or the default itself has moved on since
+    (a tab left open into a new week or month) -- unless this run is the user picking. `hold`
+    keeps the pick while the table below it has unsaved edits or held rows. Call before the
+    widget is drawn."""
+    pick = st.session_state.get(key)
+    picked = pick != st.session_state.get(f"{key}_shown")
+    moved = st.session_state.get(f"{key}_default") != default
+    if pick not in options or (moved and not hold and not picked):
+        st.session_state[key] = default
+    if not hold:
+        st.session_state[f"{key}_default"] = default
+    st.session_state[f"{key}_shown"] = st.session_state[key]
+    return st.session_state[key]
+
+
+def _has_edits(editor_key):
+    state = st.session_state.get(editor_key, {})
+    return any(state.get(k) for k in ("edited_rows", "added_rows", "deleted_rows"))
+
+
+def _has_removals(delrows_key):
+    state = st.session_state.get(delrows_key)
+    return bool(state and state["selection"]["rows"])
+
+
+def _arrow_select(label, options, key, locked=False, today_help=None, **kwargs):
+    """A selectbox with ◀ ▶ buttons that step through its own list, stopping at the ends.
+    `today_help` adds a Today button beside them, with that tooltip."""
+    pos = options.index(st.session_state[key])
+    cols = st.columns([0.5, 0.5, 0.8, 8.2] if today_help else [0.5, 0.5, 9], vertical_alignment="bottom")
+    for col, arrow, suffix, target in ((cols[0], "◀", "prev", pos - 1), (cols[1], "▶", "next", pos + 1)):
+        at_end = not 0 <= target < len(options)
+        # A callback, so the selectbox's key is written before the next run draws it.
+        col.button(arrow, key=f"{key}_{suffix}", help=f"{'Previous' if suffix == 'prev' else 'Next'} {label.lower()}",
+                   disabled=locked or at_end, width="stretch", on_click=st.session_state.__setitem__,
+                   args=(key, None if at_end else options[target]))
+    if today_help:
+        # Clears the pick, so _keep_choice takes the default as it stands on the click, not the
+        # one this run drew the button with (a tab left open into a new week).
+        cols[2].button("Today", key=f"{key}_today", help=today_help, disabled=locked, width="stretch",
+                       on_click=st.session_state.__setitem__, args=(key, None))
+    return cols[-1].selectbox(label, options, key=key, persist_state="session", disabled=locked,
+                              **kwargs)
+
+
+df, CATEGORY_ORDER, CATEGORY_COLORS, task_category, raw_df = kcache.load_timelog(dark=dark_theme)
 periods = ks.load_periods()
 today = pd.Timestamp.now().normalize()
 
@@ -62,9 +110,9 @@ with st.sidebar:
         st.markdown(kd.GLOSSARY_MD)
 
 df_period = kd.filter_to_period(df, period)
+df_period_labeled, months_present = kd.label_period_months(df_period)
 projects = kcache.load_projects(period["file"], period["sheet"])
-project_desc = (projects[projects["Project tag"] != ""].set_index("Project tag")["Short Description"]
-                if "Short Description" in projects.columns else None)
+project_desc = kd.project_descriptions(projects)
 
 # Real, tracker-registered projects -- for "Projects touched" tiles. The time log's own
 # distinct Project tags also include non-project buckets (Org & Admin, Consulting,
@@ -79,7 +127,9 @@ tab_week, tab_month, tab_year = st.tabs(["📅 Week", "🗓️ Month", "📈 Yea
 # WEEK
 # ============================================================================================
 with tab_week:
-    weeks = kd.selectable_weeks(df, period, today)
+    # New rows a save couldn't write, by week: put back into the blank rows until they are.
+    held = st.session_state.setdefault("held_rows", {})
+    weeks = kd.selectable_weeks(df, period, today, keep=held)
     if not weeks:
         st.info(
             "track_time.csv has no entries for this reporting period — the Week/Month/Year-time "
@@ -90,12 +140,40 @@ with tab_week:
         default_start = kd.default_week(weeks, today)
         week_options = [w[0] for w in weeks]
         week_labels = {w[0]: w[1] for w in weeks}
-        selected_start = st.selectbox(
-            "Week", week_options, index=week_options.index(default_start),
-            format_func=lambda s: week_labels[s], key="week_select",
-        )
+        selected_start = _keep_choice("week_select", week_options, default_start,
+                                      hold=_has_edits(st.session_state.get("week_editor_key"))
+                                      or _has_removals(st.session_state.get("week_delrows_key"))
+                                      or st.session_state.get("week_select") in held)
         selected_label = week_labels[selected_start]
-        week_df = df[df["_week_sort"] == selected_start]
+
+        week_mask = df["_week_sort"] == selected_start
+        week_raw = raw_df.loc[df.index[week_mask], kd.EDIT_COLS].copy()
+        # Show the already-renamed major task label (e.g. "AI Skills", not the raw file's
+        # stale "AI Agent") so it always matches an option above -- saving this row then
+        # naturally migrates it to the current name.
+        week_raw["Major task name (chart)"] = df.loc[df.index[week_mask], "Major task name (chart)"]
+        week_sig = kd.content_sig(week_raw)
+
+        # Worked out before the week picker is drawn: it and its arrows lock while the table
+        # below has unsaved edits.
+        has_pending = False
+        if not READONLY:
+            cur_sort = st.session_state.get("week_sort_col", "(file order)")
+            cur_desc = st.session_state.get("week_sort_dir", "⬆ Ascending") == "⬇ Descending"
+            # week_resets moves both tables to new keys after a save or discard: dropping their
+            # state under the same key leaves the old cells on screen.
+            key_tail = (f"{period_label}_{selected_label}_{cur_sort}_{cur_desc}_{week_sig}_"
+                        f"{st.session_state.get('week_resets', 0)}")
+            editor_key, delrows_key = f"editor_{key_tail}", f"delrows_{key_tail}"
+            st.session_state["week_editor_key"] = editor_key
+            st.session_state["week_delrows_key"] = delrows_key
+            held_rows = held.get(selected_start, [])
+            has_pending = bool(held_rows) or _has_edits(editor_key) or _has_removals(delrows_key)
+
+        _arrow_select("Week", week_options, "week_select", locked=has_pending,
+                      today_help="This week (a past year: its last logged week)",
+                      format_func=lambda s: week_labels[s])
+        week_df = df[week_mask]
         previous_start = selected_start - pd.Timedelta(7, "D")
         previous_df = df[df["_week_sort"] == previous_start]
         previous_label = kd.format_week_label(previous_start, previous_start + pd.Timedelta(6, "D"))
@@ -110,9 +188,14 @@ with tab_week:
         total_week_hours = week_df["Hours (exact)"].sum()
         week_worked = kd.worked_rows(week_df)
         m1, m2, m3 = st.columns(3)
-        m1.metric("Hours logged", kd.format_hm(total_week_hours))
-        m2.metric("Projects touched", int(week_worked.loc[week_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()))
-        m3.metric("Entries", int(len(week_worked)))
+        m1.metric("Hours logged", kd.format_hm(total_week_hours),
+                  help="Total hours logged this week, all categories.")
+        m2.metric("Projects touched", int(week_worked.loc[week_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()),
+                  help="Distinct project-tracker projects with hours above 0 this week. Non-project "
+                       "buckets (Org & Admin, meetings, ...) and tags not in the project tracker aren't counted, "
+                       "so this can be lower than the number of bars in the chart below.")
+        m3.metric("Entries", int(len(week_worked)),
+                  help="Time-log rows with hours above 0 this week.")
 
         anchor("week-hours")
         c1, c2 = st.columns([1.3, 1])
@@ -157,14 +240,6 @@ with tab_week:
         st.divider()
         st.subheader(f"Time log — week of {selected_label}", anchor="week-timelog")
 
-        week_mask = df["_week_sort"] == selected_start
-        week_raw = raw_df.loc[df.index[week_mask], kd.EDIT_COLS].copy()
-        # Show the already-renamed major task label (e.g. "AI Skills", not the raw file's
-        # stale "AI Agent") so it always matches an option above -- saving this row then
-        # naturally migrates it to the current name.
-        week_raw["Major task name (chart)"] = df.loc[df.index[week_mask], "Major task name (chart)"]
-        week_sig = kd.content_sig(week_raw)
-
         # Sort controls -- the editable grid itself can't sort while rows are addable, so
         # reorder the frame before handing it to the editor. orig_index follows the same
         # order, so saving maps each editor row back to the right file row regardless.
@@ -177,12 +252,6 @@ with tab_week:
             # Re-sorting remounts the editor under a new key, which would silently discard
             # any unsaved edits -- so while edits are pending, lock the sort controls and
             # offer an explicit save-or-discard choice instead.
-            cur_sort = st.session_state.get("week_sort_col", "(file order)")
-            cur_desc = st.session_state.get("week_sort_dir", "⬆ Ascending") == "⬇ Descending"
-            editor_key = f"editor_{period_label}_{selected_label}_{cur_sort}_{cur_desc}_{week_sig}"
-            editor_state = st.session_state.get(editor_key, {})
-            has_pending = any(editor_state.get(k) for k in ("edited_rows", "added_rows", "deleted_rows"))
-
             sc1, sc2, sc3 = st.columns([1.2, 1, 3])
             sort_choice = sc1.selectbox("Sort by", ["(file order)"] + list(SORT_COLS),
                                         key="week_sort_col", disabled=has_pending)
@@ -193,7 +262,8 @@ with tab_week:
                     st.warning("Unsaved changes in the table — 💾 Save them below, or discard. "
                                "(Sorting and changing week would lose them.)", icon="✏️")
                     if st.button("↩ Discard unsaved changes", key=f"discard_{editor_key}"):
-                        st.session_state.pop(editor_key, None)
+                        held.pop(selected_start, None)
+                        st.session_state["week_resets"] = st.session_state.get("week_resets", 0) + 1
                         st.rerun()
         else:
             sort_choice, sort_desc = "(file order)", False
@@ -207,18 +277,19 @@ with tab_week:
         week_raw = week_raw.reset_index(drop=True)
 
         if READONLY:
-            st.dataframe(week_raw, width="stretch", hide_index=True)
+            # Same labels as the editor's column_config below, for display only.
+            shown = week_raw.rename(columns={
+                "Weekly entry name (chart)": "Project", "Major task name (chart)": "Major task",
+                "Special project name": "Special project"})
+            st.dataframe(shown, width="stretch", hide_index=True)
         else:
-            # Set just before the save button's st.rerun() below, since st.rerun() cuts the
-            # script off before a warning shown in that same pass would ever be seen.
-            skip_warn_key = f"skipped_incomplete_{period_label}_{selected_label}"
-            skipped_incomplete_prev = st.session_state.pop(skip_warn_key, None)
-            if skipped_incomplete_prev:
+            if held_rows:
                 st.warning(
-                    "Saved everything else, but didn't add "
-                    + ", ".join(f"'{p}'" for p in skipped_incomplete_prev)
-                    + " — Category and Major task need a value too before a new row is "
-                      "saved. Fill those in and save again.", icon="⚠️")
+                    "Not saved yet: "
+                    + ", ".join(f"'{r['Weekly entry name (chart)'] or '(row with no Project)'}'"
+                                for r in held_rows)
+                    + " — a new row needs a Project, a Category and a Major task. Fill those in "
+                      "and save again; everything else was saved.", icon="⚠️")
 
             st.caption("Edit hours directly, or fill in one of the blank rows at the bottom for a new entry "
                        "(save and reopen the tab for more blank rows once you run out) — nothing is written "
@@ -232,7 +303,6 @@ with tab_week:
             custom_tags = ks.load_store(
                 kd.load_custom_tags, kd.CUSTOM_TAGS_PATH,
                 "The week editor still saves; new tags aren't added to the tag list.")
-            tags_readable = custom_tags is not None
             custom_tags = custom_tags or defaultdict(list)
             tools_df = kcache.load_tools()
             goals_df = kcache.load_goals()
@@ -264,56 +334,6 @@ with tab_week:
                 "Tool/AI name": ("Tool/AI name", "tools", tool_options),
                 "Special project name": ("Special project", "special_projects", special_project_options),
             }
-
-            # Still worth keeping alongside the in-grid typing: it registers a tag you'll want
-            # later without having to log a row for it now, and it lists what already exists so
-            # near-duplicates ("code" vs "Code") are easy to spot before adding another one.
-            if tags_readable:
-                with st.expander("➕ New tag without logging time — add a project / category / major task / "
-                                  "tool / special project up front"):
-                    st.caption("Optional — you can also just type a new tag straight into the table below. "
-                               "Tags added here are saved to custom_tags.json, so they stay in the dropdowns "
-                               "even before any row uses them.")
-                    nc1, nc2, nc3 = st.columns(3)
-                    tag_inputs = [
-                        ("projects", nc1.selectbox(
-                            "Project tag", project_options, index=None, accept_new_options=True,
-                            key="new_project_input", placeholder="type a new project tag")),
-                        ("categories", nc2.selectbox(
-                            "Category", category_options, index=None, accept_new_options=True,
-                            key="new_category_input", placeholder="type a new category")),
-                        ("major_tasks", nc3.selectbox(
-                            "Major task", task_options, index=None, accept_new_options=True,
-                            key="new_task_input", placeholder="type a new major task")),
-                    ]
-                    nc4, nc5 = st.columns(2)
-                    tag_inputs += [
-                        ("tools", nc4.selectbox(
-                            "Tool/AI name", tool_options, index=None, accept_new_options=True,
-                            key="new_tool_input", placeholder="type a new tool/AI name")),
-                        ("special_projects", nc5.selectbox(
-                            "Special project", special_project_options, index=None, accept_new_options=True,
-                            key="new_special_project_input", placeholder="type a new special project name")),
-                    ]
-                    if st.button("Add", key="add_new_tags_btn"):
-                        existing = {"projects": project_options, "categories": category_options,
-                                    "major_tasks": task_options, "tools": tool_options,
-                                    "special_projects": special_project_options}
-                        fresh = {kind: [v] for kind, v in tag_inputs
-                                 if v and v.strip() not in existing[kind]}
-                        known = [v for kind, v in tag_inputs if v and v.strip() in existing[kind]]
-                        try:
-                            added = kd.add_custom_tags(**fresh) if fresh else []
-                        except PermissionError:
-                            ks.store_locked(kd.CUSTOM_TAGS_PATH)
-                        else:
-                            if added:
-                                st.success("Added " + ", ".join(f"'{a}'" for a in added) + " — now selectable below.")
-                                st.rerun()
-                            elif known:
-                                st.info(", ".join(f"'{k}'" for k in known) + " already exists — just pick it in the table.")
-                            else:
-                                st.info("Type at least one new tag above before clicking Add.")
 
             # num_rows must stay "fixed": the grid's own row-adding writes each new row with
             # df.loc[i, :] = [list of cell values], which pandas cannot do when one of those
@@ -347,10 +367,13 @@ with tab_week:
                            else "float64" if pd.api.types.is_integer_dtype(editor_df[col])
                            else editor_df[col].dtype))
                 for col in editor_df.columns}, index=blank_idx)])
+            for i, row in zip(blank_idx, held_rows):
+                for col, value in row.items():
+                    editor_df.at[i, col] = kd.tag_to_cell(value) if col in TAG_COLS else value
 
             edited = st.data_editor(
                 editor_df, num_rows="fixed", width="stretch",
-                key=f"editor_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}",
+                key=editor_key,
                 column_config={
                     **{col: st.column_config.MultiselectColumn(
                         label, options=opts, accept_new_options=True, color="primary",
@@ -379,7 +402,7 @@ with tab_week:
             del_state = st.dataframe(
                 del_display, width="stretch", hide_index=True, on_select="rerun",
                 selection_mode="multi-row",
-                key=f"delrows_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}",
+                key=delrows_key,
             )
             rows_to_delete = list(del_state["selection"]["rows"])
             if rows_to_delete:
@@ -396,7 +419,7 @@ with tab_week:
                            "only the first one is saved.", icon="⚠️")
 
             if st.button("💾 Save changes to track_time.csv", key=f"save_{period_label}_{selected_label}"):
-                updated_raw, skipped_incomplete = kd.apply_week_edits(raw_df, orig_index, edited, selected_start)
+                updated_raw = kd.apply_week_edits(raw_df, orig_index, edited, selected_start)
                 try:
                     kd.save_timelog(updated_raw)
                 except PermissionError:
@@ -412,12 +435,12 @@ with tab_week:
                         new_tags = kd.add_custom_tags(**fresh) if any(fresh.values()) else []
                     except OSError:
                         new_tags = []
-                    st.session_state.pop(
-                        f"editor_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}", None)
-                    st.session_state.pop(
-                        f"delrows_{period_label}_{selected_label}_{sort_choice}_{sort_desc}_{week_sig}", None)
-                    if skipped_incomplete:
-                        st.session_state[skip_warn_key] = skipped_incomplete
+                    unsaved = edited.loc[kd.incomplete_new_rows(orig_index, edited)]
+                    if len(unsaved):
+                        held[selected_start] = unsaved.to_dict("records")
+                    else:
+                        held.pop(selected_start, None)
+                    st.session_state["week_resets"] = st.session_state.get("week_resets", 0) + 1
                     st.success("Saved." + (f" New tags kept: {', '.join(new_tags)}." if new_tags else "")
                                + " Reloading...")
                     st.rerun()
@@ -426,7 +449,6 @@ with tab_week:
 # MONTH
 # ============================================================================================
 with tab_month:
-    df_period_labeled, months_present = kd.label_period_months(df_period)
     if not months_present:
         st.info(
             "track_time.csv has no entries for this reporting period — see the Year tab and the "
@@ -435,9 +457,8 @@ with tab_month:
     else:
         current_label = today.strftime("%B %Y")
         default_m = kd.default_month(months_present, current_label)
-        selected_month = st.selectbox(
-            "Month", months_present, index=months_present.index(default_m), key="month_select",
-        )
+        _keep_choice("month_select", months_present, default_m)
+        selected_month = _arrow_select("Month", months_present, "month_select")
         month_df = df_period_labeled[df_period_labeled["Month"] == selected_month]
         month_name_only = selected_month.split(" ")[0]
 
@@ -449,20 +470,21 @@ with tab_month:
         year_num = int(selected_month.split(" ")[1])
         month_start = pd.Timestamp(year=year_num, month=kd.MONTH_ORDER.index(month_name_only) + 1, day=1)
         month_end = month_start + pd.offsets.MonthEnd(0)
-        active_start = kd.effective_workload_start(projects)
-        active_mask = (
-            active_start.notna()
-            & (active_start <= month_end)
-            & (projects["Final Report Sent"].isna() | (projects["Final Report Sent"] >= month_start))
-        )
+        active_start, active_end = kd.workload_dates(projects)
+        active_mask = (active_start <= month_end) & (active_end.isna() | (active_end >= month_start))
 
         month_hours = month_df["Hours (exact)"].sum()
         month_worked = kd.worked_rows(month_df)
         mm1, mm2, mm3, mm4 = st.columns(4)
-        mm1.metric("Hours logged", kd.format_hm(month_hours))
-        mm2.metric("Projects touched", int(month_worked.loc[month_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()))
-        mm3.metric("Entries", int(len(month_worked)))
-        mm4.metric("Weeks with entries", int(month_worked["_week_sort"].nunique()))
+        mm1.metric("Hours logged", kd.format_hm(month_hours),
+                   help="Total hours logged this month, all categories.")
+        mm2.metric("Projects touched", int(month_worked.loc[month_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()),
+                   help="Distinct project-tracker projects with hours above 0 this month. Non-project "
+                        "buckets (Org & Admin, meetings, ...) and tags not in the project tracker aren't counted.")
+        mm3.metric("Entries", int(len(month_worked)),
+                   help="Time-log rows with hours above 0 this month.")
+        mm4.metric("Weeks with entries", int(month_worked["_week_sort"].nunique()),
+                   help="Distinct weeks with at least one time-log row above 0 hours this month.")
 
         page_nav([
             ("Monthly charts", "month-charts"), ("Weekly breakdown", "month-weekly"),
@@ -487,7 +509,7 @@ with tab_month:
             concluded_mask = (
                 projects["Final Report Sent"].notna()
                 & (projects["Final Report Sent"].dt.month_name() == month_name_only)
-                & (projects["Final Report Sent"].dt.year == int(selected_month.split(" ")[1]))
+                & (projects["Final Report Sent"].dt.year == year_num)
             )
             concluded_projects = chart_tags(concluded_mask)
             st.plotly_chart(
@@ -508,13 +530,18 @@ with tab_month:
         )
 
         st.subheader(f"Active projects — {selected_month}", anchor="month-active")
-        st.caption(
-            "Active = open from First User Meeting/Shared Data until Final Report Sent "
-            "(same definition as the workload line in the Year tab; an Inherited Project "
-            "only starts counting at its Begining)."
-        )
         LISTING_COLS = [c for c in ["Project tag", "Project Trigger", "Type of Data", "Project Outputs", "Short Description"] if c in projects.columns]
         st.dataframe(projects.loc[active_mask, LISTING_COLS], width="stretch", hide_index=True)
+        with st.expander("ℹ️ How these numbers are calculated"):
+            st.markdown(
+                "- **Active** — open from First User Meeting/Shared Data (an Inherited Project: "
+                "its Begining) until Final Report Sent, or Closing Day when there is no report. "
+                "Consulting projects are left out. Same dates as the workload line in the Year "
+                "tab, but this list also keeps projects that ended during the month.\n"
+                "- **Concluded** (in the \"Active and concluded projects\" chart) — Final Report "
+                "Sent falls in this month, Consulting included. The Year tab's \"finished\" uses "
+                "Closing Day instead, so the two can differ."
+            )
 
 # ============================================================================================
 # YEAR
@@ -534,19 +561,19 @@ with tab_year:
     dev_pct = f" ({dev_hours / total_hours * 100:.0f}%)" if total_hours else ""
     ym1, ym2, ym3 = st.columns(3)
     ym1.metric("Projects touched",
-               int(period_worked.loc[period_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()))
-    ym1.caption(f"Distinct projects with logged hours · {weeks_label}")
+               int(period_worked.loc[period_worked["Project"].isin(REAL_PROJECT_TAGS), "Project"].nunique()),
+               help=f"Distinct projects with logged hours · {weeks_label}")
     ym2.metric("Avg per logged week — projects",
                kd.format_hm(project_hours / weeks_logged) if weeks_logged else "—",
                help="Hours in the **Projects** and **Projects-Development** categories "
-                    "(the category, not the major task), divided by the weeks with entries.")
-    ym2.caption(f"{kd.format_hm(project_hours)}{project_pct} total · Projects + Projects-Development")
+                    "(the category, not the major task), divided by the weeks with entries.\n\n"
+                    f"{kd.format_hm(project_hours)}{project_pct} total · Projects + Projects-Development")
     ym3.metric("Avg per logged week — tools & AI",
                kd.format_hm(dev_hours / weeks_logged) if weeks_logged else "—",
                help="Hours on the **Tools** and **AI Skills** major tasks, wherever they "
                     "were logged — internal work and project work both count — divided "
-                    "by the weeks with entries.")
-    ym3.caption(f"{kd.format_hm(dev_hours)}{dev_pct} total · internal or project")
+                    "by the weeks with entries.\n\n"
+                    f"{kd.format_hm(dev_hours)}{dev_pct} total · internal or project")
     st.subheader(f"Projects received vs finished — {period_label}", anchor="year-received")
     st.caption(
         "Driven by the project tracker sheet for this period. For complexity, who-we-work-with, "
@@ -575,7 +602,6 @@ with tab_year:
     if not len(df_period):
         st.info("track_time.csv has no entries for this reporting period — the project tracker overview above is unaffected.")
     else:
-        df_period_labeled, months_present = kd.label_period_months(df_period)
         st.plotly_chart(
             kc.fig_category_share_stacked(df_period, f"Category share of total hours — {period_label}", CATEGORY_ORDER, CATEGORY_COLORS),
             width="stretch",

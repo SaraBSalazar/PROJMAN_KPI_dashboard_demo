@@ -16,8 +16,8 @@ from kpi_data import (
     drawn_minutes, pack_lanes,
     RECEIVED_COLOR, TL_BASELINE, TL_CRITICAL, TL_GOOD, TL_GRID, TL_INK_MUTED, TL_INK_PRIMARY,
     TL_INK_SECONDARY, TL_PALETTE, TL_PALETTE_DARK, TL_SURFACE, WORKLOAD_COLOR,
-    _name_variants, effective_received_date, effective_workload_start, format_days, format_hm,
-    format_week_label, predicted_end, project_hours_overall, project_lookup_label,
+    _name_variants, effective_received_date, format_days, format_hm,
+    format_week_label, predicted_end, project_hours_overall, project_lookup_label, workload_dates,
 )
 
 # --- Light/dark theming ---------------------------------------------------------------------
@@ -1057,22 +1057,9 @@ def fig_received_vs_finished(projects, period_months, period_start, truncate_at)
     )
     finished = projects["Closing Day"].dt.to_period("M").value_counts().reindex(period_months, fill_value=0)
 
-    # Real workload line: starts at effective_workload_start (kpi_data) -- First User
-    # Meeting/Shared Data, falling back to Begining, then Register Project, except an
-    # Inherited Project, which only starts counting at Begining (its meeting/registration
-    # dates belong to whoever had it before); ends at Final Report Sent, falling back to
-    # Closing Day if no report was ever sent (not "open forever" when Final Report Sent is
-    # blank); and Consulting-trigger rows stay off this line entirely.
-    workload_start = effective_workload_start(projects)
-
-    workload_end = projects["Final Report Sent"]
-    if "Closing Day" in projects.columns:
-        workload_end = workload_end.fillna(projects["Closing Day"])
-
-    if "Project Trigger" in projects.columns:
-        in_workload = projects["Project Trigger"] != "Consulting"
-    else:
-        in_workload = pd.Series(True, index=projects.index)
+    # Real workload line: from First User Meeting/Shared Data (with its fallbacks) to Final
+    # Report Sent, else Closing Day; Consulting rows stay off it -- see kd.workload_dates.
+    workload_start, workload_end = workload_dates(projects)
 
     workload = []
     received_hover, finished_hover, workload_hover = [], [], []
@@ -1090,8 +1077,7 @@ def fig_received_vs_finished(projects, period_months, period_start, truncate_at)
         # typo in one project's dates, not this formula, but the formula itself needed
         # this fix too).
         open_mask = (
-            in_workload
-            & (workload_start <= month.end_time)
+            (workload_start <= month.end_time)
             & ~(workload_end <= month.end_time)
         )
         workload.append(open_mask.sum())

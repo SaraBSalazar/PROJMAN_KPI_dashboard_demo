@@ -475,8 +475,7 @@ def period_panels(pkey, period, df, raw_df, category_order, cat_colors, task_cat
     # non-project buckets, so a mistagged/orphan tag doesn't get counted either.
     real_project_tags = set(projects["Project tag"].astype(str).str.strip()) - {""}
     meetings = kd.load_meetings(period["file"], period["meetings_sheet"])
-    project_desc = (projects[projects["Project tag"] != ""].set_index("Project tag")["Short Description"]
-                    if "Short Description" in projects.columns else None)
+    project_desc = kd.project_descriptions(projects)
     glance = kd.year_at_a_glance(projects, meetings, df_period)
     df_period_labeled, months_present = kd.label_period_months(df_period)
     empty_note = note("No time-log entries for this reporting period — the project tracker's "
